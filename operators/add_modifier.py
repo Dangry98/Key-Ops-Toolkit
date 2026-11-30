@@ -1,5 +1,5 @@
 import bpy.types
-import numpy as np
+from ..utils.lazy_numpy import np
 from mathutils import Vector, Matrix
 from bpy.types import Menu
 from ..utils.utilities import force_show_obj

@@ -1,9 +1,10 @@
+import math
 from collections import defaultdict, namedtuple
 from dataclasses import dataclass
 
 import bmesh
 import bpy
-import numpy as np
+from ..utils.lazy_numpy import np
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty
 
 
@@ -17,14 +18,15 @@ _EPS = 1e-7
 _SKIPPED_ATTRIBUTES = {"position", "material_index"}
 
 # attribute data_type -> (property on each element, numpy dtype, components)
+# dtypes by name, so loading this module doesn't import numpy
 _ATTRIBUTE_READERS = {
-    "FLOAT": ("value", np.float32, 1),
-    "INT": ("value", np.int32, 1),
-    "BOOLEAN": ("value", np.bool_, 1),
-    "FLOAT_VECTOR": ("vector", np.float32, 3),
-    "FLOAT2": ("vector", np.float32, 2),
-    "FLOAT_COLOR": ("color", np.float32, 4),
-    "BYTE_COLOR": ("color", np.float32, 4),
+    "FLOAT": ("value", "float32", 1),
+    "INT": ("value", "int32", 1),
+    "BOOLEAN": ("value", "bool", 1),
+    "FLOAT_VECTOR": ("vector", "float32", 3),
+    "FLOAT2": ("vector", "float32", 2),
+    "FLOAT_COLOR": ("color", "float32", 4),
+    "BYTE_COLOR": ("color", "float32", 4),
 }
 
 
@@ -696,9 +698,9 @@ class KEYOPS_OT_select_thin_triangles(bpy.types.Operator):
         name="Max Angle",
         description="Select triangles whose smallest corner angle is at or below this",
         subtype='ANGLE',
-        default=np.radians(10.0),
+        default=math.radians(10.0),
         min=0.0,
-        max=np.radians(60.0),
+        max=math.radians(60.0),
     )
     extend: BoolProperty(
         name="Extend",
@@ -769,9 +771,9 @@ class KEYOPS_OT_select_similar_thin_triangles(bpy.types.Operator):
         name="Threshold",
         description="How far the smallest corner angle may differ from the active triangle's",
         subtype='ANGLE',
-        default=np.radians(2.0),
+        default=math.radians(2.0),
         min=0.0,
-        max=np.radians(60.0),
+        max=math.radians(60.0),
     )
 
     @classmethod

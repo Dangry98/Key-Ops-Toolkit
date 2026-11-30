@@ -5,7 +5,7 @@ import os
 import bmesh
 import bpy
 import gpu
-import numpy as np
+from ..utils.lazy_numpy import np
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty, StringProperty
 from bpy_extras.view3d_utils import (
     location_3d_to_region_2d,
