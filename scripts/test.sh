@@ -22,7 +22,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 [ -x "$blender" ] || { echo "FAIL no blender: pass -b <path> or set BLENDER"; exit 2; }
-[ ${#tests[@]} -eq 0 ] && tests=(tests/test_registration.py tests/test_redesign.py tests/test_menu_drawing.py tests/test_ui_draw.py tests/test_kit_coverage.py tests/test_backlog.py tests/test_edge_trim.py tests/test_cylinder_sides.py tests/test_push_pull.py)
+[ ${#tests[@]} -eq 0 ] && tests=(tests/test_registration.py tests/test_redesign.py tests/test_menu_drawing.py tests/test_ui_draw.py tests/test_kit_coverage.py tests/test_backlog.py tests/test_edge_trim.py tests/test_cylinder_sides.py tests/test_push_pull.py tests/test_startup.py)
 echo "blender: $blender"
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/keyops-test-XXXXXX")"

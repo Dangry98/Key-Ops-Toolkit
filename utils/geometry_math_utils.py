@@ -17,7 +17,7 @@
 
 
 from bpy_extras import view3d_utils
-import numpy as np
+from .lazy_numpy import np
 
 class GeometryMath:
 

@@ -11,7 +11,7 @@ import time
 
 import bmesh
 import bpy
-import numpy as np
+from ..utils.lazy_numpy import np
 
 # attribute data type -> (foreach_get name, values per element)
 READ = {'BOOLEAN': ("value", 1), 'INT': ("value", 1), 'INT8': ("value", 1), 'FLOAT': ("value", 1),
