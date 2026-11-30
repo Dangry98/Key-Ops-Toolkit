@@ -134,6 +134,10 @@ class KEYOPS_OT_realign_rotation(bpy.types.Operator):
         was_edit = context.mode == 'EDIT_MESH'
         if was_edit:
             bpy.ops.object.mode_set(mode='OBJECT')  # the selection and mesh are up to date in Object Mode
+        # matrix_world is runtime data: right after an undo (which is how the Adjust Last Operation panel re-runs
+        # this) it is identity until the scene is evaluated again. Evaluate first so the upright test reads the
+        # real rotation
+        context.view_layer.update()
         done, skipped = 0, 0
         seen = set()
         for obj in [o for o in context.selected_objects if o.type == 'MESH']:
@@ -196,7 +200,9 @@ class KEYOPS_OT_realign_rotation(bpy.types.Operator):
         me.transform(r4.inverted())
         me.update()
         for o in users:
-            o.matrix_world = o.matrix_world @ r4
+            # turn in the object's own space through matrix_basis (its saved location / rotation / scale), never
+            # matrix_world: that one can be stale after an undo, and writing it back would reset the location
+            o.matrix_basis = o.matrix_basis @ r4
             for child in o.children:
                 child.matrix_parent_inverse = r4.inverted() @ child.matrix_parent_inverse
 

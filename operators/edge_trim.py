@@ -58,20 +58,22 @@ def _in_face(face, mid, t):
     return d.normalized() if d.length > 1e-9 else None
 
 
-def _mixed_dirs(faces, t, up):
-    """Mixed profile: (flange A direction, flange B direction) lying on the faces beside the edge, or None when
-    the edge has no faces / more than two. A is the more upward face (a box top, a floor), else the one on the
-    +side, so a whole chain keeps A on the same surface. A border edge's second flange stands up from its face."""
+def _mixed_dirs(faces):
+    """Mixed profile: ("TWO", face A, face B, decided) for an edge between two faces, ("ONE", face, None) for a
+    border edge, or None when the edge has no faces / more than two. On its own an edge puts A on the more
+    upward face (a box top, a floor); decided is False when neither is, and the side then picks. Along a chain
+    _segment_frames only uses this for the first edge and carries A on from there, so A never jumps from one
+    face to the other halfway. A border edge's second flange stands up from its face."""
     if not faces or len(faces) > 2:
         return None
     if len(faces) == 1:
-        f = faces[0]
-        return ("ONE", f, None)
+        return ("ONE", faces[0], None)
     fa, fb = faces
     if abs(fa.normal.dot(Z_UP) - fb.normal.dot(Z_UP)) > 0.1:
         if fb.normal.dot(Z_UP) > fa.normal.dot(Z_UP):
             fa, fb = fb, fa
-    return ("TWO", fa, fb)
+        return ("TWO", fa, fb, True)
+    return ("TWO", fa, fb, False)
 
 
 def _segment_frames(verts, closed, profile):
@@ -83,6 +85,7 @@ def _segment_frames(verts, closed, profile):
     frames = []
     plane_up = _chain_plane_normal(verts, closed)
     centre = sum((v.co for v in verts), Vector()) / n
+    prev = None  # Mixed: (tangent, flange A direction) of the previous edge, to carry A along the chain
     for i in range(n if closed else n - 1):
         v0, v1 = verts[i], verts[(i + 1) % n]
         t = v1.co - v0.co
@@ -115,13 +118,23 @@ def _segment_frames(verts, closed, profile):
         side = t.cross(up).normalized()
         dirs = None
         if profile == "MIXED":
-            kind = _mixed_dirs(faces, t, up)
+            kind = _mixed_dirs(faces)
             if kind is not None and kind[0] == "TWO":
-                da, db = _in_face(kind[1], mid, t), _in_face(kind[2], mid, t)
+                fa, fb = kind[1], kind[2]
+                da, db = _in_face(fa, mid, t), _in_face(fb, mid, t)
                 if da is not None and db is not None:
-                    if abs(kind[1].normal.dot(Z_UP) - kind[2].normal.dot(Z_UP)) <= 0.1 and da.dot(side) < 0:
-                        da, db = db, da  # neither face is more upward: A on the +side, the same all along a chain
-                    lift = kind[1].normal + kind[2].normal
+                    if prev is not None:
+                        # carry A on: turn the previous A direction through the corner and keep the face it
+                        # lands on. Picking per edge can swap faces halfway round (a loop around an end face
+                        # meets faces above, beside and below it), and the mitre between a flange on one face
+                        # and a flange on the other shoots off the surface
+                        carried = prev[0].rotation_difference(t) @ prev[1]
+                        if db.dot(carried) > da.dot(carried):
+                            da, db, fa, fb = db, da, fb, fa
+                    elif not kind[3] and da.dot(side) < 0:
+                        da, db, fa, fb = db, da, fb, fa  # nothing else decides: A on the +side
+                    prev = (t, da)
+                    lift = fa.normal + fb.normal
                     # two faces folding at the edge, or lying flat in one plane (a line across a surface: the trim
                     # lies flat on both sides, like a decal)
                     dirs = (da, db, lift.normalized() if lift.length > 1e-9 else up.copy())

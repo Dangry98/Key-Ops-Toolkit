@@ -1500,6 +1500,27 @@ def test_realign_keeps_location():
           and (o.matrix_world.translation - world_before).length < 1e-5 and all(abs(c - 2.0) < 1e-3 for c in o.dimensions),
           f"{res} loc {tuple(round(c, 4) for c in o.location)} dims {tuple(round(c, 3) for c in o.dimensions)}")
 
+    # a constraint moving the object (Copy Location with offset): only its rotation may change, not its location
+    target = bpy.data.objects.new("RealignTarget", None)
+    bpy.context.collection.objects.link(target)
+    target.location = (10, 0, 0)
+    o.parent = None
+    o.location = (4, 5, 6)
+    o.rotation_euler = (0.3, 0.2, 0.7)
+    bpy.context.view_layer.update()
+    bpy.ops.object.transform_apply(location=False, rotation=True, scale=False)
+    con = o.constraints.new('COPY_LOCATION')
+    con.target = target
+    con.use_offset = True
+    bpy.context.view_layer.update()
+    world_before = o.matrix_world.translation.copy()
+    res = bpy.ops.keyops.realign_rotation()
+    bpy.context.view_layer.update()
+    check("Re-Align: an object with a location constraint keeps its location",
+          res == {'FINISHED'} and (o.location - Vector((4, 5, 6))).length < 1e-5
+          and (o.matrix_world.translation - world_before).length < 1e-5,
+          f"loc {tuple(round(c, 4) for c in o.location)} world {tuple(round(c, 4) for c in o.matrix_world.translation)}")
+
 
 def test_parent_used_no_move():
     clear_scene()

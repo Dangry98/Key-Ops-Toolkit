@@ -43,6 +43,7 @@ paths_exclude_pattern = [
   "/.tmp",
   "/.gitignore",
   "/local/",
+  "/notes/",
   ".favorites.json",
   "/tools/icons/*.py",
 ]

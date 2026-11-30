@@ -297,7 +297,7 @@ class KeyOpsPreferences(bpy.types.AddonPreferences):
     uv_tools_panel_name: StringProperty(name="", default="Toolkit") # type: ignore
     edit_toolkit_show_blender_ops: BoolProperty(
         name="Include Blender Operators",
-        default=True,
+        default=False,
         description=("Edit Toolkit: also show Blender's built-in mesh operators (Loop, Ring, Bevel, Bridge, Extrude, Weld, "
                      "Subdivide and more) next to the Key Ops tools, for an all-in-one, 3ds Max-style panel. "
                      "Turn off to only show Key Ops operators")) # type: ignore
@@ -404,7 +404,7 @@ class KeyOpsPreferences(bpy.types.AddonPreferences):
         name = sp.row()
         name.active = enabled
         label = f.name + ("   (experimental)" if f.experimental else "")
-        if f.category == "TOOLS":
+        if f.id in F.TOOLBAR_TOOLS:
             # the toolbar icon, so people know what to look for in the toolbar
             name.label(text=label, icon_value=get_icon(f"tool_{f.id}"))
         else:

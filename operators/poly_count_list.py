@@ -256,7 +256,6 @@ def register():
     bpy.utils.register_class(POLYCOUNT_OT_refresh)
     bpy.utils.register_class(POLYCOUNTILST_PT_Settings)
     bpy.utils.register_class(POLYCOUNT_OT_walk)
-    bpy.utils.register_class(POLYCOUNT_OT_toggle_hide)
     bpy.utils.register_class(POLYCOUNT_OT_hide_key)
     bpy.utils.register_class(POLYCOUNT_OT_select_all)
     bpy.utils.register_class(POLYCOUNT_OT_show_all)
@@ -284,7 +283,6 @@ def unregister():
     bpy.utils.unregister_class(POLYCOUNT_OT_show_all)
     bpy.utils.unregister_class(POLYCOUNT_OT_select_all)
     bpy.utils.unregister_class(POLYCOUNT_OT_hide_key)
-    bpy.utils.unregister_class(POLYCOUNT_OT_toggle_hide)
     bpy.utils.unregister_class(POLYCOUNT_OT_walk)
 
 
@@ -442,7 +440,6 @@ def draw_polycount_list_ui(self, context, properteries_panel=False):
         found_active = False
         view_layer_names = context.view_layer.objects
         needle = search.strip().lower()
-        toggle_op = POLYCOUNT_OT_toggle_hide.bl_idname
         shown = 0
 
         for i, obj in enumerate(polycount):
@@ -465,11 +462,6 @@ def draw_polycount_list_ui(self, context, properteries_panel=False):
                 hidden = object.hide_viewport or object.hide_get()
             except RuntimeError:  # not in this view layer
                 hidden = True
-            # the eye only on hidden objects (it shows them again, whatever hid them); a blank keeps rows lined up
-            if hidden:
-                row.operator(toggle_op, text="", icon=EYE_ICONS[True], emboss=False).name = obj_name
-            else:
-                row.label(text="", icon='BLANK1')
             # greyed out: anything you can't select from the list (hidden, unselectable, not in the view layer)
             if hidden or object.hide_select or object.name not in view_layer_names:
                 row.active = False
@@ -959,25 +951,6 @@ def _redraw_lists(context):
     for area in (context.screen.areas if context.screen else ()):
         if area.type in {'PROPERTIES', 'VIEW_3D', 'OUTLINER'}:
             area.tag_redraw()
-
-
-EYE_ICONS = {False: 'HIDE_OFF', True: 'HIDE_ON'}
-
-
-class POLYCOUNT_OT_toggle_hide(bpy.types.Operator):
-    """Hide or show this object. Showing it again also turns on its viewport display (the monitor)"""
-    bl_idname = "keyops.polycount_toggle_hide"
-    bl_label = "Hide / Show"
-    bl_options = {'INTERNAL', 'UNDO'}
-
-    name: StringProperty(options={'SKIP_SAVE'})  # type: ignore
-
-    def execute(self, context):
-        obj = bpy.data.objects.get(self.name)
-        if obj is None:
-            return {'CANCELLED'}
-        set_hidden(context, [obj], not is_hidden(obj, context.view_layer))
-        return {'FINISHED'}
 
 
 class POLYCOUNT_OT_hide_key(bpy.types.Operator):

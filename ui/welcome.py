@@ -46,9 +46,17 @@ def _invoke_welcome(whats_new=False):
 def _splash_is_open():
     """Blender shows its splash screen when it starts without a file. Python can't ask
     whether it is still open, so at startup we wait for the first click or key, which
-    closes it."""
-    starting_up = not bpy.context.preferences.is_dirty  # enabling in Preferences marks them changed
-    return starting_up and bpy.context.preferences.view.show_splash and not bpy.data.filepath
+    closes it.
+
+    Enabled by hand in Preferences, the click there already closed the splash. That is told
+    apart by the Preferences editor being open, not by the preferences being changed: a
+    script that enables the add-on during startup (development tools do this) changes them
+    too, while the splash is still up."""
+    if not bpy.context.preferences.view.show_splash or bpy.data.filepath:
+        return False
+    in_preferences = any(area.type == 'PREFERENCES'
+                         for window in bpy.context.window_manager.windows for area in window.screen.areas)
+    return not in_preferences
 
 
 def _show_first_screen(whats_new):

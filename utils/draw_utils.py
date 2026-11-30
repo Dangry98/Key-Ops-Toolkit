@@ -18,6 +18,13 @@ def point_shader():
     return gpu.shader.from_builtin('UNIFORM_COLOR')
 
 
+def point_flat_shader():
+    """Builtin shader for drawing POINTS with a color per point (POINT_FLAT_COLOR from 4.5, FLAT_COLOR before)."""
+    if bpy.app.version >= (4, 5, 0):
+        return gpu.shader.from_builtin('POINT_FLAT_COLOR')
+    return gpu.shader.from_builtin('FLAT_COLOR')
+
+
 def draw_points(coords, color, point_size=6.0, shader=None):
     """Draw points using GPU with custom size."""
     if not coords:

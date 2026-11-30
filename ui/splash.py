@@ -97,21 +97,27 @@ def _rect_shader():
     return _shader
 
 
-def _outline(x, y, w, h, r, color, width=2.0, segments=10):
+def _outline(x, y, w, h, r, color, width=2.0, segments=16):
+    """Smooth rounded-rectangle outline, drawn just inside the given box."""
     import math
-    r = min(r, w / 2, h / 2)
+    # the polyline shader anti-aliases and does wide lines on every GPU backend,
+    # where a plain line loop comes out jagged and ignores the line width
+    half = width / 2
+    x, y, w, h = x + half, y + half, w - width, h - width
+    r = max(min(r - half, w / 2, h / 2), 0.0)
     pts = []
     for cx, cy, start in ((x + w - r, y + h - r, 0), (x + r, y + h - r, 90), (x + r, y + r, 180), (x + w - r, y + r, 270)):
         for i in range(segments + 1):
             a = math.radians(start + 90 * i / segments)
             pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
-    sh = _rect_shader()
-    batch = batch_for_shader(sh, 'LINE_LOOP', {"pos": pts})
-    gpu.state.line_width_set(width)
+    pts.append(pts[0])
+    sh = gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR')
+    batch = batch_for_shader(sh, 'LINE_STRIP', {"pos": pts})
     sh.bind()
+    sh.uniform_float("viewportSize", gpu.state.viewport_get()[2:])
+    sh.uniform_float("lineWidth", width)
     sh.uniform_float("color", color)
     batch.draw(sh)
-    gpu.state.line_width_set(1.0)
 
 
 def _rounded(x, y, w, h, r, color, segments=10):
@@ -193,6 +199,9 @@ class KEYOPS_OT_welcome(bpy.types.Operator):
         try:
             self.image = bpy.data.images.load(path, check_existing=False)
             self.image.name = ".Key Ops Welcome Logo"
+            # Non-Color keeps the PNG's sRGB bytes as they are: the overlay draws straight
+            # to the display, so a linear texture would come out darker than the file.
+            self.image.colorspace_settings.name = 'Non-Color'
             self.texture = gpu.texture.from_image(self.image)
         except Exception:
             self.texture = None
@@ -202,6 +211,7 @@ class KEYOPS_OT_welcome(bpy.types.Operator):
                 try:
                     img = bpy.data.images.load(os.path.join(WHATS_NEW_DIR, name), check_existing=False)
                     img.name = f".Key Ops What's New {name}"
+                    img.colorspace_settings.name = 'Non-Color'
                     self.pictures[name] = (img, gpu.texture.from_image(img))
                 except Exception:
                     pass

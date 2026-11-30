@@ -1,6 +1,6 @@
 """Reading the active attribute for the Attributes panel: the active element's value (and whether the selection
 holds different values), the value field following a Geometry Nodes input that reads the attribute (its min,
-max and units), and showing a color attribute with Blender's own Solid shading.
+max and units), and the geometry the viewport overlay (atri_overlay) draws the attribute on.
 
 Everything is read from one snapshot of the mesh, made with numpy from the mesh data (the edit mesh is written
 to it first), never per element in Python, so a million-face mesh stays usable. The snapshot is made in a timer,
@@ -104,38 +104,59 @@ def _snapshot_of(obj, me, name, positions):
     data = {"values": values, "sel": sel, "domain": domain, "type": attr.data_type, "name": attr.name,
             "active": _active_index(obj, domain), "pos": None, "tris": None, "edges": None}
     if positions:
-        co = np.zeros(nv * 3, dtype=np.float32)
-        me.vertices.foreach_get("co", co)
-        co = co.reshape(nv, 3)
-        if domain == 'POINT':
-            data["pos"] = co
-        elif domain == 'EDGE':
-            ev = np.zeros(ne * 2, dtype=np.int32)
-            me.edges.foreach_get("vertices", ev)
-            ev = ev.reshape(ne, 2)
-            data["edges"] = co[ev]                    # (ne, 2, 3)
-            data["pos"] = data["edges"].mean(axis=1)
-        else:
-            centres = np.zeros(nf * 3, dtype=np.float32)
-            me.polygons.foreach_get("center", centres)
-            centres = centres.reshape(nf, 3)
-            if domain == 'FACE':
-                data["pos"] = centres
-                me.calc_loop_triangles()
-                nt = len(me.loop_triangles)
-                tv = np.zeros(nt * 3, dtype=np.int32)
-                tp = np.zeros(nt, dtype=np.int32)
-                me.loop_triangles.foreach_get("vertices", tv)
-                me.loop_triangles.foreach_get("polygon_index", tp)
-                data["tris"] = (co[tv.reshape(nt, 3)], tp)
-            else:  # a corner sits a quarter of the way from its vertex to its face's centre
-                lv = np.zeros(nl, dtype=np.int32)
-                me.loops.foreach_get("vertex_index", lv)
-                totals = np.zeros(nf, dtype=np.int32)
-                me.polygons.foreach_get("loop_total", totals)
-                data["pos"] = co[lv] * 0.75 + np.repeat(centres, totals, axis=0) * 0.25
+        _add_positions(data, me, domain, nv, ne, nf, nl)
         data["matrix"] = np.array(obj.matrix_world, dtype=np.float32)
     return data
+
+
+def _add_positions(data, me, domain, nv, ne, nf, nl):
+    """Geometry for the viewport overlay, in object space: where each element's label goes ("pos"), which way
+    it faces ("nrm", to skip labels on the far side), and the triangles or edges to color."""
+    co = np.zeros(nv * 3, dtype=np.float32)
+    me.vertices.foreach_get("co", co)
+    co = co.reshape(nv, 3)
+    centres = np.zeros(nf * 3, dtype=np.float32)
+    me.polygons.foreach_get("center", centres)
+    centres = centres.reshape(nf, 3)
+    fnrm = np.zeros(nf * 3, dtype=np.float32)
+    me.polygons.foreach_get("normal", fnrm)
+    fnrm = fnrm.reshape(nf, 3)
+    ev = np.zeros(ne * 2, dtype=np.int32)
+    me.edges.foreach_get("vertices", ev)
+    ev = ev.reshape(ne, 2)
+    if domain == 'EDGE':
+        vnrm = np.zeros(nv * 3, dtype=np.float32)
+        me.vertices.foreach_get("normal", vnrm)
+        vnrm = vnrm.reshape(nv, 3)
+        data["edges"] = co[ev]                    # (ne, 2, 3)
+        data["pos"] = data["edges"].mean(axis=1)
+        data["nrm"] = vnrm[ev].sum(axis=1)
+        return
+    # every other domain colors the surface: triangles, each corner knowing its vertex, loop and face; the
+    # edges are drawn over it in Edit Mode, since the colored surface covers Blender's own wire
+    data["wire"] = co[ev].reshape(-1, 3)
+    me.calc_loop_triangles()
+    nt = len(me.loop_triangles)
+    tv = np.zeros(nt * 3, dtype=np.int32)
+    tl = np.zeros(nt * 3, dtype=np.int32)
+    tp = np.zeros(nt, dtype=np.int32)
+    me.loop_triangles.foreach_get("vertices", tv)
+    me.loop_triangles.foreach_get("loops", tl)
+    me.loop_triangles.foreach_get("polygon_index", tp)
+    data["tris"] = {"co": co[tv], "vert": tv, "loop": tl, "face": np.repeat(tp, 3)}
+    if domain == 'POINT':
+        vnrm = np.zeros(nv * 3, dtype=np.float32)
+        me.vertices.foreach_get("normal", vnrm)
+        data["pos"], data["nrm"] = co, vnrm.reshape(nv, 3)
+    elif domain == 'FACE':
+        data["pos"], data["nrm"] = centres, fnrm
+    else:  # a corner sits a third of the way from its vertex to its face's centre
+        lv = np.zeros(nl, dtype=np.int32)
+        me.loops.foreach_get("vertex_index", lv)
+        totals = np.zeros(nf, dtype=np.int32)
+        me.polygons.foreach_get("loop_total", totals)
+        data["pos"] = co[lv] * 0.67 + np.repeat(centres, totals, axis=0) * 0.33
+        data["nrm"] = np.repeat(fnrm, totals, axis=0)
 
 
 def snapshot(context, want_positions=False):
@@ -297,29 +318,6 @@ def socket_spec(sock):
 def kind_of(data_type):
     from .atri_op import LAYERS
     return LAYERS.get(data_type, (None, None))[1]
-
-
-# ---------------------------------------------------------------- viewport preview
-
-def show_in_viewport(context, attr):
-    """Blender's own display of a color attribute: Solid shading colored by the active color attribute."""
-    obj = context.active_object
-    if obj is None or attr is None or attr.data_type not in ('FLOAT_COLOR', 'BYTE_COLOR') \
-            or attr.domain not in ('POINT', 'CORNER'):
-        return False
-    me = obj.data
-    idx = next((n for n, a in enumerate(me.color_attributes) if a.name == attr.name), None)
-    if idx is None:
-        return False
-    me.color_attributes.active_color_index = idx
-    for area in context.screen.areas if context.screen else ():
-        if area.type == 'VIEW_3D':
-            shading = area.spaces.active.shading
-            if shading.type in ('WIREFRAME', 'SOLID'):
-                shading.type = 'SOLID'
-                shading.color_type = 'VERTEX'
-            area.tag_redraw()
-    return True
 
 
 def register():

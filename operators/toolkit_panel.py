@@ -1157,10 +1157,10 @@ def draw_modifier_panel(self, context, draw_header=False):
             op = row.operator("keyops.add_modifier", text=f"FFD {n}x")
             op.subdivisions = n
             op.type = "LATTICE"
-        # a Geometry Nodes trim that follows the selected edges (Edit Mode)
-        row = grid.row(align=False)
-        row.enabled = context.mode == 'EDIT_MESH'
-        row.operator("keyops.edge_trim_live", text="Live Edge Trim", icon="MOD_EDGESPLIT")
+        # a Geometry Nodes trim that follows the selected edges (Edit Mode only)
+        if context.mode == 'EDIT_MESH':
+            row = grid.row(align=False)
+            row.operator("keyops.edge_trim_live", text="Live Edge Trim", icon_value=get_icon("ops_edge_trim"))
 
         # UV
         col = box.column(align=False)
@@ -1190,8 +1190,8 @@ class ModifierPanel(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        return feature_on("toolkit_panel")
-    
+        return feature_on("modifier_toolkit")
+
     def draw(self, context):
        draw_modifier_panel(self, context, draw_header=False)
 

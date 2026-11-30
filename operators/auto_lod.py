@@ -1,19 +1,15 @@
 import bpy.types
 import math
-from ..utils.pref_utils import get_keyops_prefs, get_icon
+from ..utils.pref_utils import get_icon
 from ..utils.node_groups import get_node_group
 
 
-# to do:
-# add X symmetrize option for decimate modifier - DONE
-# orginize menu panel better
-# replace delete small face with delete by mesh island
-# use split edge node instead of modifer
-# place the lods in the current collection?
-# add auto smooth angle
-# add data transfere for normals - DONE
-# Convert Deletesmall Faces/DeleteLooseEdges to function instead
-#option for planar decimation
+# Stable hook points for other add-ons, keep them when editing this file:
+# - draw_lod_panel(self, context, draw_header=False) draws into one box, and draws
+#   props "lod_difference" with layout.prop: extra rows may be added right after it.
+# - Each LOD gets a DECIMATE modifier named "Decimate". A hook may remove it and reduce the
+#   mesh data itself, after setting props.apply_decimate_modifier to False.
+
 
 def delete_small_faces_node_group():
     """Geometry Nodes group that deletes faces smaller than 'Max Face Size' (by area)."""
@@ -48,220 +44,191 @@ def _max_face_size_id(tree):
                 if getattr(item, "in_out", "") == 'INPUT' and item.name == "Max Face Size")
 
 
+def _base_name(name, suffix):
+    """Name without a "<suffix>0" ending, so running again on a LOD0 doesn't stack suffixes."""
+    ending = f"{suffix}0"
+    if suffix and name.endswith(ending) and len(name) > len(ending):
+        return name[:-len(ending)]
+    return name
+
+
+def _delete_old_lods(base, suffix, keep):
+    """Delete the objects named "<base><suffix>1", "<base><suffix>2", ... from an earlier run."""
+    prefix = f"{base}{suffix}"
+    for obj in list(bpy.data.objects):
+        number = obj.name[len(prefix):]
+        if (obj.name.startswith(prefix) and number.isdigit() and int(number) > 0
+                and obj.type == 'MESH' and obj not in keep):
+            mesh = obj.data
+            bpy.data.objects.remove(obj)
+            if mesh.users == 0:
+                bpy.data.meshes.remove(mesh)
+
 
 class AutoLOD(bpy.types.Operator):
     bl_idname = "keyops.auto_lod"
-    bl_label = "Auto LOD"
-    bl_description = "Auto LOD"
+    bl_label = "Generate LODs"
+    bl_description = ("Make lower-detail copies of the selected meshes. "
+                      "Each LOD has fewer faces than the one before it")
     bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT' and any(o.type == 'MESH' for o in context.selected_objects)
 
     def execute(self, context):
         props = context.scene.keyops.auto_lod_props
-        selected_objects = [obj for obj in context.selected_objects if obj.type == 'MESH']
+        sources = [obj for obj in context.selected_objects if obj.type == 'MESH']
+        if not sources:
+            self.report({'WARNING'}, "Select at least one mesh")
+            return {'CANCELLED'}
+
         suffix = props.suffix
-        parent_object = props.lod_parent_object
-        apply_decimate_modifier = props.apply_decimate_modifier
-        amount_of_lods = props.amount_of_lods
-        lod_difference = props.lod_difference / 100.0
-        edge_split = props.edge_split
-        max_face_size = props.max_face_size
-        remove_non_manifold_faces = props.remove_non_manifold_faces
-        multipler = props.multipler
-        transfere_normals = props.transfere_normals
-        transfere_edge_normals = props.transfere_edge_normals
-        create_collection = props.create_collection
-        add_weighted_normals = props.add_weighted_normals
+        keep = 1.0 - props.lod_difference / 100.0
 
-        total_steps = len(selected_objects) * amount_of_lods
-        current_step = 0
+        wm = context.window_manager
+        wm.progress_begin(0, len(sources) * props.amount_of_lods)
+        step = 0
+        made = 0
+        try:
+            for obj in sources:
+                base = _base_name(obj.name, suffix)
+                collections = list(obj.users_collection) or [context.collection]
+                if props.replace_old_lods:
+                    _delete_old_lods(base, suffix, sources)
+                for i in range(1, props.amount_of_lods + 1):
+                    wm.progress_update(step)
+                    step += 1
+                    lod = self.make_lod(context, props, obj, collections, f"{base}{suffix}{i}", keep ** i, i)
+                    made += 1
+                    if props.lod_parent_object:
+                        lod.parent = obj
+                        lod.matrix_parent_inverse = obj.matrix_world.inverted()
+                obj.name = f"{base}{suffix}0"
+        finally:
+            wm.progress_end()
 
-        # Begin progress bar
-        wm = bpy.context.window_manager
-        wm.progress_begin(0, total_steps)
+        self.report({'INFO'}, f"Made {made} LOD{'s' if made != 1 else ''}")
+        return {'FINISHED'}
 
-        orginal_objects = selected_objects.copy()
+    def make_lod(self, context, props, source, collections, name, ratio, level):
+        lod = source.copy()
+        lod.data = source.data.copy()
+        lod.name = name
+        for collection in collections:
+            collection.objects.link(lod)
 
-        # if props.iterativ_lod_suffix:
-        #     for obj in orginal_objects:
-        #         if "_LOD_" in obj.name:
-        #             obj.name = obj.name[:-13]
-        #         obj["LOD"] = str(0)
- 
+        if props.unlock_normals_on_all_lods:
+            with context.temp_override(object=lod, active_object=lod, selected_objects=[lod]):
+                bpy.ops.mesh.customdata_custom_splitnormals_clear()
+
+        if props.edge_split:
+            split = lod.modifiers.new("Edge Split", 'EDGE_SPLIT')
+            split.show_in_editmode = False
+            split.split_angle = math.radians(props.edge_split_angle)
+
+        decimate = lod.modifiers.new("Decimate", 'DECIMATE')
+        decimate.ratio = ratio
+        decimate.use_symmetry = props.keep_symmetry_X
+
+        if props.apply_decimate_modifier:
+            with context.temp_override(object=lod, active_object=lod, selected_objects=[lod]):
+                for mod in list(lod.modifiers):
+                    bpy.ops.object.modifier_apply(modifier=mod.name)
 
         if props.delete_loose_edges:
-            delete_loose_edge = get_node_group("Delete Loose Edge")
+            mod = lod.modifiers.new("Delete Loose Edge", 'NODES')
+            mod.node_group = get_node_group("Delete Loose Edge")
 
-        for obj in selected_objects:
-            for i in range(amount_of_lods):
-                # Update progress cursor
-                wm.progress_update(current_step)
+        if props.remove_non_manifold_faces:
+            tree = bpy.data.node_groups.get("Delete Small Faces") or delete_small_faces_node_group()
+            mod = lod.modifiers.new("Delete Small Faces", 'NODES')
+            mod.node_group = tree
+            mod[_max_face_size_id(tree)] = props.max_face_size * (props.multipler ** (level - 1))
 
-                new_object = obj.copy()
-                new_object.data = obj.data.copy()
+        if props.transfere_normals or props.transfere_edge_normals:
+            mod = lod.modifiers.new("Transfer Normals", 'DATA_TRANSFER')
+            mod.object = source
+            mod.use_object_transform = False
+            if props.transfere_edge_normals:
+                mod.use_edge_data = True
+                mod.data_types_edges = {'SHARP_EDGE'}
+            if props.transfere_normals:
+                mod.use_loop_data = True
+                mod.data_types_loops = {'CUSTOM_NORMAL'}
 
-                # if not props.iterativ_lod_suffix:
-                lod_name = f"{obj.name}{suffix}{(i + 1)}"
-                # else:
-                #     start_prefix = "_LOD_"
+        if props.add_weighted_normals:
+            mod = lod.modifiers.new("Weighted Normals", 'WEIGHTED_NORMAL')
+            mod.keep_sharp = True
 
-                #     lod_name = f"{obj.name}{start_prefix}" + f"{(i + 1)}"
-                #     new_object["LOD"] = str(i + 1)
+        return lod
 
-                new_object.name = lod_name
 
-                if obj.type == 'MESH':
-                    bpy.context.view_layer.objects.active = obj
-                    bpy.context.collection.objects.link(new_object)
-
-                    if edge_split:
-                        split_edge_modifier = new_object.modifiers.new(name="EDGE_SPLIT", type="EDGE_SPLIT")
-                        split_edge_modifier.show_in_editmode = False
-                        split_angle_degrees = props.edge_split_angle
-                        split_angle_radians = math.radians(split_angle_degrees)
-                        split_edge_modifier.split_angle = split_angle_radians
-
-                    decimate_modifier = new_object.modifiers.new(name="Decimate", type='DECIMATE')
-                    decimate_modifier.ratio = (1 - lod_difference) ** (i + 1)
-                    if props.keep_symmetry_X:
-                        decimate_modifier.use_symmetry = True
-
-                    if props.unlock_normals_on_all_lods:
-                        bpy.ops.mesh.customdata_custom_splitnormals_clear()
-
-                    if apply_decimate_modifier:
-                        bpy.ops.object.modifier_apply(modifier="EDGE_SPLIT")
-                        bpy.ops.object.modifier_apply(modifier="Decimate")
-
-                    if parent_object:
-                        new_object.parent = obj
-                        new_object.matrix_parent_inverse = obj.matrix_world.inverted()
-
-                    bpy.context.view_layer.objects.active = new_object
-
-                    if props.delete_loose_edges:
-                        # new_object, not context.object: that one is the pinned/stale object
-                        # when the operator runs from the Properties editor
-                        if new_object.modifiers.get("Delete Loose Edge") is None:
-                            new_object.modifiers.new('Delete Loose Edge', 'NODES')
-                            new_object.modifiers['Delete Loose Edge'].node_group = delete_loose_edge
-
-                    if remove_non_manifold_faces:
-                        tree = bpy.data.node_groups.get("Delete Small Faces") or delete_small_faces_node_group()
-                        modifier = new_object.modifiers.get("Delete Small Faces")
-                        if modifier is None:
-                            modifier = new_object.modifiers.new("Delete Small Faces", 'NODES')
-                        modifier.node_group = tree
-                        modifier[_max_face_size_id(tree)] = max_face_size * (multipler ** i)
-
-                    if transfere_normals or transfere_edge_normals:
-                        mod = new_object.modifiers.new(type='DATA_TRANSFER', name='Transfere_Normals')
-                        mod.object = obj
-                        mod.use_object_transform = False
-
-                    if transfere_edge_normals:
-                        mod.data_types_edges = {'SHARP_EDGE'}
-
-                    if transfere_normals:
-                        mod.data_types_loops = {'CUSTOM_NORMAL'}
-
-                    if add_weighted_normals:
-                        mod = new_object.modifiers.new(type='WEIGHTED_NORMAL', name='Weighted Normals')
-                        mod.keep_sharp = True
-
-                    current_step += 1
-
-        if apply_decimate_modifier:
-            bpy.ops.object.modifier_apply(modifier="Decimate")
-            bpy.ops.object.modifier_apply(modifier="EDGE_SPLIT")
-
-        # End progress bar
-
-        # Rename the original objects with the suffix
-        for obj in orginal_objects:
-            if obj.type == 'MESH':
-                # if props.iterativ_lod_suffix:
-                #     obj.name = obj.name + "_LOD_0_______"
-                # else:
-                    obj.name = f"{obj.name}{suffix}0"
-
-        # create collections for each orginal object and name them the same name as the orginal object - suffix
-        if create_collection:
-            for obj in orginal_objects:
-                # remove the suffix from the name to get the collection name without suffix
-                collection_name = obj.name[:-len(suffix)]
-                collection = bpy.data.collections.new(collection_name)
-                bpy.context.scene.collection.children.link(collection)
-        wm.progress_end()
-
-        return {'FINISHED'}
 def register():
     bpy.utils.register_class(AutoLOD)
-    # bpy.utils.register_class(GenerateLODPanel)
+
 
 def unregister():
     bpy.utils.unregister_class(AutoLOD)
-    # bpy.utils.unregister_class(GenerateLODPanel)
+
+
+def _fold(layout, data, attr, text):
+    """Compact fold-out section: a flat triangle + title row. Returns an indented column
+    for the contents when open, else None."""
+    is_open = getattr(data, attr)
+    row = layout.row()
+    row.alignment = 'LEFT'
+    row.prop(data, attr, text=text, emboss=False,
+             icon='DOWNARROW_HLT' if is_open else 'RIGHTARROW')
+    if not is_open:
+        return None
+    row = layout.row()
+    row.separator(factor=0.5)
+    return row.column()
+
 
 def draw_lod_panel(self, context, draw_header=False):
-    layout = self.layout    
-    box = layout.box()
+    box = self.layout.box()
     props = context.scene.keyops.auto_lod_props
 
     if draw_header:
-        row = box.row()
-        row.label(text="Generate LOD", icon_value=get_icon("mesh_icosphere2"))
-    row = box.row()
+        box.label(text="Generate LOD", icon_value=get_icon("mesh_icosphere2"))
 
-    # if not props.iterativ_lod_suffix:
-    #     row.prop(props, "iterativ_lod_suffix", text="Auto")
-    # else:
-    row.alignment = 'LEFT'
-    row.prop(props, "suffix")
-    # row.prop(props, "iterativ_lod_suffix", text="Auto")
-    row = box.row(align=True)
-    row.prop(props, "lod_parent_object", text="Parent")
+    box.prop(props, "suffix")
+    col = box.column(align=True)
+    col.prop(props, "amount_of_lods", text="LODs")
+    col.prop(props, "lod_difference", text="Reduction")
+    # Hook point: extra rows go here, right after "lod_difference"
 
-    row.prop(props, "keep_symmetry_X", text="Symmetry")
+    col = _fold(box, props, "show_options", "Options")
+    if col:
+        col.prop(props, "replace_old_lods")
+        col.prop(props, "lod_parent_object")
+        col.prop(props, "keep_symmetry_X")
 
-    row = box.row()
-    row.label(text="Transfere Normals:")
-    row = box.row(align=True)
-    row.prop(props, "transfere_normals", text="Face Normals", toggle=True)
-    row.prop(props, "transfere_edge_normals", text="Edge Normals", toggle=True)
+    col = _fold(box, props, "show_normals", "Normals")
+    if col:
+        row = col.row()
+        row.active = not props.add_weighted_normals  # Weighted Normals replaces the copied normals
+        row.prop(props, "transfere_normals")
+        col.prop(props, "transfere_edge_normals")
+        col.prop(props, "add_weighted_normals")
+        col.prop(props, "unlock_normals_on_all_lods")
 
-    row = box.row()
-    row.prop(props, "add_weighted_normals", text="Weighted Normals")
-
-    row = box.row()
-    row.prop(props, "unlock_normals_on_all_lods", text="Unlock Normals")
-
-    row = box.row()
-    row.prop(props, "amount_of_lods", text="Amount of LODs")
-
-    row = box.row()
-    row.prop(props, "lod_difference", text="LOD Difference %")
+    col = _fold(box, props, "show_cleanup", "Cleanup")
+    if col:
+        col.prop(props, "delete_loose_edges")
+        # Each option: its check box, then its settings in one aligned block below it
+        col.prop(props, "remove_non_manifold_faces")
+        sub = col.column(align=True)
+        sub.enabled = props.remove_non_manifold_faces
+        sub.prop(props, "max_face_size")
+        sub.prop(props, "multipler")
+        col.prop(props, "edge_split")
+        sub = col.column(align=True)
+        sub.enabled = props.edge_split
+        sub.prop(props, "edge_split_angle")
 
     row = box.row()
     row.scale_y = 1.4
     row.operator("keyops.auto_lod", text="Generate LODs", icon='MESH_ICOSPHERE')
-
-class GenerateLODPanel(bpy.types.Panel):
-    bl_idname = "OBJECT_PT_generate_lod"
-    bl_label = "Generate LOD"
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = 'Toolkit'
-    bl_options = {'DEFAULT_CLOSED'}
-    # bl_parent_id = "KEYOPS_PT_toolkit_panel"
-
-    @classmethod
-    def poll(cls, context):
-        if context.mode == "OBJECT":
-            return True
-
-    def draw_header(self, context):
-        layout = self.layout
-        layout.label(text="", icon_value=get_icon("mesh_icosphere"))
-
-    def draw(self, context):
-        draw_lod_panel(self, context)

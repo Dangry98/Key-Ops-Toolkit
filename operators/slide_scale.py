@@ -2,9 +2,11 @@
 edges as rails. The surface around the selection keeps its shape: a ring of vertices on a curved surface
 scales along the surface instead of floating off it.
 
-Each selected vertex picks, once, the edge to an unselected neighbour that points most along the way it would
-move (toward or away from the pivot), and moves along that edge as far as plain scaling would move it in that
-direction. Vertices with no such edge (inside the selection) scale as usual.
+Each selected vertex on the selection's border takes the part of the plain move that runs along the surface
+(the part straight off it is dropped) and follows it across the face corner it falls into, as a mix of that
+corner's two edges, so it stays on the surface and neighbouring vertices move together. On a sharp crease or an
+open border it keeps to that crease or border, and a hard corner (a cube corner) stays put. With no face corner
+(a loose wire line) it slides along its best single edge. Vertices inside the selection scale as usual.
 """
 
 import math
@@ -16,6 +18,7 @@ from bpy_extras import view3d_utils
 from mathutils import Matrix, Vector
 
 AXES = {'X': Vector((1, 0, 0)), 'Y': Vector((0, 1, 0)), 'Z': Vector((0, 0, 1))}
+SHARP_ANGLE = math.radians(30.0)  # faces meeting at more than this form a crease the vertices keep to
 
 
 def _pivot(context, objs):
@@ -68,6 +71,7 @@ class _Rails:
                 continue
             co = v.co.copy()
             edges = []
+            sharp = []  # (edge, to an unselected vertex) along creases, corners and open borders
             border = False
             for e in v.link_edges:
                 o = e.other_vert(v)
@@ -75,30 +79,96 @@ class _Rails:
                     border = True
                 d_world = self.m3 @ (o.co - co)
                 if d_world.length > 1e-12:
-                    edges.append((o.co - co, d_world))
-            self.items.append((v, co, mw @ co, edges if border else []))
+                    edge = (o.co - co, d_world, d_world.normalized())
+                    edges.append(edge)
+                    nf = len(e.link_faces)
+                    if nf == 1 or (nf == 2 and e.calc_face_angle(0.0) > SHARP_ANGLE):
+                        sharp.append((edge, not o.select))
+            # On a crease, a corner or an open border, sliding into a face would bend the other faces meeting
+            # there (a cube corner pulled into one side): keep to the sharp edges instead, preferring the ones
+            # leaving the selection, so a corner doesn't slide along its own selected loop.
+            if len(sharp) >= 3 and all(len(e.link_faces) == 2 for e in v.link_edges):
+                rails = []  # a true corner (cube corner): sliding along any edge bends the face across it
+            elif len(sharp) >= 2:
+                outward = [edge for edge, out in sharp if out]
+                rails = outward or [edge for edge, _out in sharp]
+            else:
+                rails = None
+            corners = []
+            if border and rails is None:
+                for loop in v.link_loops:
+                    a_local = loop.link_loop_next.vert.co - co
+                    b_local = loop.link_loop_prev.vert.co - co
+                    a, b = self.m3 @ a_local, self.m3 @ b_local
+                    aa, ab, bb = a.dot(a), a.dot(b), b.dot(b)
+                    det = aa * bb - ab * ab
+                    if det > 1e-12 * max(aa * bb, 1e-24):
+                        corners.append((a_local, b_local, a, b, aa, ab, bb, det))
+            n_world = self.im3.transposed() @ v.normal
+            n_world = n_world.normalized() if n_world.length > 1e-12 else None
+            if border and rails is not None:
+                edges = rails
+            # edges None: inside a selected area (moves freely); an empty list: nowhere to slide (stays)
+            self.items.append((v, co, mw @ co, edges if border else None, corners, n_world, rails is not None))
+
+    @staticmethod
+    def _in_corner(corners, slide):
+        """The face corner the slide direction falls into, as (corner, s, t) with slide ~ s*a + t*b, s, t >= 0.
+        Moving by a mix of the corner's two edges keeps the vertex inside that face, so it stays on the surface
+        and neighbouring vertices don't flip between unrelated edges."""
+        best = None
+        for c in corners:
+            _al, _bl, a, b, aa, ab, bb, det = c
+            ra, rb = a.dot(slide), b.dot(slide)
+            s = (bb * ra - ab * rb) / det
+            t = (aa * rb - ab * ra) / det
+            if s < -1e-9 or t < -1e-9:
+                continue
+            miss = (slide - a * s - b * t).length
+            if best is None or miss < best[3]:
+                best = (c, max(s, 0.0), max(t, 0.0), miss)
+        return best
 
     def apply(self, move_of, clamp, slide_only):
         """move_of(world position) -> where plain transforming would put that point (world)."""
-        for v, co, w, edges in self.items:
+        for v, co, w, edges, corners, n_world, on_crease in self.items:
             disp = move_of(w) - w
-            dist = disp.length
-            if dist < 1e-12:
+            if disp.length < 1e-12:
                 v.co = co
                 continue
-            dn = disp / dist
-            best = max(edges, key=lambda e: e[1].normalized().dot(dn), default=None)
-            along = best[1].normalized().dot(dn) if best is not None else 0.0
-            if best is not None and along > 0.2:
-                d_local, d_world = best
-                frac = (dist / along) / d_world.length  # as far along the edge as the plain move goes that way
+            if edges is None:
+                if slide_only:
+                    v.co = co
+                else:
+                    v.co = co + self.im3 @ disp  # inside a selected area: its neighbours move too
+                continue
+            # Only the part of the move along the surface can be followed: the part straight off it (outward on
+            # a cylinder when scaling a ring) is dropped instead of being forced onto some unrelated edge.
+            # On a crease the vertex normal is a blend of unrelated sides, so the edges take the plain move as is.
+            slide = disp - n_world * disp.dot(n_world) if n_world is not None and not on_crease else disp
+            if slide.length < 1e-12:
+                v.co = co
+                continue
+            hit = self._in_corner(corners, slide)
+            if hit is not None:
+                (a_local, b_local, *_rest), s, t, _miss = hit
+                if clamp:  # never past the end of either edge (the face's far corner, on a quad)
+                    s, t = min(s, 1.0), min(t, 1.0)
+                v.co = co + a_local * s + b_local * t
+                continue
+            # No face corner fits (a loose wire line, an open border): slide along the best single edge.
+            best = max(edges, key=lambda e: e[2].dot(slide), default=None)
+            amount = best[2].dot(slide) if best is not None else 0.0
+            if amount > 1e-9:
+                d_local, d_world, _dir = best
+                # Move by the plain move's share along the edge: never more than the plain move itself, so
+                # neighbouring vertices that pick different edges still land close together.
+                frac = amount / d_world.length
                 if clamp:
                     frac = min(frac, 1.0)
                 v.co = co + d_local * frac
-            elif edges or slide_only:
-                v.co = co  # no edge goes that way: moving freely would leave the surface, so it stays
             else:
-                v.co = co + self.im3 @ disp  # inside a selected area: its neighbours move too
+                v.co = co  # no edge goes that way: moving freely would leave the surface, so it stays
         self.bm.normal_update()
         bmesh.update_edit_mesh(self.obj.data, loop_triangles=True, destructive=False)
 

@@ -132,24 +132,63 @@ class PolyCountProperties(PropertyGroup):
 
 
 class AutoLODProperties(bpy.types.PropertyGroup):
-    suffix: StringProperty(default="_LOD")  # type: ignore
-    iterativ_lod_suffix: BoolProperty(default=True)  # type: ignore
-    lod_parent_object: BoolProperty(default=False)  # type: ignore
+    suffix: StringProperty(
+        name="Suffix", default="_LOD",
+        description="Added to the names, followed by the LOD number. "
+                    "The original becomes LOD 0")  # type: ignore
+    show_options: BoolProperty(name="Options", default=False,
+                               description="Show the LOD options")  # type: ignore
+    show_normals: BoolProperty(name="Normals", default=False,
+                               description="Show the normals settings")  # type: ignore
+    show_cleanup: BoolProperty(name="Cleanup", default=False,
+                               description="Show the cleanup settings")  # type: ignore
+    replace_old_lods: BoolProperty(
+        name="Replace Old LODs", default=True,
+        description="Delete the LODs an earlier run made for the same object before making new ones")  # type: ignore
+    lod_parent_object: BoolProperty(
+        name="Parent", default=False,
+        description="Parent each LOD to its original object")  # type: ignore
     apply_decimate_modifier: BoolProperty(default=False)  # type: ignore
-    amount_of_lods: IntProperty(default=3, min=1)  # type: ignore
-    lod_difference: FloatProperty(default=45.0, min=0.0, max=100.0)  # type: ignore
-    unlock_normals_on_all_lods: BoolProperty(default=False)  # type: ignore
-    edge_split: BoolProperty(default=False)  # type: ignore
-    edge_split_angle: FloatProperty(default=60.0)  # type: ignore
-    max_face_size: FloatProperty(default=0.0005)  # type: ignore
-    remove_non_manifold_faces: BoolProperty(default=False)  # type: ignore
-    multipler: FloatProperty(default=2.0)  # type: ignore
-    delete_loose_edges: BoolProperty(default=True)  # type: ignore
-    keep_symmetry_X: BoolProperty(default=False)  # type: ignore
-    transfere_normals: BoolProperty(default=True)  # type: ignore
-    transfere_edge_normals: BoolProperty(default=True)  # type: ignore
-    create_collection: BoolProperty(default=False)  # type: ignore
-    add_weighted_normals: BoolProperty(default=True)  # type: ignore
+    amount_of_lods: IntProperty(
+        name="LODs", default=3, min=1, soft_max=8,
+        description="How many LODs to make for each selected mesh")  # type: ignore
+    lod_difference: FloatProperty(
+        name="Reduction", default=45.0, min=0.0, max=99.0, subtype='PERCENTAGE', precision=0,
+        description="How many faces each LOD removes from the one before it")  # type: ignore
+    unlock_normals_on_all_lods: BoolProperty(
+        name="Clear Custom Normals", default=False,
+        description="Clear the custom normals of the LODs before reducing them")  # type: ignore
+    edge_split: BoolProperty(
+        name="Edge Split", default=False,
+        description="Split edges sharper than the angle before reducing, so hard edges stay hard")  # type: ignore
+    edge_split_angle: FloatProperty(
+        name="Split Angle", default=60.0, min=0.0, max=180.0, precision=0,
+        description="Edges sharper than this angle, in degrees, are split")  # type: ignore
+    max_face_size: FloatProperty(
+        name="Min Face Area", default=0.0005, min=0.0, precision=5, step=0.01,
+        description="Faces smaller than this area are deleted from LOD 1")  # type: ignore
+    remove_non_manifold_faces: BoolProperty(
+        name="Delete Small Faces", default=False,
+        description="Delete tiny faces from each LOD")  # type: ignore
+    multipler: FloatProperty(
+        name="Growth per LOD", default=2.0, min=1.0, soft_max=10.0,
+        description="Each LOD multiplies Min Face Area by this, so lower LODs lose more small faces")  # type: ignore
+    delete_loose_edges: BoolProperty(
+        name="Delete Loose Edges", default=True,
+        description="Delete edges without faces from each LOD")  # type: ignore
+    keep_symmetry_X: BoolProperty(
+        name="Symmetry X", default=False,
+        description="Keep the LODs symmetrical on the X axis")  # type: ignore
+    transfere_normals: BoolProperty(
+        name="Copy Normals", default=True,
+        description="Copy the custom normals from the original to each LOD. "
+                    "Weighted Normals replaces them when it is on")  # type: ignore
+    transfere_edge_normals: BoolProperty(
+        name="Copy Sharp Edges", default=True,
+        description="Copy the sharp edges from the original to each LOD")  # type: ignore
+    add_weighted_normals: BoolProperty(
+        name="Weighted Normals", default=True,
+        description="Add a Weighted Normal modifier to each LOD")  # type: ignore
 
 
 def _get_correct_uvs(self):

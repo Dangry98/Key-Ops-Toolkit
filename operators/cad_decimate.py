@@ -3,10 +3,53 @@ import os
 import time
 from ..utils.pref_utils import get_keyops_prefs, get_icon
 from ..utils.pref_utils import feature_on
+import re
 import tempfile
 
 
 totall_tris = 0
+
+# Fast Mode off sends objects through OBJ files. The original materials are kept here (with a fake
+# user, so the orphan purge can't remove them while their objects are gone) and put back on the
+# imported objects, which otherwise get copies such as "Steel.001".
+_kept_materials = {}   # material name -> (material, its use_fake_user before)
+
+
+def keep_materials(objects):
+    for obj in objects:
+        for slot in getattr(obj, "material_slots", ()):
+            mat = slot.material
+            if mat is not None and mat.name not in _kept_materials:
+                _kept_materials[mat.name] = (mat, mat.use_fake_user)
+                mat.use_fake_user = True
+
+
+def restore_materials(objects):
+    """Swap the material copies made by the OBJ import for the original materials."""
+    names = sorted(_kept_materials, key=len, reverse=True)   # longest first: "Steel.001" before "Steel"
+    copies = set()
+    for obj in objects:
+        for slot in getattr(obj, "material_slots", ()):
+            mat = slot.material
+            if mat is None or _kept_materials.get(mat.name, (None,))[0] == mat:
+                continue
+            for name in names:
+                if re.fullmatch(re.escape(name) + r"(\.\d{3,})?", mat.name):
+                    copies.add(mat)
+                    slot.material = _kept_materials[name][0]
+                    break
+    for mat in copies:
+        if mat.users == 0:
+            bpy.data.materials.remove(mat)
+
+
+def release_materials():
+    for mat, had_fake_user in _kept_materials.values():
+        try:
+            mat.use_fake_user = had_fake_user
+        except ReferenceError:   # removed meanwhile
+            pass
+    _kept_materials.clear()
 
 class CADDecimate(bpy.types.Operator):
     bl_idname = "keyops.cad_decimate"
@@ -97,6 +140,7 @@ class ExportCADDecimate(bpy.types.Operator):
         os.makedirs(output_directory, exist_ok=True)
         bpy.ops.object.select_all(action='DESELECT')
         preserv_uv = bpy.context.scene.keyops.preserv_uvs
+        keep_materials(export_type)
 
         for obj in export_type:
             if obj.type == 'MESH' or obj.type == 'CURVE' or obj.type == 'FONT' or obj.type == 'SURFACE' or obj.type == 'META':
@@ -105,7 +149,7 @@ class ExportCADDecimate(bpy.types.Operator):
                 export_file = os.path.join(output_directory, f"{obj.name}.obj")
                 #export_file = os.path.join(output_directory, f"{obj.name}.ply")
 
-                bpy.ops.wm.obj_export(filepath=export_file, export_selected_objects=True, export_uv=preserv_uv, export_materials=False)
+                bpy.ops.wm.obj_export(filepath=export_file, export_selected_objects=True, export_uv=preserv_uv, export_materials=True)
                 #bpy.ops.wm.ply_export(filepath=export_file, export_selected_objects=True, export_uv=preserv_uv, ascii_format=True) 
 
                 bpy.ops.object.delete()
@@ -322,11 +366,13 @@ class ImportCADDecimate(bpy.types.Operator):
                     output_file = os.path.join(output_directory, file_name)
 
                     bpy.ops.wm.obj_import(filepath=input_file)
-                
+                    # Original material names again, so the next export writes them, not copies
+                    restore_materials(context.selected_objects)
+
                     self.decimate_type()
 
                     #bpy.ops.wm.ply_export(filepath=output_file, export_selected_objects=True, export_uv=preserv_uv, ascii_format=True)
-                    bpy.ops.wm.obj_export(filepath=output_file, export_selected_objects=True, export_uv=preserv_uv, export_materials=False)
+                    bpy.ops.wm.obj_export(filepath=output_file, export_selected_objects=True, export_uv=preserv_uv, export_materials=True)
 
 
                     bpy.ops.object.delete()
@@ -365,10 +411,12 @@ class ImportAllCADDecimate(bpy.types.Operator):
                 imported_files.append(file_name)  
 
         bpy.ops.wm.obj_import(filepath=input_file, directory=output_directory, files=[{"name": file_name} for file_name in imported_files])
-        
+        restore_materials(context.selected_objects)
+        release_materials()
+
         if bpy.context.scene.keyops.delete_files_after_import:
             for file_name in os.listdir(output_directory):
-                if file_name.endswith(".obj"):  
+                if file_name.endswith((".obj", ".mtl")):
                     input_file = os.path.join(output_directory, file_name)
                     imported_files.append(file_name)  
                     os.remove(input_file)

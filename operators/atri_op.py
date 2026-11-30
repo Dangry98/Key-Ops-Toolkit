@@ -8,10 +8,13 @@ types an older Blender's operator can't set. Works on every mesh in Edit Mode th
 boolean, integer, float, vector, 2D vector and both color types, on points, edges, faces and face corners.
 """
 
+import time
+
 import bmesh
 import bpy.types
 
 from ..utils.pref_utils import feature_on
+from . import atri_overlay as O
 from . import atri_view as V
 
 # attribute data type -> (bmesh layer collection name, kind of value)
@@ -219,10 +222,15 @@ def _run_boolean_fallback(context, action, domain):
 _quiet = {"on": False}  # set while Key Ops itself changes the value field: don't assign it to the selection
 
 
+_edited = {"t": 0.0}  # when the user last changed the value field
+EDIT_HOLD = 1.0  # seconds the field ignores the mesh after an edit, so a drag isn't pulled back to stored values
+
+
 def _live_update(self, context):
     """Changing the value field applies it to the selection right away, like before."""
     if _quiet["on"]:
         return
+    _edited["t"] = time.monotonic()
     if context.mode == 'EDIT_MESH' and _active_attribute(context) is not None:
         run(context, "ASSIGN")
         V.mark_dirty()
@@ -307,6 +315,8 @@ def _follow_selection(data, kind):
     if data is None or data is _shown["data"]:
         return
     _shown["data"] = data
+    if time.monotonic() - _edited["t"] < EDIT_HOLD:
+        return  # this snapshot comes from the user's own edit: the field already holds what they set
     value = V.active_value(data)
     if value is None:
         return
@@ -314,8 +324,17 @@ def _follow_selection(data, kind):
 
 
 def _set_field(kind, value):
-    """Put a value in the Value field without assigning it to the selection."""
+    """Put a value in the Value field without assigning it to the selection. Skipped while the user is editing
+    the field, and when the field already holds about this value (a byte color stores steps of 1/255)."""
+    if time.monotonic() - _edited["t"] < EDIT_HOLD:
+        return None
     wm = bpy.context.window_manager
+    cur = getattr(wm, VALUE_PROPS[kind])
+    new = [float(x) for x in (value if hasattr(value, "__len__") else (value,))]
+    old = list(cur) if hasattr(cur, "__len__") else [float(cur)]
+    tol = 0.5 / 255 + 1e-6 if kind == "COLOR" else 1e-6
+    if all(abs(a - b) <= tol for a, b in zip(old, new)):
+        return None
     _quiet["on"] = True
     try:
         if kind in ("INT", "FLOAT"):
@@ -333,6 +352,15 @@ def _set_field(kind, value):
     return None
 
 
+def _show_toggles(row, wm):
+    """Icon toggles: show the attribute in the viewport, and its values as text."""
+    sub = row.row(align=True)
+    sub.prop(wm, "keyops_atri_show", text="", icon='HIDE_OFF')
+    labels = sub.row(align=True)
+    labels.active = wm.keyops_atri_show
+    labels.prop(wm, "keyops_atri_labels", text="", icon='SMALL_CAPS')
+
+
 def draw_custom_button(self, context):
     if not feature_on("atri_op"):
         return
@@ -342,43 +370,36 @@ def draw_custom_button(self, context):
         return
     layout = self.layout
     attr = obj.data.attributes.active
+    # laid out like Blender's own Vertex Groups panel in Edit Mode: Assign / Remove and Select / Deselect on
+    # one row, the value below it (like the Weight field)
+    row = layout.row()
     if attr is not None and attr.data_type in LAYERS:
         kind = LAYERS[attr.data_type][1]
         # the value field follows a Geometry Nodes input reading this attribute (its min, max and units)
         _mod, sock = V.linked_socket(obj, attr.name) if kind in ("INT", "FLOAT", "VECTOR") else (None, None)
         spec = V.socket_spec(sock)
         _follow_socket(spec)
-        row = layout.row(align=True)
-        row.operator("keyops.atri_op", text="Assign").type = "Assign"
-        row.operator("keyops.atri_op", text="Remove").type = "Remove"
+        sub = row.row(align=True)
+        sub.operator("keyops.atri_op", text="Assign").type = "Assign"
+        sub.operator("keyops.atri_op", text="Remove").type = "Remove"
         if attr.domain != 'CORNER':
-            row.operator("keyops.atri_op", text="Select").type = "Select"
-            row.operator("keyops.atri_op", text="Deselect").type = "Deselect"
-        if kind != "BOOL":
-            # the field shows the active element's value (or the one the selection shares), like Blender's own
-            # Bevel Weight field; changing it assigns it to the selection
-            _follow_selection(V.snapshot(context), kind)
-            layout.prop(wm, VALUE_PROPS[kind], text="Value")
-        if attr.data_type in ('FLOAT_COLOR', 'BYTE_COLOR') and attr.domain in ('POINT', 'CORNER'):
-            layout.operator("keyops.atri_show", text="Show in Viewport", icon='SHADING_SOLID')
+            sub = row.row(align=True)
+            sub.operator("keyops.atri_op", text="Select").type = "Select"
+            sub.operator("keyops.atri_op", text="Deselect").type = "Deselect"
+    has_value = attr is not None and attr.data_type in LAYERS and kind != "BOOL"
+    if has_value:
+        # the field shows the active element's value (or the one the selection shares), like Blender's own
+        # Bevel Weight field; changing it assigns it to the selection. The viewport toggles sit beside it.
+        _follow_selection(V.snapshot(context), kind)
+        row = layout.row()
+        row.prop(wm, VALUE_PROPS[kind], text="Value")
+    if attr is not None:
+        _show_toggles(row, wm)
 
     row = layout.row(align=True)
     row.operator("keyops.atri_op", text="Vertex", icon="VERTEXSEL").type = "Vertex"
     row.operator("keyops.atri_op", text="Edge", icon="EDGESEL").type = "Edge"
     row.operator("keyops.atri_op", text="Face", icon="FACESEL").type = "Face"
-
-
-class KEYOPS_OT_atri_show(bpy.types.Operator):
-    """Show this color attribute in the viewport with Blender's own Solid shading (Color: Attribute)"""
-    bl_idname = "keyops.atri_show"
-    bl_label = "Show in Viewport"
-    bl_options = {'INTERNAL'}
-
-    def execute(self, context):
-        if not V.show_in_viewport(context, _active_attribute(context)):
-            self.report({'WARNING'}, "Only color attributes on points or face corners can be shown")
-            return {'CANCELLED'}
-        return {'FINISHED'}
 
 
 class AtriOP(bpy.types.Operator):
@@ -438,7 +459,7 @@ class AtriOP(bpy.types.Operator):
 
 def register():
     bpy.utils.register_class(AtriOP)
-    bpy.utils.register_class(KEYOPS_OT_atri_show)
+    O.register()
     bpy.types.DATA_PT_mesh_attributes.append(draw_custom_button)
     bpy.types.WindowManager.float_color_value = bpy.props.FloatVectorProperty(size=4, subtype="COLOR", name="Float Color Value", default=(1.0, 1.0, 1.0, 1.0), min=0.0, max=1.0, update=_live_update)
     _define_value_props()
@@ -448,7 +469,7 @@ def register():
 
 def unregister():
     V.unregister()
-    bpy.utils.unregister_class(KEYOPS_OT_atri_show)
+    O.unregister()
     bpy.utils.unregister_class(AtriOP)
     bpy.types.DATA_PT_mesh_attributes.remove(draw_custom_button)
     del bpy.types.WindowManager.float_value

@@ -1,0 +1,377 @@
+"""Viewport overlay for the active attribute: every element colored by its value, the value written next to it,
+and a legend. Works for every attribute type the Attributes panel edits (boolean, integer, float, vector,
+2D vector, both color types) on points, edges, faces and face corners, in any shading mode.
+
+The geometry comes from the cached snapshot in atri_view (read with numpy, refreshed after the mesh changes),
+so drawing never walks the mesh in Python. GPU batches are rebuilt only when a new snapshot comes in, and the
+label layout only when the view or the snapshot changes.
+"""
+
+import blf
+import bpy
+import gpu
+import numpy as np
+from gpu_extras.batch import batch_for_shader
+
+from ..utils.draw_utils import point_flat_shader
+from . import atri_view as V
+
+MAX_LABELS = 400
+TRUE_COLOR = (1.0, 1.0, 1.0)
+
+_handlers = []
+_cache = {"data": None, "batches": None, "range": None, "rgba": None, "labels_key": None, "labels": None}
+
+
+# ---------------------------------------------------------------- values to colors
+
+def _to_display(c):
+    """Linear color values (how color attributes are stored) to the sRGB the overlay shaders draw."""
+    c = np.clip(c, 0.0, 1.0)
+    return np.where(c <= 0.0031308, c * 12.92, 1.055 * np.power(c, 1.0 / 2.4) - 0.055)
+
+
+def _colors(data, opacity):
+    """(n, 4) display colors for the attribute's elements, the way Geometry Nodes' Viewer shows them: a number
+    is its own grey value (0 black, 1 white), a vector its own red, green, blue, a boolean white or black, a
+    color itself; all read as linear values, like the Viewer. Also the (low, high) range for the legend."""
+    vals, dt = data["values"], data["type"]
+    n = len(vals)
+    rgba = np.zeros((n, 4), dtype=np.float32)
+    rng = None
+    if dt in ('FLOAT_COLOR', 'BYTE_COLOR'):
+        rgba[:, :3] = _to_display(vals[:, :3])
+        rgba[:, 3] = np.clip(vals[:, 3], 0.0, 1.0)
+    elif dt == 'BOOLEAN':
+        rgba[:, :3] = vals.astype(np.float32)[:, None]
+        rgba[:, 3] = 1.0
+    elif vals.ndim == 1:
+        f = vals.astype(np.float64)
+        rng = (float(f.min()), float(f.max())) if n else None
+        rgba[:, :3] = _to_display(f)[:, None]
+        rgba[:, 3] = 1.0
+    else:
+        k = min(3, vals.shape[1])
+        rgba[:, :k] = _to_display(vals[:, :k].astype(np.float64))
+        rgba[:, 3] = 1.0
+    rgba[:, 3] *= opacity
+    return rgba, rng
+
+
+# ---------------------------------------------------------------- batches
+
+def _build(data, opacity):
+    rgba, rng = _colors(data, opacity)
+    out = []
+    if data["domain"] == 'EDGE':
+        if len(data["edges"]):
+            sh = gpu.shader.from_builtin('POLYLINE_SMOOTH_COLOR')
+            co = np.ascontiguousarray(data["edges"].reshape(-1, 3), dtype=np.float32)
+            col = np.ascontiguousarray(np.repeat(rgba, 2, axis=0))
+            out.append(("LINES", sh, batch_for_shader(sh, 'LINES', {"pos": co, "color": col})))
+    else:
+        tris = data["tris"]
+        if len(tris["co"]):
+            index = {'POINT': "vert", 'FACE': "face", 'CORNER': "loop"}[data["domain"]]
+            sh = gpu.shader.from_builtin('SMOOTH_COLOR')
+            co = np.ascontiguousarray(tris["co"], dtype=np.float32)
+            col = np.ascontiguousarray(rgba[tris[index]])
+            out.append(("TRIS", sh, batch_for_shader(sh, 'TRIS', {"pos": co, "color": col})))
+        if data["domain"] == 'POINT' and len(data["pos"]):
+            sh = point_flat_shader()
+            pc = rgba.copy()
+            pc[:, 3] = np.where(pc[:, 3] > 0, 1.0, 0.0)
+            out.append(("POINTS", sh, batch_for_shader(sh, 'POINTS', {
+                "pos": np.ascontiguousarray(data["pos"], dtype=np.float32), "color": np.ascontiguousarray(pc)})))
+    if data.get("wire") is not None and len(data["wire"]):
+        sh = gpu.shader.from_builtin('UNIFORM_COLOR')
+        out.append(("WIRE", sh, batch_for_shader(sh, 'LINES', {
+            "pos": np.ascontiguousarray(data["wire"], dtype=np.float32)})))
+    return out, rng, rgba
+
+
+def _current(context):
+    """The snapshot to draw (with positions), or None."""
+    obj = context.active_object
+    if obj is None or obj.type != 'MESH':
+        return None, None
+    data = V.snapshot(context, want_positions=True)
+    if data is None or data.get("pos") is None:
+        return obj, None
+    # the Viewer's own opacity (viewport Overlays > Viewer Node), so both previews look the same
+    overlay = getattr(context.space_data, "overlay", None)
+    opacity = float(getattr(overlay, "viewer_attribute_opacity", 1.0))
+    if _cache["data"] is not data or _cache.get("opacity") != opacity:
+        _cache["batches"], _cache["range"], _cache["rgba"] = _build(data, opacity)
+        _cache["data"], _cache["opacity"], _cache["labels_key"] = data, opacity, None
+    return obj, data
+
+
+# ---------------------------------------------------------------- drawing: the colored mesh
+
+def _draw_view():
+    context = bpy.context
+    wm = context.window_manager
+    if not getattr(wm, "keyops_atri_show", False):
+        return
+    obj, data = _current(context)
+    if data is None:
+        return
+    space = context.space_data
+    xray = space.shading.type == 'WIREFRAME' or space.shading.show_xray
+    rv3d = context.region_data
+    gpu.state.blend_set('ALPHA')
+    gpu.state.depth_mask_set(False)
+    gpu.state.depth_test_set('NONE' if xray else 'LESS_EQUAL')
+    # pull the overlay a little toward the viewer so it doesn't fight the mesh's own depth (like Blender's
+    # polygon offset): in perspective a fixed share of the depth, about 0.1 %, which this offset gives when
+    # scaled by the near clip distance; in orthographic a tiny fixed step
+    proj = gpu.matrix.get_projection_matrix().copy()
+    if rv3d.is_perspective:
+        near = space.clip_start
+        if rv3d.view_perspective == 'CAMERA' and context.scene.camera is not None                 and context.scene.camera.type == 'CAMERA':
+            near = context.scene.camera.data.clip_start
+        proj[2][3] -= 2.0 * near * 0.001
+    else:
+        proj[2][3] -= 1e-5
+    with gpu.matrix.push_pop_projection():
+        gpu.matrix.load_projection_matrix(proj)
+        with gpu.matrix.push_pop():
+            gpu.matrix.multiply_matrix(obj.matrix_world)
+            region = context.region
+            for kind, sh, batch in _cache["batches"] or ():
+                if kind == "WIRE" and obj.mode != 'EDIT':
+                    continue
+                sh.bind()
+                if kind == "WIRE":
+                    sh.uniform_float("color", (0.0, 0.0, 0.0, 0.45))
+                elif kind == "LINES":
+                    sh.uniform_float("viewportSize", (region.width, region.height))
+                    sh.uniform_float("lineWidth", 3.0)
+                elif kind == "POINTS":
+                    gpu.state.point_size_set(6.0)
+                batch.draw(sh)
+    gpu.state.depth_test_set('NONE')
+    gpu.state.blend_set('NONE')
+
+
+# ---------------------------------------------------------------- drawing: labels and legend
+
+def _short(v, dt):
+    if dt == 'BOOLEAN':
+        return "True" if v else "False"
+    if dt in ('FLOAT_COLOR', 'BYTE_COLOR'):  # hex like Blender's color picker (display values), alpha when not 1
+        rgb = _to_display(np.asarray(v[:3], dtype=np.float64))
+        s = "#" + "".join(f"{int(round(c * 255)):02X}" for c in rgb)
+        return s if v[3] >= 0.999 else f"{s} {float(v[3]):.2f}"
+    if np.ndim(v):
+        if dt in ('INT32_2D',):
+            return "(" + ", ".join(str(int(x)) for x in v) + ")"
+        return "(" + ", ".join(f"{float(x):.3f}" for x in v) + ")"
+    if dt in ('INT', 'INT8'):
+        return str(int(v))
+    return f"{float(v):.3f}"
+
+
+def _layout_labels(context, obj, data, cell_w, cell_h):
+    """Screen positions and text of the labels: the selected elements (or all when nothing is selected; for a
+    boolean, the ones set), only those facing the view and on screen, nearest first, one per screen cell (as
+    wide as a label) so they never pile up."""
+    region, rv3d = context.region, context.region_data
+    key = (id(data), tuple(map(tuple, rv3d.perspective_matrix)), tuple(map(tuple, obj.matrix_world)),
+           region.width, region.height, cell_w, cell_h)
+    if key == _cache["labels_key"]:
+        return _cache["labels"]
+    pos, sel = data["pos"], data["sel"]
+    if sel.any():
+        idx = np.flatnonzero(sel)
+    elif data["type"] == 'BOOLEAN':
+        idx = np.flatnonzero(data["values"])
+    else:
+        idx = np.arange(len(pos))
+    labels = []
+    if len(idx):
+        mw = np.array(obj.matrix_world, dtype=np.float64)
+        p = pos[idx].astype(np.float64)
+        wp = p @ mw[:3, :3].T + mw[:3, 3]
+        m = np.array(rv3d.perspective_matrix, dtype=np.float64)
+        clip = wp @ m[:, :3].T + m[:, 3]
+        w = clip[:, 3]
+        ok = w > 1e-6
+        ws = np.where(ok, w, 1.0)
+        x = (clip[:, 0] / ws * 0.5 + 0.5) * region.width
+        y = (clip[:, 1] / ws * 0.5 + 0.5) * region.height
+        ok &= (x >= 0) & (x < region.width) & (y >= 0) & (y < region.height)
+        nrm = data.get("nrm")
+        if nrm is not None:
+            n = nrm[idx].astype(np.float64) @ np.linalg.inv(mw[:3, :3])  # normals to world space
+            vi = np.array(rv3d.view_matrix.inverted(), dtype=np.float64)
+            to_eye = (vi[:3, 3] - wp) if rv3d.is_perspective else vi[:3, 2]
+            facing = (n * to_eye).sum(axis=1)
+            ok &= (facing > 0) | (np.abs(n).sum(axis=1) < 1e-9)
+        keep = np.flatnonzero(ok)
+        keep = keep[np.argsort(w[keep], kind="stable")]
+        cells = np.stack([(x[keep] // cell_w).astype(np.int64), (y[keep] // cell_h).astype(np.int64)], axis=1)
+        _u, first = np.unique(cells, axis=0, return_index=True)
+        keep = keep[np.sort(first)][:MAX_LABELS * 4]
+        # nearest first: a label is placed only when no placed label in the cells around it is too close
+        placed, taken = {}, []
+        for k in keep:
+            cx, cy = int(x[k] // cell_w), int(y[k] // cell_h)
+            if any(abs(px - x[k]) < cell_w and abs(py - y[k]) < cell_h
+                   for i in (-1, 0, 1) for j in (-1, 0, 1) for px, py in placed.get((cx + i, cy + j), ())):
+                continue
+            placed.setdefault((cx, cy), []).append((x[k], y[k]))
+            taken.append(k)
+            if len(taken) >= MAX_LABELS:
+                break
+        vals, dt = data["values"], data["type"]
+        labels = [(float(x[k]), float(y[k]), _short(vals[idx[k]], dt), _label_color(vals[idx[k]], dt, idx[k]))
+                  for k in taken]
+    _cache["labels_key"], _cache["labels"] = key, labels
+    return labels
+
+
+FALSE_TEXT = (0.62, 0.62, 0.62)
+
+
+def _label_color(v, dt, i):
+    """(text color, backing color) of a value's label: a color attribute in its own color, True orange and False
+    grey, numbers and vectors in the color their element is drawn with (lightened). The backing is dark, or
+    light under dark text, so the text reads on any surface."""
+    if dt in ('FLOAT_COLOR', 'BYTE_COLOR'):
+        rgb = tuple(float(c) for c in _to_display(np.asarray(v[:3], dtype=np.float64)))
+    elif dt == 'BOOLEAN':
+        rgb = TRUE_COLOR if v else FALSE_TEXT
+    else:
+        rgba = _cache["rgba"]
+        rgb = tuple(float(c) * 0.7 + 0.3 for c in rgba[i, :3]) if rgba is not None and i < len(rgba) else (1, 1, 1)
+    dark = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2] < 0.3
+    return (*rgb, 1.0), ((0.85, 0.85, 0.85, 0.75) if dark else (0.05, 0.05, 0.05, 0.7))
+
+
+def _text(font, x, y, s, color=(1.0, 1.0, 1.0, 1.0)):
+    blf.position(font, x, y, 0)
+    blf.color(font, *color)
+    blf.draw(font, s)
+
+
+def _draw_pixel():
+    context = bpy.context
+    wm = context.window_manager
+    if not getattr(wm, "keyops_atri_show", False):
+        return
+    obj, data = _current(context)
+    scale = context.preferences.view.ui_scale
+    font = 0
+    blf.size(font, round(11 * scale))
+    blf.enable(font, blf.SHADOW)
+    blf.shadow(font, 3, 0.0, 0.0, 0.0, 1.0)
+    blf.shadow_offset(font, 1, -1)
+    if data is not None and getattr(wm, "keyops_atri_labels", True):
+        text_h = blf.dimensions(font, "0")[1]
+        vals = data["values"]
+        widest = max((blf.dimensions(font, _short(vals[i], data["type"]))[0]
+                      for i in (0, len(vals) // 2, len(vals) - 1)), default=0) if len(vals) else 0
+        cell_w = round(widest + 12 * scale)
+        labels = _layout_labels(context, obj, data, cell_w, round(text_h + 8 * scale))
+        # each label sits on a small backing (dark, or light under dark text) so its color reads on any surface
+        pad_x, pad_y = 3 * scale, 2 * scale
+        backs = {}
+        placed = []
+        for x, y, s, (color, back) in labels:
+            tw = blf.dimensions(font, s)[0]
+            x0, y0 = x - tw / 2, y - text_h / 2
+            backs.setdefault(back, []).append((x0 - pad_x, y0 - pad_y, x0 + tw + pad_x, y0 + text_h + pad_y))
+            placed.append((x0, y0, s, color))
+        _draw_backs(backs)
+        blf.disable(font, blf.SHADOW)
+        for x0, y0, s, color in placed:
+            _text(font, x0, y0, s, color)
+        blf.enable(font, blf.SHADOW)
+    _draw_legend(context, obj, data, font, scale)
+    blf.disable(font, blf.SHADOW)
+
+
+def _draw_backs(backs):
+    sh = gpu.shader.from_builtin('UNIFORM_COLOR')
+    gpu.state.blend_set('ALPHA')
+    for color, rects in backs.items():
+        pos = [p for x0, y0, x1, y1 in rects for p in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]
+        idx = [t for n in range(len(rects)) for t in ((4 * n, 4 * n + 1, 4 * n + 2), (4 * n, 4 * n + 2, 4 * n + 3))]
+        batch = batch_for_shader(sh, 'TRIS', {"pos": pos}, indices=idx)
+        sh.bind()
+        sh.uniform_float("color", color)
+        batch.draw(sh)
+    gpu.state.blend_set('NONE')
+
+
+def _draw_legend(context, obj, data, font, scale):
+    left = 16 * scale
+    if context.preferences.system.use_region_overlap:  # the toolbar sits over the view: start right of it
+        left += sum(r.width for r in context.area.regions if r.type == 'TOOLS' and r.width > 1)
+    y = 22 * scale
+    attr = obj.data.attributes.active if obj is not None and obj.type == 'MESH' else None
+    if attr is None:
+        _text(font, left, y, "No active attribute", (1.0, 0.8, 0.5, 1.0))
+        return
+    if attr.data_type not in V.READ:
+        _text(font, left, y, f"{attr.name}: this type can't be shown", (1.0, 0.8, 0.5, 1.0))
+        return
+    dom = {'POINT': "Vertex", 'EDGE': "Edge", 'FACE': "Face", 'CORNER': "Face Corner"}.get(attr.domain, attr.domain)
+    kind = attr.data_type.replace("_", " ").title().replace("Float2", "2D Vector").replace("Int32 2D", "2D Integer")
+    title = f"{attr.name}  ·  {dom}  ·  {kind}" + ("" if data is not None else "  ·  reading...")
+    if data is not None and data["type"] == attr.data_type and data["domain"] == attr.domain:
+        rng = _cache["range"]
+        if rng is not None:
+            title += f"  ·  {_short(rng[0], data['type'])} to {_short(rng[1], data['type'])}"
+        elif data["type"] == 'BOOLEAN':
+            on = int(data["values"].sum())
+            title += f"  ·  {on} of {len(data['values'])} set"
+    _text(font, left, y, title)
+
+
+# ---------------------------------------------------------------- switching on and off
+
+def _tag_views():
+    wm = bpy.context.window_manager
+    for win in wm.windows if wm is not None else ():
+        for area in win.screen.areas:
+            if area.type == 'VIEW_3D':
+                area.tag_redraw()
+
+
+def set_shown(on):
+    if on and not _handlers:
+        _handlers.append(bpy.types.SpaceView3D.draw_handler_add(_draw_view, (), 'WINDOW', 'POST_VIEW'))
+        _handlers.append(bpy.types.SpaceView3D.draw_handler_add(_draw_pixel, (), 'WINDOW', 'POST_PIXEL'))
+        V.mark_dirty()
+    elif not on and _handlers:
+        bpy.types.SpaceView3D.draw_handler_remove(_handlers[0], 'WINDOW')
+        bpy.types.SpaceView3D.draw_handler_remove(_handlers[1], 'WINDOW')
+        _handlers.clear()
+        _cache.update(data=None, batches=None, range=None, rgba=None, labels_key=None, labels=None)
+    _tag_views()
+
+
+def _on_show(self, context):
+    set_shown(self.keyops_atri_show)
+
+
+def _on_labels(self, context):
+    _tag_views()
+
+
+def register():
+    bpy.types.WindowManager.keyops_atri_show = bpy.props.BoolProperty(
+        name="Show in Viewport", default=False, update=_on_show,
+        description="Color the mesh in the viewport by the active attribute and write each value next to its element")
+    bpy.types.WindowManager.keyops_atri_labels = bpy.props.BoolProperty(
+        name="Values", default=True, update=_on_labels,
+        description="Write the values in the viewport: of the selected elements, or of all when nothing is selected")
+
+
+def unregister():
+    set_shown(False)
+    del bpy.types.WindowManager.keyops_atri_labels
+    del bpy.types.WindowManager.keyops_atri_show

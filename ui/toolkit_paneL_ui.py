@@ -20,7 +20,9 @@ def set_default_panels():
         wm.toolkit_panel_mode |= {'OBJECT'}
 
     if feature_on("toolkit_panel"):
-        wm.toolkit_panel_mode |= {'EDIT', 'MODIFIERS'}
+        wm.toolkit_panel_mode |= {'EDIT'}
+    if feature_on("modifier_toolkit"):
+        wm.toolkit_panel_mode |= {'MODIFIERS'}
 
         
 def get_toolkit_panel_items(scene, context):
@@ -32,6 +34,7 @@ def get_toolkit_panel_items(scene, context):
         items.append(('OBJECT', "", "Object Toolkit (in Object Mode)", get_icon("mesh_cube"), 1))
     if feature_on("toolkit_panel"):
         items.append(('EDIT', "", "Edit Toolkit (in Edit Mode)", get_icon("editmode"), 32))
+    if feature_on("modifier_toolkit"):
         items.append(('MODIFIERS', "", "Modifier Toolkit", get_icon("modifier"), 2))
     if feature_on("auto_lod"):
         items.append(('LOD', "", "Show LOD panel", get_icon("mesh_icosphere2"), 4))
@@ -288,7 +291,12 @@ class NewToolkitPanel(bpy.types.Panel):
         row.scale_x = 12
         row.scale_y = 1.4
         row.alignment = 'EXPAND'
-        row.prop(wm, "toolkit_panel_mode", emboss=True)
+        # The Object button shows only in Object Mode and the Edit button only in Edit Mode
+        in_edit = context.mode == 'EDIT_MESH'
+        hidden = 'OBJECT' if in_edit else 'EDIT'
+        for item in get_toolkit_panel_items(None, context):
+            if item[0] != hidden:
+                row.prop_enum(wm, "toolkit_panel_mode", item[0], text="")
         prefs = get_keyops_prefs()
         # row = layout.row(align=True)
         # row.scale_x = 12
@@ -308,7 +316,6 @@ class NewToolkitPanel(bpy.types.Panel):
         # row.operator("keyops.toggle_toolkit_panel_enum", text="", icon="SORTSIZE", depress=polycount_list, emboss=polycount_list).type = "POLYCOUNT_LIST"
         
         # Object Toolkit in Object Mode, Edit Toolkit in Edit Mode: each with its own button
-        in_edit = context.mode == 'EDIT_MESH'
         if (object and not in_edit) or (edit and in_edit):
             draw_retopology_panel(self, context, draw_header=True)
         if object and not in_edit:
@@ -317,11 +324,7 @@ class NewToolkitPanel(bpy.types.Panel):
             draw_quick_bake_name(self, context, draw_header=True)
         if edit and in_edit and feature_on("toolkit_panel"):
             draw_edit_mode_panel(self, context, draw_header=True)
-        if (object and in_edit and not edit) or (edit and not in_edit and not object):
-            hint = layout.row()
-            hint.active = False
-            hint.label(text="Edit Toolkit: in Edit Mode" if edit else "Object Toolkit: in Object Mode", icon='INFO')
-        if modifiers:
+        if modifiers and feature_on("modifier_toolkit"):
             draw_modifier_panel(self, context, draw_header=True)
         if lod:
             draw_lod_panel(self, context, draw_header=True)

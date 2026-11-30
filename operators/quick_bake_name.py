@@ -16,6 +16,7 @@ import string
 
 from ..utils.pref_utils import get_keyops_prefs
 from ..utils.pref_utils import feature_on
+from ..utils.pref_utils import get_icon
 from ..utils.utilities import force_show_obj
 
  
@@ -348,7 +349,7 @@ def draw_quick_bake_name(self, context, draw_header=False):
         box = layout.box()
         row = box.row(align=True)
         if draw_header:
-            row.label(text="Quick Bake Name", icon='MATSHADERBALL')
+            row.label(text="Quick Bake Name", icon_value=get_icon("quick_bake_name"))
             row = box.row(align=True)
         row.operator("keyops.quick_bake_name", text="Quick Bake Name")
         row.scale_y = 1.3
@@ -383,7 +384,7 @@ class QuickBakeNamePanel(bpy.types.Panel):
         
     def draw_header(self, context):
         layout = self.layout
-        layout.label(icon='MATSHADERBALL')
+        layout.label(icon_value=get_icon("quick_bake_name"))
         
     def draw(self, context):
         draw_quick_bake_name(self, context)

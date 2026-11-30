@@ -28,9 +28,9 @@ const NAV = [
     ["utility-pie", "Utility Pie"], ["uv-pies", "UV Pies"], ["q-menu", "Q Menu"], ["poll", "Poll"], ["sidebar-panels", "Sidebar Panels"], ["hide-ui", "Hide Blender UI"], ["operator-parameters", "Operator Parameters"], ["draw-as", "Draw As"],
   ]},
   { page: "toolkit.html", title: "Toolkit Panel", items: [
-    ["toolkit-panel", "Toolkit Panel"], ["object-toolkit", "Object Toolkit"], ["edit-toolkit", "Edit Toolkit"],
-    ["cad-decimate", "CAD Decimate"], ["auto-lod", "Auto LOD"], ["polycount-list", "Polycount List"],
-    ["quick-bake-name", "Quick Bake Name"], ["quick-export", "Quick Export"], ["material-utils", "Material Utils"],
+    ["toolkit-panel", "Toolkit Panel"], ["object-toolkit", "Object Toolkit"], ["edit-toolkit", "Edit Toolkit"], ["modifier-toolkit", "Modifier Toolkit"],
+    ["cad-decimate", "CAD Decimate"], ["auto-lod", "Auto LOD"], ["polycount-list", "Poly Count List"],
+    ["quick-bake-name", "Bake Names"], ["quick-export", "Quick Export"], ["material-utils", "Material Tools"],
   ]},
   { page: "uv.html", title: "UV", items: [
     ["uv-tools", "UV Tools"], ["smart-uv-sync", "Smart UV Sync"], ["uv-cut", "UV Cut"], ["remove-seam", "Remove Seam"],
