@@ -1,6 +1,6 @@
 import bpy, bmesh
 import inspect
-import numpy as np # type: ignore
+from .lazy_numpy import np
 from mathutils import Vector
 from bl_ui.space_toolsystem_common import ToolSelectPanelHelper
 

@@ -9,7 +9,7 @@ Shape math runs in numpy, so long loops stay fast.
 
 import bmesh
 import bpy
-import numpy as np
+from ..utils.lazy_numpy import np
 from bpy.props import EnumProperty, FloatProperty, IntProperty
 
 from ..utils.utilities import safe_icon

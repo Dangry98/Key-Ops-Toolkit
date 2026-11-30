@@ -151,8 +151,29 @@ def get_icon_data(name):
         return icons_collection[name]
 
     icon = icons_collection.load(name, os.path.join(icons_directory, name + ".png"), "IMAGE")
-    load_icon_now(icon)
+    if _starting:
+        _load_icons_after_startup()
+    else:
+        load_icon_now(icon)
     return icon
+
+
+# While the add-on starts, icons are only registered, not read: the first image read sets up Blender's
+# image loading, which takes about 0.15 s before the window is up but almost nothing once it is. A timer
+# reads them all a moment later, when Blender is running.
+_starting = True
+
+
+def _load_icons_after_startup():
+    if not bpy.app.timers.is_registered(_finish_starting):
+        bpy.app.timers.register(_finish_starting, first_interval=0.5)
+
+
+def _finish_starting():
+    global _starting
+    _starting = False
+    refresh_icons()
+    return None
 
 
 def load_icon_now(icon):
@@ -196,4 +217,6 @@ def register_icon_refresh():
 def unregister_icon_refresh():
     if refresh_icons_after_load in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(refresh_icons_after_load)
+    if bpy.app.timers.is_registered(_finish_starting):
+        bpy.app.timers.unregister(_finish_starting)
 

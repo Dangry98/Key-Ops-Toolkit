@@ -136,7 +136,7 @@ def register():
     if get_keyops_prefs() is not None:
         pie_menus.load_from_disk()  # pies are saved in pie_menus.json in the add-on's user folder
         features.migrate()          # new install: no shortcuts until the welcome screen. Upgrade: keep everything
-        pie_menus.sync_keymaps()
+        pie_menus.sync_keymaps(save=False)  # anything that changed the pies above has saved them already
         welcome.schedule_welcome()
     features.apply_all()            # turn each feature on or off to match its switch in the preferences
 

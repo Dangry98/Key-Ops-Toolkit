@@ -567,6 +567,8 @@ def _changed(self=None, context=None):
 
 
 def _sync_update(self, context):
+    if _loading:
+        return  # reading pies from disk syncs once at the end, not once per field
     sync_keymaps()
 
 
@@ -1309,6 +1311,7 @@ def pies_from_data(prefs, data, merge):
     """Replace the menu list (or, with merge, add/update menus by id) from saved data."""
     global _loading
     _loading = True
+    changed = merge  # an import (merge) is new data; a plain load only changes something when presets are added
     try:
         if not merge:
             prefs.pies.clear()
@@ -1334,6 +1337,7 @@ def pies_from_data(prefs, data, merge):
             _fill(pie, PRESET_BY_ID[pie.preset])
             for field, value in keep.items():
                 setattr(pie, field, value)
+        changed = changed or bool(_refill_uids)
         _refill_uids.clear()
         if not merge:
             # Presets added in a newer Key Ops show up once, switched off; your own pies are untouched
@@ -1343,11 +1347,12 @@ def pies_from_data(prefs, data, merge):
                     pie = _new_pie(prefs)
                     _fill(pie, preset)
                     pie["enabled"] = False
+                    changed = True
         prefs.pies_installed = True
         prefs.active_pie = min(prefs.active_pie, max(0, len(prefs.pies) - 1))
     finally:
         _loading = False
-    sync_keymaps()
+    sync_keymaps(save=changed)  # loaded as saved: nothing new to write
 
 
 def _migrate_pies_1_to_2(data):
@@ -1656,7 +1661,9 @@ def sync_appends():
         _appended.append((cls, fn))
 
 
-def sync_keymaps():
+def sync_keymaps(save=True):
+    """Rebuild the pie shortcuts, menu appends and panels from the pie list. save=False after the pies
+    were just read from pie_menus.json unchanged: writing the same file straight back is wasted work."""
     _remove_pie_keymaps()
     sync_appends()
     schedule_panel_sync()
@@ -1676,7 +1683,8 @@ def sync_keymaps():
                                       key_modifier=pie.key_mod)
             kmi.properties.pie = pie.uid
             _pie_keymaps.append((km, kmi))
-    _changed()  # every structural change ends here, so this keeps pie_menus.json up to date
+    if save:
+        _changed()  # every structural change ends here, so this keeps pie_menus.json up to date
 
 
 def live_count():
@@ -5353,7 +5361,8 @@ def rebuild_icon_rows(wm):
     elif cat == "KEYOPS":
         matches = own
     else:
-        matches = (own if cat == "ALL" else []) + [n for n in _ICON_LIST if cat == "ALL" or _ICON_CAT.get(n) == cat]
+        cats = icon_categories()
+        matches = (own if cat == "ALL" else []) + [n for n in _ICON_LIST if cat == "ALL" or cats.get(n) == cat]
     wm.keyops_icon_rows.clear()
     step = 1 if _grid_lists() else ROW_ICON_COLUMNS  # without grid lists, one list row holds a row of icons
     for i in range(0, len(matches), step):
@@ -5492,7 +5501,17 @@ def _icon_category(name):
 
 
 _ICON_LIST = sorted(n for n in _ICONS if n not in {"NONE", "BLANK1"} and not n.startswith(("BRUSH_", "MATPLANE", "COLORSET_")))
-_ICON_CAT = {n: _icon_category(n) for n in _ICON_LIST}
+_icon_cats = None
+
+
+def icon_categories():
+    """Each icon's palette tab, by icon name. Worked out the first time the palette needs it, not at startup."""
+    global _icon_cats
+    if _icon_cats is None:
+        _icon_cats = {n: _icon_category(n) for n in _ICON_LIST}
+    return _icon_cats
+
+
 # every icon as a search entry: "Mesh Cube" with its picture, so typing "mesh cube" finds MESH_CUBE
 _ICON_SEARCH_ITEMS = [(n, n.replace("_", " ").title(), n, n, i) for i, n in enumerate(_ICON_LIST)]
 
