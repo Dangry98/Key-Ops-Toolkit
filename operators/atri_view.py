@@ -198,7 +198,7 @@ def _refresh():
 @bpy.app.handlers.persistent
 def _on_depsgraph(scene, depsgraph):
     """The mesh changed (values, selection, shape): read it again shortly, once the change settles."""
-    obj = bpy.context.active_object
+    obj = getattr(bpy.context, "active_object", None)  # missing while e.g. the Preferences window is active
     if obj is None or obj.type != 'MESH' or _snap["key"] is None:
         return
     own = _snap.pop("own_update", None)
