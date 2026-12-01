@@ -1384,9 +1384,10 @@ def register():
 def unregister():
     global last_hovered_arrow, last_modal_hovered_arrow
 
-    context = bpy.context
-    if context is not None and context.workspace is not None:
-        context.workspace.status_text_set(None)
+    # no workspace while Blender restricts the context (e.g. switched off while another add-on registers)
+    workspace = getattr(bpy.context, "workspace", None)
+    if workspace is not None:
+        workspace.status_text_set(None)
 
     remove_draw_handlers()
     active_arrows.clear()
