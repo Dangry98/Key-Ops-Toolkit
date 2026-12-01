@@ -452,7 +452,6 @@ def migrate():
                 if f.keys:
                     setattr(p, f"keys_{f.id}", not f.optional)
             p.shortcut_style = "INDUSTRY"
-            p.show_whats_new = True
             p.welcome_version = WELCOME_VERSION
         p.prefs_version = PREFS_VERSION
     if upgrading:

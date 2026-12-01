@@ -252,8 +252,8 @@ def import_file(path, merge=False, names=None):
 # Every simple add-on preference, found automatically, so new features need no extra code.
 
 _SKIP_PREFIXES = ("ui_", "pie_show", "pie_customize", "pie_slot", "active_pie")  # UI state, not settings
-_SKIP = {"rna_type", "bl_idname", "prefs_version", "welcome_version", "last_seen_version",
-         "show_whats_new", "pies", "pies_installed", "style_modified"}
+_SKIP = {"rna_type", "bl_idname", "prefs_version", "welcome_version",
+         "pies", "pies_installed", "style_modified"}
 
 
 def _simple_props(prefs):

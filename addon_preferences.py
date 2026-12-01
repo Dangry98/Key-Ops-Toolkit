@@ -213,8 +213,6 @@ class KeyOpsPreferences(bpy.types.AddonPreferences):
                                   description="Switch every Key Ops shortcut off. Features keep working from menus, panels and F3") # type: ignore
     prefs_version: IntProperty(default=0) # type: ignore
     welcome_version: IntProperty(default=0) # type: ignore
-    show_whats_new: BoolProperty(default=False) # type: ignore
-    last_seen_version: StringProperty(default="") # type: ignore
 
     # ---------------- feature switches, generated from the registry
     for _f in F.FEATURES:
@@ -320,15 +318,6 @@ class KeyOpsPreferences(bpy.types.AddonPreferences):
         layout = self.layout
         from .ui import branding
         branding.draw_header(layout)
-        if self.show_whats_new:
-            box = layout.box()
-            row = box.row()
-            col = row.column(align=True)
-            col.label(text="Key Ops 1.0: every feature and its shortcuts can now be turned on and off separately.")
-            sub = col.row()
-            sub.active = False
-            sub.label(text="Your setup from 0.2 is kept. Menus are now editable in the Custom Menus tab.")
-            row.operator("keyops.dismiss_whats_new", text="Got It")
 
         row = layout.row()
         row.scale_y = 1.3

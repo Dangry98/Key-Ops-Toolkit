@@ -72,23 +72,17 @@ def run():
     check("tabs: Features, Pie Menus, Shortcuts last", tabs == ["FEATURES", "PIES", "SHORTCUTS"], str(tabs))
     W = sys.modules[MOD + ".ui.welcome"]
     BR = sys.modules[MOD + ".ui.branding"]
-    SP = sys.modules[MOD + ".ui.splash"]
-    if os.path.isfile(SP._seen_path()):
-        os.remove(SP._seen_path())  # a fresh install has no record of screens shown
+    if os.path.isfile(W._seen_path()):
+        os.remove(W._seen_path())  # a fresh install has no record of screens shown
     check("new install shows the welcome screen", W.first_screen(p) == 'WELCOME')
-    p.welcome_version = F.WELCOME_VERSION
-    p.last_seen_version = BR.version_text()
-    check("nothing shows again for the same version", W.first_screen(p) is None)
-    p.last_seen_version = "0.0.1"
-    check("an update shows What's New once", W.first_screen(p) == 'WHATS_NEW')
-    SP.mark_seen(p)
-    p.last_seen_version = "0.0.1"   # Blender didn't save its preferences...
-    p.show_whats_new = True         # ...and the 0.2 upgrade asked for What's New again
-    check("What's New never shows twice for one version, even if preferences weren't saved",
-          W.first_screen(p) is None)
-    os.remove(SP._seen_path())
-    p.show_whats_new = False
-    p.last_seen_version = ""
+    W.mark_seen(p)
+    p.welcome_version = 0   # Blender didn't save its preferences...
+    check("the welcome screen never shows twice, even if preferences weren't saved", W.first_screen(p) is None)
+    check("no What's New screen any more", not hasattr(bpy.types, "KEYOPS_OT_show_whats_new")
+          and MOD + ".ui.splash" not in sys.modules and not hasattr(W, "_show_whats_new"))
+    check("the welcome screen is Blender UI (a dialog with a draw method, no overlay drawing)",
+          hasattr(W.KEYOPS_OT_welcome, "draw") and not hasattr(W.KEYOPS_OT_welcome, "modal"))
+    os.remove(W._seen_path())
     p.welcome_version = 0
     check("pies not in Features", not any(f.category == "PIES" or "pie" in f.id for f in F.FEATURES))
 
@@ -660,7 +654,7 @@ def run():
         check("upgrade keeps a pie the user switched off in 0.2 (Cursor)", states["cursor"] is False, str(states))
         check("upgrade keeps a pie the user switched on in 0.2 (Workspace)", states["workspace"] is True)
     check("upgrade keeps 0.2 shortcuts on", any(kmi.type == "DEL" and kmi.active for _k, kmi in addon_items()))
-    check("upgrade shows What's new", p.show_whats_new)
+    check("upgrade shows no screen (no welcome, no What's New)", sys.modules[MOD + ".ui.welcome"].first_screen(p) is None)
 
     # previews draw what the real menus draw
     MC = sys.modules[MOD + ".ui.menu_canvas"]
@@ -693,19 +687,23 @@ def run():
     check("a pie takes extra items after its 8 directions", len(pie.items) == 9 and PM.slot_name(8) == "Extra 1")
     sc = MC.build_blender_pie(pie)
     check("Blender style: the extra items show on top of the pie", any(e.index == 8 for e in sc.els) and sc.boxes)
-    p.pie_style = "MARKING"
+    pie.pie_style = "MARKING"
     sc = MC.build(pie, p)
     check("Marking style: the extra items show as a list under the menu", any(b[8] == 8 for b in sc.marking))
-    p.pie_style = "BLENDER"
+    pie.pie_style = "BLENDER"
     p.pie_slot = 3
     bpy.ops.keyops.menu_item_remove()
     check("a pie's direction can't be removed", len(pie.items) == 9)
     bpy.ops.keyops.menu_item_remove(slot=8)
     check("an extra item can be removed", len(pie.items) == 8)
     bpy.ops.keyops.pie_add(preset="marking_move")
-    check("a Maya preset switches pies to the Marking style", p.pie_style == "MARKING"
-          and PM.key_text(p.pies[p.active_pie]) == "W + Left Mouse", PM.key_text(p.pies[p.active_pie]))
-    p.pie_style = "BLENDER"
+    added = p.pies[p.active_pie]
+    check("a Maya preset is added with the Marking style", added.pie_style == "MARKING" and PM.uses_marking(added)
+          and PM.key_text(added) == "W + Left Mouse", PM.key_text(added))
+    check("the style is per pie: other pies keep theirs", not PM.uses_marking(pie) and pie.pie_style == "BLENDER")
+    data = PM._migrate_pies_15_to_16({"pies": [{"preset": "marking_move"}, {"preset": "cursor"}, {"pie_style": "MARKING"}]})
+    check("old saved pies take the style of the old all-pies setting (Maya presets: Marking)",
+          [d["pie_style"] for d in data["pies"]] == ["MARKING", p.pie_style, "MARKING"], str(data))
     addon_utils.disable(MOD, default_set=True)
 
 

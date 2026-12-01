@@ -1,11 +1,13 @@
 """First-run welcome, cheat sheet and small helper operators for the 1.0 UI."""
 
+import json
+import os
+
 import bpy
-from bpy.props import BoolProperty, IntProperty, StringProperty
+from bpy.props import EnumProperty, StringProperty
 
 from .. import features as F
 from ..utils.pref_utils import get_addon_name, get_keyops_prefs
-from .splash import KEYOPS_OT_welcome, mark_seen, read_seen
 from . import branding
 
 NPANEL_TAB = "Key Ops"
@@ -15,6 +17,49 @@ _MODE_KEYMAPS = {
     'OBJECT': {"Object Mode", "Object Non-modal", "3D View", "3D View Generic", "Window", "Screen", "Property Editor", "Outliner"},
     'EDIT_MESH': {"Mesh", "3D View", "3D View Generic", "Window", "Screen", "Property Editor", "Outliner"},
 }
+
+# The keyboard presets on the welcome screen: id, name, what it does (shown without icons)
+PRESETS = (
+    ("ESSENTIALS", "Essentials", "Tools, panels and menus. No shortcuts. Recommended"),
+    ("BLENDER_PLUS", "Blender+", "Shortcuts and pies only on keys Blender leaves free"),
+    ("INDUSTRY", "Industry", "Maya-style keys: Alt navigation, D pivot and Delete"),
+)
+HIGHLIGHTS = (
+    ("Modeling tools", "Merge, fast loop cut, cutter,", "bevel, mirror and more", 'MESH_CUBE'),
+    ("Custom menus", "Pies, popups, panels, macros.", "Every one is editable", 'MENU_PANEL'),
+    ("N-panel toolkit", "Object, mesh and pipeline", "tools in one place", 'TOOL_SETTINGS'),
+)
+
+_SEEN_FILE = "seen.json"
+
+
+def _seen_path():
+    from ..settings_store import user_dir
+    return os.path.join(user_dir(), _SEEN_FILE)
+
+
+def read_seen():
+    """Whether the welcome screen was shown. Kept in the add-on's own user folder, so it holds even when
+    Blender's preferences aren't saved."""
+    path = _seen_path()
+    if not os.path.isfile(path):  # first run; checked up front so a debugger doesn't stop on the error
+        return {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def mark_seen(p):
+    """The welcome screen was shown: never again."""
+    p.welcome_version = max(p.welcome_version, F.WELCOME_VERSION)
+    try:
+        with open(_seen_path(), "w", encoding="utf-8") as fh:
+            json.dump({"welcome_version": p.welcome_version}, fh)
+    except OSError:
+        pass
 
 
 def _find_view3d(context):
@@ -38,8 +83,8 @@ def _invoke(operator, **props):
     return None
 
 
-def _invoke_welcome(whats_new=False):
-    _invoke(bpy.ops.keyops.welcome, whats_new=whats_new)
+def _invoke_welcome():
+    _invoke(bpy.ops.keyops.welcome)
     return None
 
 
@@ -59,54 +104,92 @@ def _splash_is_open():
     return not in_preferences
 
 
-def _show_first_screen(whats_new):
-    if _splash_is_open():
-        _invoke(bpy.ops.keyops.welcome_wait_for_splash, whats_new=whats_new)
-    else:
-        _invoke_welcome(whats_new)
-    return None
-
-
 def _show_welcome():
-    return _show_first_screen(False)
-
-
-def _show_whats_new():
-    return _show_first_screen(True)
+    if _splash_is_open():
+        _invoke(bpy.ops.keyops.welcome_wait_for_splash)
+    else:
+        _invoke_welcome()
+    return None
 
 
 def first_screen(p):
-    """'WELCOME' for a new install, 'WHATS_NEW' once after each update, otherwise None."""
-    from .branding import version_text
+    """'WELCOME' for a new install (once ever), otherwise None. An update shows nothing."""
     seen = read_seen()
     welcome_version = max(p.welcome_version, int(seen.get("welcome_version", 0) or 0))
-    last_seen = seen.get("last_seen_version") or p.last_seen_version
-    if last_seen == version_text():
-        return None  # this version's screen was shown already: once ever per update
-    if welcome_version < F.WELCOME_VERSION and not p.show_whats_new:
-        return 'WELCOME'
-    if p.show_whats_new or last_seen != version_text():
-        return 'WHATS_NEW'
-    return None
+    return 'WELCOME' if welcome_version < F.WELCOME_VERSION else None
 
 
 def schedule_welcome():
-    """Only the first-install setup screen opens by itself. What's New never pops up on its own: the
-    extensions platform treats update notifications inside Blender as advertising. It's one click away
-    in the add-on's Preferences (KEYOPS_OT_show_whats_new)."""
+    """Only the first-install setup screen opens by itself; updates show nothing."""
     if bpy.app.background:
         return
     if first_screen(get_keyops_prefs()) == 'WELCOME':
         bpy.app.timers.register(_show_welcome, first_interval=1.0)
 
 
-class KEYOPS_OT_show_whats_new(bpy.types.Operator):
-    """Show what changed in this version of Key Ops"""
-    bl_idname = "keyops.show_whats_new"
-    bl_label = "What's New"
+class KEYOPS_OT_welcome(bpy.types.Operator):
+    """Welcome screen: pick which shortcuts Key Ops starts with"""
+    bl_idname = "keyops.welcome"
+    bl_label = "Welcome to Key Ops"
+    bl_options = {'INTERNAL'}
+
+    choice: EnumProperty(name="Keyboard", default="ESSENTIALS",
+                         items=[(sid, name, desc) for sid, name, desc in PRESETS]) # type: ignore
+
+    def invoke(self, context, event):
+        mark_seen(get_keyops_prefs())  # shown once: as soon as it opens, even if Blender is closed before Get Started
+        return context.window_manager.invoke_props_dialog(self, width=560, title="Welcome to Key Ops",
+                                                          confirm_text="Get Started")
+
+    def draw(self, context):
+        layout = self.layout
+        logo = layout.row()
+        logo.alignment = 'CENTER'
+        branding.draw_logo(logo, scale=5.0)
+        sub = layout.row()
+        sub.alignment = 'CENTER'
+        sub.label(text="Modeling tools, menus and shortcuts for Blender")
+        layout.separator()
+
+        cols = layout.grid_flow(row_major=True, columns=3, even_columns=True, align=False)
+        for title, line1, line2, icon in HIGHLIGHTS:
+            col = cols.column(align=True)
+            col.label(text=title, icon=icon)
+            for line in (line1, line2):
+                dim = col.row()
+                dim.active = False
+                dim.label(text=line)
+        layout.separator()
+
+        box = layout.box()
+        box.label(text="How should Key Ops use your keyboard?")
+        row = box.row(align=True)
+        row.scale_y = 1.4
+        row.prop(self, "choice", expand=True)
+        desc = box.row()
+        desc.active = False
+        desc.label(text=next(d for sid, _n, d in PRESETS if sid == self.choice))
+
+        note = layout.row()
+        note.active = False
+        note.alignment = 'CENTER'
+        note.label(text="Every shortcut and menu can be turned on or off later in Preferences.")
+        ver = layout.row()
+        ver.active = False
+        ver.label(text=f"v{branding.version_text()}")
 
     def execute(self, context):
-        _invoke_welcome(True)
+        p = get_keyops_prefs()
+        p.shortcut_style = self.choice
+        F.apply_style(self.choice)
+
+        def open_prefs():
+            try:
+                bpy.ops.preferences.addon_show(module=get_addon_name())
+            except RuntimeError:
+                pass
+            return None
+        bpy.app.timers.register(open_prefs, first_interval=0.1)
         return {'FINISHED'}
 
 
@@ -117,8 +200,6 @@ class KEYOPS_OT_welcome_wait_for_splash(bpy.types.Operator):
     bl_label = "Wait for Splash Screen"
     bl_options = {'INTERNAL'}
 
-    whats_new: BoolProperty(options={'SKIP_SAVE'}) # type: ignore
-
     def invoke(self, context, event):
         context.window_manager.modal_handler_add(self)
         return {'RUNNING_MODAL'}
@@ -127,8 +208,7 @@ class KEYOPS_OT_welcome_wait_for_splash(bpy.types.Operator):
         closes_splash = event.value == 'PRESS' and (
             event.type in {'LEFTMOUSE', 'RIGHTMOUSE', 'MIDDLEMOUSE', 'ESC', 'RET', 'NUMPAD_ENTER'})
         if closes_splash:
-            whats_new = self.whats_new
-            bpy.app.timers.register(lambda: _invoke_welcome(whats_new), first_interval=0.3)
+            bpy.app.timers.register(_invoke_welcome, first_interval=0.3)
             return {'FINISHED', 'PASS_THROUGH'}
         return {'PASS_THROUGH'}
 
@@ -224,17 +304,6 @@ class KEYOPS_OT_shortcut_group_set_key(bpy.types.Operator):
         return {'FINISHED'}
 
 
-class KEYOPS_OT_dismiss_whats_new(bpy.types.Operator):
-    bl_idname = "keyops.dismiss_whats_new"
-    bl_label = "What's New"
-    bl_options = {'INTERNAL'}
-
-
-    def execute(self, context):
-        mark_seen(get_keyops_prefs())
-        return {'FINISHED'}
-
-
 class KEYOPS_OT_shortcut_cheatsheet(bpy.types.Operator):
     bl_idname = "keyops.shortcut_cheatsheet"
     bl_label = "Key Ops Shortcuts"
@@ -302,8 +371,6 @@ classes = (
     KEYOPS_OT_shortcut_group_toggle,
     KEYOPS_OT_shortcut_group_restore,
     KEYOPS_OT_shortcut_group_set_key,
-    KEYOPS_OT_dismiss_whats_new,
-    KEYOPS_OT_show_whats_new,
     KEYOPS_OT_shortcut_cheatsheet,
 )
 
@@ -315,9 +382,7 @@ def register():
 
 
 def unregister():
-    from .splash import close_overlays
-    close_overlays()
-    for fn in (_show_welcome, _show_whats_new):  # switched off before the screen came up
+    for fn in (_show_welcome, _invoke_welcome):  # switched off before the screen came up
         if bpy.app.timers.is_registered(fn):
             bpy.app.timers.unregister(fn)
     branding.unregister()

@@ -39,8 +39,9 @@ def run():
         got = getattr(p, name)
         ok = abs(got - value) < 1e-6 if isinstance(value, float) else got == value
         check(f"setting kept: {name}", ok, f"{got!r}")
-    check("treated as an upgrade, not a fresh install", p.prefs_version == F.PREFS_VERSION and p.show_whats_new)
-    check("What's New is shown instead of the welcome", W.first_screen(p) == 'WHATS_NEW')
+    check("treated as an upgrade, not a fresh install", p.prefs_version == F.PREFS_VERSION
+          and p.welcome_version >= F.WELCOME_VERSION)
+    check("an upgrade shows no screen", W.first_screen(p) is None)
     states = {x.preset: x.enabled for x in p.pies}
     for preset, on in PIES.items():
         check(f"pie kept {'on' if on else 'off'}: {preset}", states.get(preset) == on, str(states.get(preset)))

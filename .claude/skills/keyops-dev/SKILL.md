@@ -20,7 +20,7 @@ ranges, delegate wide searches, and run the fixed finish steps without rediscove
 | One operator per file | `operators/<name>.py` |
 | Toolbar/active tools | `tools/cutter_tool.py`, `tools/fast_loop_cut.py`, `tools/merge_tool.py` |
 | N-panel / Toolkit panel | `operators/toolkit_panel.py`, `ui/toolkit_paneL_ui.py` (note capital L) |
-| Welcome, splash, branding, per-feature settings UI | `ui/` |
+| Welcome dialog, branding, per-feature settings UI | `ui/` |
 | Pref access helpers, icons | `utils/pref_utils.py` (`get_keyops_prefs`) |
 | Geometry Nodes groups | `resources/node_groups.blend` via `utils/node_groups.get_node_group(name)` |
 | Saved settings across reinstalls | `settings_store.py` |

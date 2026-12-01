@@ -156,9 +156,8 @@ def test_whats_new_not_automatic():
         bpy.app.timers.register = real
     import inspect
     src = inspect.getsource(w.schedule_welcome)
-    check("What's New never opens by itself (only the first-install welcome may)",
-          "register(_show_whats_new" not in src and "WELCOME" in src and real_bg)
-    check("What's New can be opened from Preferences", "show_whats_new" in dir(bpy.ops.keyops))
+    check("only the first-install welcome may open by itself", "WELCOME" in src and real_bg)
+    check("What's New is gone", "show_whats_new" not in dir(bpy.ops.keyops) and kind in ('WELCOME', None))
 
 
 def test_header_element_button():
