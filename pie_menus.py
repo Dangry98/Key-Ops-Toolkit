@@ -1107,6 +1107,10 @@ class KeyOpsPie(PropertyGroup):
     tags: StringProperty(name="Tags", update=_changed,
                          description="Words to group your menus by, separated by commas, e.g. modeling, uv. "
                                      "Use the filter beside the search to show one tag") # type: ignore
+    pie_style: EnumProperty(name="Pie Style", default="BLENDER", update=_changed, items=(
+        ("BLENDER", "Blender", "Blender's own pie menu: point at a button, release or click to pick it"),
+        ("MARKING", "Marking", "Marking menu: flick in a direction and release, even before the menu shows. "
+                               "Items that open another menu open it right there, so you can keep flicking"))) # type: ignore
     radius: IntProperty(name="Pie Size", default=0, min=0, max=1000, subtype='PIXEL', update=_changed,
                         description="Marking menus only: how far from the mouse the buttons sit. "
                                     "0 uses Blender's Pie Menu Radius") # type: ignore
@@ -1151,6 +1155,7 @@ def _fill(pie, preset):
     pie.menu_type = preset.get("menu_type", "PIE")
     pie.condition = preset.get("condition", "")
     pie.key_mod = preset.get("key_mod", "NONE")
+    pie.pie_style = preset.get("pie_style", "MARKING" if preset["id"] in MAYA_PRESETS else "BLENDER")
     pie.items.clear()
     # items are (kind, label, icon, idname, props), optionally followed by the item's Show If test
     # and, for settings, how it's drawn (SETTING_STYLES)
@@ -1212,6 +1217,15 @@ def owner_chain(prefs, pie):
     return chain
 
 
+def uses_marking(pie):
+    """True when this pie opens as a marking menu. Each pie menu picks its own style; a submenu follows
+    the menu it belongs to, since a marking menu opens its submenus in place."""
+    if pie is None or pie.menu_type != "PIE":
+        return False
+    chain = owner_chain(get_keyops_prefs(), pie) if pie.owner else []
+    return (chain[0] if chain else pie).pie_style == "MARKING"
+
+
 def listed(pie):
     """Shown in the menu list: top-level menus. A submenu that belongs to a menu is edited from it."""
     return not pie.owner or find_pie(pie.owner) is None
@@ -1245,7 +1259,7 @@ def install_presets(prefs, style):
 # ---------------------------------------------------------------- saving to pie_menus.json
 
 PIE_FIELDS = ("uid", "name", "preset", "enabled", "menu_type", "editor", "key", "ctrl", "shift", "alt",
-              "key_event", "only_mode", "columns", "dialog_mode", "stack_reset", "key_mod", "condition", "radius", "threshold",
+              "key_event", "only_mode", "columns", "dialog_mode", "stack_reset", "key_mod", "condition", "pie_style", "radius", "threshold",
               "append_to", "append_as", "tags", "tab", "owner", "panel_icon", "panel_hide_header", "panel_closed",
               "panel_order", "panel_parent")
 ITEM_FIELDS = ("kind", "label", "icon", "idname", "props", "script", "show_if",
@@ -1254,7 +1268,7 @@ ITEM_FIELDS = ("kind", "label", "icon", "idname", "props", "script", "show_if",
                "call_mode", "enabled", "menu_style", "op_style", "enum_prop", "source", "index", "invert", "decorate",
                "sub_style")
 STEP_FIELDS = ("idname", "props", "interactive")
-PIE_SCHEMA = 15  # bump when the saved layout changes, and add a migration below
+PIE_SCHEMA = 16  # bump when the saved layout changes, and add a migration below
 
 
 def _extra(obj):
@@ -1509,10 +1523,22 @@ def _migrate_pies_14_to_15(data):
     return data
 
 
+def _migrate_pies_15_to_16(data):
+    """Schema 16: the pie style (Blender or Marking) is per pie menu instead of one setting for all of them.
+    Every pie keeps the style the old setting gave it; Maya's marking menu presets are always Marking."""
+    prefs = get_keyops_prefs()
+    old = getattr(prefs, "pie_style", "BLENDER") if prefs is not None else "BLENDER"
+    for p in data.get("pies", []):
+        if isinstance(p, dict) and "pie_style" not in p:
+            p["pie_style"] = "MARKING" if p.get("preset") in MAYA_PRESETS else old
+    return data
+
+
 PIE_MIGRATIONS = {1: _migrate_pies_1_to_2, 2: _migrate_pies_2_to_3, 3: _migrate_pies_3_to_4, 4: _migrate_pies_4_to_5,
                   5: _migrate_pies_5_to_6, 6: _migrate_pies_6_to_7, 7: _migrate_pies_7_to_8, 8: _migrate_pies_8_to_9,
                   9: _migrate_pies_9_to_10, 10: _migrate_pies_10_to_11, 11: _migrate_pies_11_to_12,
-                  12: _migrate_pies_12_to_13, 13: _migrate_pies_13_to_14, 14: _migrate_pies_14_to_15}
+                  12: _migrate_pies_12_to_13, 13: _migrate_pies_13_to_14, 14: _migrate_pies_14_to_15,
+                  15: _migrate_pies_15_to_16}
 
 
 def load_from_disk():
@@ -2598,7 +2624,7 @@ class WM_OT_keyops_call_pie(Operator):
         if not self.direct and not (works_here(context, pie) and condition_ok(context, pie)):
             return {'PASS_THROUGH'}
         self._hold = None
-        marking = pie.menu_type == "PIE" and getattr(get_keyops_prefs(), "pie_style", "BLENDER") == "MARKING"
+        marking = uses_marking(pie)
         # Marking menus open on the press itself, like Maya: no Hold wait, so a fast flick still picks.
         # A quick tap without moving does what the key normally does instead (see the marking menu).
         if pie.key_event == "HOLD" and not self.direct and not marking \
@@ -2668,7 +2694,7 @@ class WM_OT_keyops_call_pie(Operator):
             self._show(context)
             return {'RUNNING_MODAL'}
 
-        if getattr(get_keyops_prefs(), "pie_style", "BLENDER") == "MARKING":
+        if uses_marking(pie):
             # the key to watch for release: the pie's key when a key opened it, else whatever was pressed (Try It)
             key = pie.key if event.type == pie.key or event.type.startswith("TIMER") or event.type == 'NONE' else event.type
             tap_key = pie.key_event == "HOLD" and not self.direct and event.type == pie.key
@@ -3403,10 +3429,7 @@ class KEYOPS_OT_pie_add(Operator):
         prefs = get_keyops_prefs()
         pie = _new_pie(prefs)
         if self.preset in PRESET_BY_ID:
-            _fill(pie, PRESET_BY_ID[self.preset])
-            if self.preset in MAYA_PRESETS and prefs.pie_style != "MARKING":
-                prefs.pie_style = "MARKING"  # Maya's marking menus only work as marking menus
-                self.report({'INFO'}, "Pie menus now use the Marking style, for Maya's marking menus")
+            _fill(pie, PRESET_BY_ID[self.preset])  # Maya's marking menus come with the Marking style
         elif self.menu_type != "PIE":
             names = {"MENU": "My Menu", "DIALOG": "My Dialog", "PANEL": "My Panel", "STACK": "My Stack Key",
                      "STICKY": "My Sticky Key", "MODAL": "My Modal Value", "MACRO_OP": "My Macro"}
@@ -5027,11 +5050,6 @@ class KEYOPS_OT_pie_preset_popup(Operator):
                 marking_heading = True
                 self.layout.separator()
                 self.layout.label(text="Maya Marking Menus")
-                if get_keyops_prefs().pie_style != "MARKING":
-                    note = self.layout.row()
-                    note.active = False
-                    note.label(text="Adding one switches pie menus to the Marking style (Pie Menu Settings)",
-                               icon='INFO')
                 col = self.layout.column(align=True)
                 col.emboss = 'PULLDOWN_MENU'
             split = col.split(factor=0.3, align=True)
@@ -6394,7 +6412,7 @@ def draw_menu_settings(prefs, layout, pie):
             warn = c.row()
             warn.alert = True
             warn.label(text="Blender has no menu, header or panel with that name", icon='ERROR')
-    if pie.menu_type == "PIE" and prefs.pie_style == "MARKING":  # Blender's pies take these from its preferences
+    if uses_marking(pie):  # Blender's pies take these from its preferences
         feel = c.column(align=True)
         feel.prop(pie, "radius", text="Size")
         feel.prop(pie, "threshold", text="Flick Distance")
@@ -6455,10 +6473,13 @@ def draw_pie_feel(prefs, layout, pie=None):
     box = layout.box()
     box.label(text="Pie Menu Settings")
     box.prop(bpy.context.window_manager, "keyops_no_lag_pies")
-    row = box.row(align=True)
-    row.label(text="Style")
-    row.prop(prefs, "pie_style", expand=True)
-    if prefs.pie_style == "MARKING":
+    if pie is not None:  # each pie menu has its own style; a submenu opens the way its top menu does
+        chain = owner_chain(prefs, pie) if pie.owner else []
+        row = box.row(align=True)
+        row.label(text=f"Style of {chain[0].name}" if chain else "Style of this menu")
+        row.prop(chain[0] if chain else pie, "pie_style", expand=True)
+    # the marking look is shared by every marking menu
+    if (uses_marking(pie) if pie is not None else any(uses_marking(p) for p in prefs.pies)):
         look = box.row()
         look.alignment = 'LEFT'
         look.prop(prefs, "pie_show_marking", emboss=False,

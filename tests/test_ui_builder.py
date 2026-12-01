@@ -125,13 +125,13 @@ def main():
         check(f"{kind.lower()}: the preview builds", ok, detail)
     pie = next(p for p in prefs.pies if p.menu_type == "PIE")
     for style in ("BLENDER", "MARKING"):
-        prefs.pie_style = style
+        pie.pie_style = style
         try:
             sc = MC.build(pie, prefs)
             check(f"pie preview builds ({style.title()} style)", len(sc.els) == 8, str(len(sc.els)))
         except Exception:  # noqa: BLE001
             check(f"pie preview builds ({style.title()} style)", False, traceback.format_exc()[-300:])
-    prefs.pie_style = "BLENDER"
+    pie.pie_style = "BLENDER"
 
     # the real menus open
     reg = next(r for r in area.regions if r.type == 'WINDOW')

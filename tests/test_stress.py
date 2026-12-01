@@ -234,7 +234,10 @@ def test_marking_chain(PM, MC):
     sub.items[0].kind, sub.items[0].idname, sub.items[0].label = PM.O, "object.delete", "Deep"
     top = new_menu("PIE", "Chain Top")
     top.items[2].kind, top.items[2].idname, top.items[2].label = PM.SUB, sub.uid, "More"
-    p.pie_style = "MARKING"
+    top.pie_style = "MARKING"
+    sub.owner = top.uid
+    check("a sub-menu opens the way its top menu does", PM.uses_marking(sub) and sub.pie_style == "BLENDER")
+    sub.owner = ""
     p.active_pie, p.pie_slot = list(p.pies).index(top), 2
     sc = MC.build(top, p)
     names = [MC._pm().find_pie(u).name for u in MC._chain]
@@ -248,7 +251,7 @@ def test_marking_chain(PM, MC):
     top.items[2].kind = PM.O  # no longer opens it: the sub-menu goes away
     MC.build(top, p)
     check("marking preview: the sub-menu closes when nothing opens it", len(MC._chain) == 1)
-    p.pie_style = "BLENDER"
+    top.pie_style = "BLENDER"
 
 
 def test_context_menu(PM):

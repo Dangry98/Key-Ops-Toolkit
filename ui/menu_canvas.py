@@ -1383,7 +1383,8 @@ def _panel_style(item):
 
 def build(pie, prefs, hover=None):
     if pie.menu_type == "PIE":
-        if getattr(prefs, "pie_style", "BLENDER") == "MARKING":
+        from ..pie_menus import uses_marking
+        if uses_marking(pie):
             return build_marking_chain(pie, prefs)
         return build_blender_pie(pie, hover)
     if pie.menu_type == "MENU":

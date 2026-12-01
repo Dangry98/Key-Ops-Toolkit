@@ -149,6 +149,8 @@ class KeyOpsPreferences(bpy.types.AddonPreferences):
     pie_show_more: BoolProperty(name="More Options", default=False) # type: ignore
     pie_show_settings: BoolProperty(name="Pie Settings", default=False) # type: ignore
     pie_show_values: BoolProperty(name="My Properties", default=False) # type: ignore
+    # Old setting from when one style applied to every pie menu: each pie menu now has its own pie_style.
+    # Kept only so the pie menus saved before that take the style this gave them (see pie_menus migration 15 to 16).
     pie_style: EnumProperty(name="Pie Style", default="BLENDER", items=(
         ("BLENDER", "Blender", "Blender's own pie menus: point at a button, release or click to pick it"),
         ("MARKING", "Marking", "Marking menus: flick in a direction and release, even before the menu shows. "

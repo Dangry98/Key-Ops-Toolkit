@@ -132,7 +132,9 @@ def run():
             reset_scene('OBJECT' if mode == 'BOOL' else mode, boolean=(mode == 'BOOL'))
             yield
             ev('MOUSEMOVE'); yield
-            p.pie_style = "MARKING" if motion == "marking" else "BLENDER"
+            called = PM.find_pie(props["pie"]) if "pie" in props else None
+            if called is not None:
+                called.pie_style = "MARKING" if motion == "marking" else "BLENDER"
             if motion == "looptool":
                 with bpy.context.temp_override(**ov()):
                     bpy.ops.wm.tool_set_by_id(name=FLC.TOOL_IDNAME)
