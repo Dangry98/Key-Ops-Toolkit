@@ -1,4 +1,4 @@
-"""Build tests/data/trim_cases.blend: meshes for testing Make Edge Trim (and the live trim).
+"""Build tests/data/trim_cases.blend: meshes for testing Make Edge Trim (and the Edge Trim modifier).
 
     blender -b --factory-startup --python tests/data/make_trim_cases.py
 
@@ -53,7 +53,7 @@ def main():
     clear()
     top = lambda a, b: a.z > 0.99 and b.z > 0.99
     o = make("Cube Top Loop", cube(), top, (0, 0, 0))
-    o.data.materials.append(bpy.data.materials.new("Trim Test Material"))  # the live trim must get it
+    o.data.materials.append(bpy.data.materials.new("Trim Test Material"))  # the Edge Trim modifier must get it
 
     bm = bmesh.new()
     bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=16, radius1=1, radius2=1, depth=2)

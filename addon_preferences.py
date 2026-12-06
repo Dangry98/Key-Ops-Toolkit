@@ -310,7 +310,8 @@ class KeyOpsPreferences(bpy.types.AddonPreferences):
             ("COMPACT_LIST", "Compact List", "Compact List", "ALIGN_LEFT", 1)],
         default="COMPACT_LIST") # type: ignore  
     material_list_show_icons: BoolProperty(name="Show Icons", default=True) # type: ignore
-    experimental: BoolProperty(name="Experimental", default=False, description="Enable Experimental Features") # type: ignore
+    experimental: BoolProperty(name="Experimental Features", default=False, update=lambda self, ctx: F.on_experimental_changed(),
+        description="Show and allow tools that are still being worked on (Push / Pull, Smart Extrude)") # type: ignore
 
     # ================================================================ drawing
 
@@ -375,6 +376,10 @@ class KeyOpsPreferences(bpy.types.AddonPreferences):
                        key=lambda f: order.get(f.category, 99))  # stable: keeps the order within a category
         if not shown:
             right.box().label(text="No features match your search.")
+        # tools still being worked on: off and hidden until this is on
+        exp = right.row()
+        exp.alignment = 'RIGHT'
+        exp.prop(self, "experimental")
         headings = len({f.category for f in shown}) > 1  # several categories: a heading above each
         names = {c[0]: c[1] for c in F.CATEGORIES}
         last = None

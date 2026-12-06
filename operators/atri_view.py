@@ -315,6 +315,26 @@ def socket_spec(sock):
             "socket": sock.socket_type, "name": sock.name}
 
 
+# attributes whose meaning is known whatever reads them: weights from 0 to 1 (Key Ops' trim edges, which the Edge
+# Trim modifier reads by name; Blender's bevel weights and creases)
+FACTOR_ATTRIBUTES = ("keyops_trim", "bevel_weight_edge", "bevel_weight_vert", "crease_edge", "crease_vert")
+
+
+def known_spec(name):
+    """min, max and subtype for an attribute whose meaning is known from its name, or None."""
+    if any(name == a or name.startswith(a + "_") for a in FACTOR_ATTRIBUTES):
+        return {"min": 0.0, "max": 1.0, "subtype": 'FACTOR', "unit": None, "socket": "NodeSocketFloat",
+                "name": "Weight"}
+    return None
+
+
+def attribute_spec(obj, name):
+    """The value field's min, max, subtype and units for attribute `name` of obj: from a Geometry Nodes input
+    reading it, else from what the name is known to mean (a 0-1 weight), else None (a plain field)."""
+    _mod, sock = linked_socket(obj, name)
+    return socket_spec(sock) if sock is not None else known_spec(name)
+
+
 def kind_of(data_type):
     from .atri_op import LAYERS
     return LAYERS.get(data_type, (None, None))[1]

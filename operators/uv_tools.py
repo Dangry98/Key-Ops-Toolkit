@@ -1,6 +1,7 @@
 import bmesh
 import bpy
 from ..utils.pref_utils import get_keyops_prefs
+from ..utils.pref_utils import get_icon
 from ..utils.pref_utils import clear_registered_keymaps
 from ..utils.utilities import BLENDER_VERSION, BLENDER_VERSION_MAJOR_POINT_MINOR, set_uv_island_select_mode, operator_exists, can_run_ops
 from ..utils.node_groups import get_node_group
@@ -943,7 +944,7 @@ class UVEDITORSMARTUVSYNC_PT_Panel(bpy.types.Panel):
         row.operator("uv.keyops_isolate_uv_island", text="Isolate UV")
         row.operator("uv.reveal", text="Unhide UV")
         row = layout.row()
-        row.operator("keyops.sharp_from_uv_islands", text="Sharp from UV Islands", icon="MOD_EDGESPLIT")
+        row.operator("keyops.sharp_from_uv_islands", text="Sharp from UV Islands", icon_value=get_icon("ops_sharp_from_uv"))
         row = layout.row()
         row.operator("uv.seams_from_islands", text="Seams from UV Islands")
         row = layout.row()

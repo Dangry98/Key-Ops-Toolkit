@@ -167,7 +167,7 @@ def edge_trim():
     return [("call", scene), ("call", view(dist=7)), ("wait", 0.6),
             ("call", select_edges(lambda e: all(v.co.z > 0.3 for v in e.verts))), ("wait", 0.6),
             ("text", "Make Edge Trim (Mixed): the flanges follow the sloped faces"),
-            ("call", op("keyops.edge_trim", width_a=0.12)), ("wait", 1.5),
+            ("call", op("keyops.edge_trim", width=0.12, by_angle=False)), ("wait", 1.5),
             ("call", lambda c: bpy.ops.object.mode_set(mode='OBJECT')), ("wait", 1.0)]
 
 
@@ -186,7 +186,7 @@ def live_edge_trim():
         bmesh.update_edit_mesh(context.edit_object.data)
     steps = [("call", scene), ("call", view(dist=8)), ("wait", 0.5),
              ("call", select_edges(lambda e: all(v.co.z > 0.99 for v in e.verts))), ("wait", 0.4),
-             ("text", "Live Edge Trim: a Geometry Nodes trim that follows the mesh"),
+             ("text", "Edge Trim modifier: a Geometry Nodes trim that follows the mesh"),
              ("call", op("keyops.edge_trim_live", width=0.15)), ("wait", 0.8), ("call", move_top)]
     for i in range(12):
         steps += [("call", op("transform.translate", value=(0, 0, 0.06))), ("wait", 0.08)]
@@ -194,7 +194,7 @@ def live_edge_trim():
 
 
 def live_trim_gizmos():
-    """Blender 4.3+: the live trim's Width / Second Width / Offset arrows in the viewport."""
+    """Blender 4.3+: the live trim's Width / Offset arrows in the viewport."""
     def scene(context):
         clear(context)
         bpy.ops.mesh.primitive_cube_add(size=2)
@@ -218,7 +218,7 @@ def live_trim_gizmos():
     steps = [("call", scene), ("call", view(dist=7)), ("wait", 0.5),
              ("call", select_edges(lambda e: all(v.co.z > 0.99 for v in e.verts))), ("wait", 0.3),
              ("call", op("keyops.edge_trim_live", width=0.15)), ("wait", 0.5), ("call", to_trim), ("wait", 0.8),
-             ("text", "Live Edge Trim (Blender 4.3+): drag the arrows for width and offset"), ("wait", 0.6)]
+             ("text", "Edge Trim modifier (Blender 4.3+): drag the arrows for width and offset"), ("wait", 0.6)]
     shot = os.environ.get("DEMO_SHOT")
     if shot:
         steps.append(("shot", shot))

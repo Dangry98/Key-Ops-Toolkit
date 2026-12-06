@@ -34,7 +34,7 @@
 param(
     [string]$Version = "5.4",
     [string]$Blender = "",
-    [string[]]$Tests = @("tests/test_registration.py", "tests/test_redesign.py", "tests/test_menu_drawing.py", "tests/test_ui_draw.py", "tests/test_kit_coverage.py", "tests/test_backlog.py", "tests/test_edge_trim.py", "tests/test_cylinder_sides.py", "tests/test_push_pull.py", "tests/test_startup.py"),
+    [string[]]$Tests = @("tests/test_registration.py", "tests/test_redesign.py", "tests/test_menu_drawing.py", "tests/test_ui_draw.py", "tests/test_kit_coverage.py", "tests/test_backlog.py", "tests/test_edge_trim.py", "tests/test_live_trim_robust.py", "tests/test_cylinder_sides.py", "tests/test_push_pull.py", "tests/test_startup.py"),
     [switch]$Full,
     [switch]$Gui
 )

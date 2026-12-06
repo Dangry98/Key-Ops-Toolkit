@@ -30,6 +30,7 @@ def scene(select=()):
             bpy.ops.object.mode_set(mode='OBJECT')
         for o in list(bpy.data.objects):
             bpy.data.objects.remove(o)
+        H.prefs().experimental = True  # (Push / Pull is experimental)
         H.prefs().enable_push_pull = True
         bpy.ops.mesh.primitive_cube_add(size=2)
         bpy.ops.object.mode_set(mode='EDIT')

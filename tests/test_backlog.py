@@ -6,6 +6,7 @@ Exits non-zero on failure.
 """
 
 import importlib
+import math
 import os
 import sys
 import traceback
@@ -445,7 +446,7 @@ def _trim_case(name, build, select, **props):
         if select(e):
             e.select = True
     bmesh.update_edit_mesh(obj.data)
-    res = bpy.ops.keyops.edge_trim(**props)
+    res = bpy.ops.keyops.edge_trim(**{"by_angle": False, "offset": 0.0, **props})
     bpy.ops.object.mode_set(mode='OBJECT')
     trims = [o for o in bpy.data.objects if o is not obj and o.type == 'MESH']
     if res != {'FINISHED'} or len(trims) != 1:
@@ -529,7 +530,7 @@ def test_edge_trim():
     check("Edge Trim (loose edges): makes a trim", trim is not None and len(trim.data.polygons) == 4)
 
     # UVs keep their aspect: U per metre along the trim matches V per metre across it
-    trim, obj, src = _trim_case("uv", cube, top, width_a=0.1, v_min=0.0, v_max=0.2)
+    trim, obj, src = _trim_case("uv", cube, top, width=0.1, strips=5, strip=1)
     uv = trim.data.uv_layers.active.data
     p = max(trim.data.polygons, key=lambda p: p.area)
     loops = list(p.loop_indices)
@@ -721,6 +722,19 @@ def test_attribute_view():
           and abs(wm.float_value - 0.5) < 1e-6, f"{rna.hard_max} {rna.subtype} {wm.float_value}")
     A._apply_spec(None)
     check("Attributes: without such an input the field is plain again", wm.bl_rna.properties["float_value"].subtype == 'NONE')
+    # an attribute whose meaning is known from its name: Edge Trim modifier's edge weights (read by name, no socket
+    # linked), bevel weights, creases: a 0-1 slider
+    for name in ("keyops_trim", "keyops_trim_3", "bevel_weight_edge", "crease_vert"):
+        A._apply_spec(V.attribute_spec(obj, name))
+        A._quiet["on"] = True
+        wm.float_value = 3.0
+        A._quiet["on"] = False
+        rna = wm.bl_rna.properties["float_value"]
+        check(f"Attributes: {name}'s value field is a 0-1 slider (it can't go over 1)",
+              rna.hard_max == 1.0 and rna.hard_min == 0.0 and rna.subtype == 'FACTOR' and abs(wm.float_value - 1.0) < 1e-6,
+              f"{rna.hard_min} {rna.hard_max} {rna.subtype} {wm.float_value}")
+    check("Attributes: any other attribute's field stays plain", V.attribute_spec(obj, "my_values") is None)
+    A._apply_spec(None)
     # Use Active Value
     for v in bm.verts:
         v.select_set(v.index == 2)
@@ -1022,7 +1036,7 @@ def test_edge_trim_live():
     for e in bm.edges:
         e.select_set(all(v.co.z > 0.99 for v in e.verts))
     bmesh.update_edit_mesh(obj.data)
-    res = bpy.ops.keyops.edge_trim_live(width=0.1, offset=0.0)
+    res = bpy.ops.keyops.edge_trim_live(width=0.1, offset=0.0, by_angle=False)
     trim = next((o for o in bpy.data.objects if o.name.endswith("_Trim")), None)
     bpy.ops.object.mode_set(mode='OBJECT')
     dg = bpy.context.evaluated_depsgraph_get()
@@ -1030,9 +1044,10 @@ def test_edge_trim_live():
     faces = len(ev.polygons) if ev else 0
     on_cube = ev is not None and all(max(abs(c) for c in v.co) > 0.999 for v in ev.vertices)
     uv_ok = ev is not None and ev.uv_layers.get("UVMap") is not None
-    check("Live Edge Trim: a trim object with a modifier sweeping the marked edges (8 faces round the top)",
+    # 4 edges x 2 flanges (no extra edge loops)
+    check("Edge Trim modifier: a trim object with a modifier sweeping the marked edges (8 faces round the top)",
           res == {'FINISHED'} and faces == 8, f"{res} faces {faces}")
-    check("Live Edge Trim: wraps the top edges, lying on the cube's faces, with UVs", on_cube and uv_ok)
+    check("Edge Trim modifier: wraps the top edges, lying on the cube's faces, with UVs", on_cube and uv_ok)
     if trim:
         trim.evaluated_get(dg).to_mesh_clear()
     # live: move a top vertex of the source and the trim follows
@@ -1041,8 +1056,358 @@ def test_edge_trim_live():
     dg = bpy.context.evaluated_depsgraph_get()
     ev2 = trim.evaluated_get(dg).to_mesh()
     top = max(v.co.z for v in ev2.vertices)
-    check("Live Edge Trim: follows changes to the source mesh", top > 1.2, f"top {top:.3f}")
+    check("Edge Trim modifier: follows changes to the source mesh", top > 1.2, f"top {top:.3f}")
     trim.evaluated_get(dg).to_mesh_clear()
+
+
+
+def test_edge_trim_live_object_mode():
+    et = sys.modules[MOD + ".operators.edge_trim"]
+    pv = sys.modules[MOD + ".ui.trim_preview"]
+    clear_scene()
+    bpy.ops.mesh.primitive_cube_add(size=2)
+    obj = bpy.context.object
+    res = bpy.ops.keyops.edge_trim_live(width=0.1, offset=0.0)
+    trim = bpy.context.active_object
+    mod = trim.modifiers[0] if trim is not obj and trim.modifiers else None
+    dg = bpy.context.evaluated_depsgraph_get()
+    faces = len(trim.evaluated_get(dg).to_mesh().polygons) if mod else 0
+    if mod:
+        trim.evaluated_get(dg).to_mesh_clear()
+    check("Edge Trim modifier (Object Mode): a trim on every sharp edge (12 cube edges, 2 faces each)",
+          res == {'FINISHED'} and faces == 24, f"{res} faces {faces}")
+    check(f"Edge Trim modifier: the modifier carries the version (v{et.version_text(et.LIVE_VERSION)})",
+          mod is not None and mod.name == et.live_mod_name() and et.live_version(mod.node_group) == et.LIVE_VERSION,
+          mod.name if mod else "no modifier")
+    # Angle mode follows the threshold: no cube edge is sharper than 100 degrees
+    from importlib import import_module
+    tp = import_module(MOD + ".operators.toolkit_panel")
+    tp.set_gn_input(mod, "Angle", 1.75)
+    trim.update_tag()
+    dg = bpy.context.evaluated_depsgraph_get()
+    faces = len(trim.evaluated_get(dg).to_mesh().polygons)
+    trim.evaluated_get(dg).to_mesh_clear()
+    check("Edge Trim modifier (Angle mode): edges under the angle get no trim", faces == 0, f"faces {faces}")
+    tp.set_gn_input(mod, "Angle", 0.5)
+    tp.set_gn_input(mod, "Width", 0.2)
+
+    # an older group in the file (v1 had no version stored): asked to update, settings kept
+    del mod.node_group["keyops_version"]
+    mod.name = "Edge Trim (Live)"
+    check("Edge Trim modifier: an older modifier in the file is found", len(et.outdated_live_groups()) == 1)
+    check("Edge Trim modifier: a newer add-on never updates a file's trims by itself (no prompt)",
+          not hasattr(et, "ask_to_update_soon"))
+    check("Edge Trim modifier: the update prompt has a Skip button", hasattr(bpy.ops.keyops, "edge_trim_update_skip")
+          and bpy.ops.keyops.edge_trim_update_skip() == {'FINISHED'})
+    res = bpy.ops.keyops.edge_trim_live_update()
+    width = None
+    if bpy.app.version >= (5, 2) and hasattr(mod, "properties"):
+        width = getattr(mod.properties.inputs, tp.gn_input_id(mod, "Width")).value
+    else:
+        width = mod[tp.gn_input_id(mod, "Width")]
+    dg = bpy.context.evaluated_depsgraph_get()
+    faces = len(trim.evaluated_get(dg).to_mesh().polygons)
+    trim.evaluated_get(dg).to_mesh_clear()
+    check("Edge Trim modifier: Update Live Trims moves it to the latest version, keeping its settings",
+          res == {'FINISHED'} and et.live_version(mod.node_group) == et.LIVE_VERSION and abs(width - 0.2) < 1e-6
+          and mod.name == et.live_mod_name() and not et.outdated_live_groups(), f"{res} width {width}")
+    check("Edge Trim modifier: the old group is gone after the update",
+          [g.name for g in bpy.data.node_groups if et.is_live_group(g)] == [et.LIVE_GROUP],
+          str([g.name for g in bpy.data.node_groups if et.is_live_group(g)]))
+    # (an update keeps the settings as they were: here Angle mode, so still every cube edge)
+    check("Edge Trim modifier: an updated trim keeps its Mode (Angle: all 12 cube edges)", faces == 24, f"faces {faces}")
+    # an update from a group that differs in any way (inputs gone, added, turned into another kind): what still fits
+    # keeps its value, the rest starts at its default, and the trim still works
+    old = bpy.data.node_groups[et.LIVE_GROUP].copy()
+    old["keyops_version"] = "1.2"
+    items = {i.name: i for i in old.interface.items_tree if i.item_type == 'SOCKET' and i.in_out == 'INPUT'}
+    old.interface.remove(items["UV Width"])
+    old.interface.new_socket("Gone", in_out='INPUT', socket_type='NodeSocketFloat')
+    old.interface.remove(items["Offset Y"])
+    old.interface.new_socket("Offset Y", in_out='INPUT', socket_type='NodeSocketInt')  # (another kind now)
+    mod.node_group = old
+    for name, value in (("Width", 0.15), ("Trim Count", 5), ("Gone", 3.0), ("Offset Y", 2)):
+        tp.set_gn_input(mod, name, value)
+    et.set_live_mode(mod, True)
+    check("Edge Trim modifier: a changed older group is offered the update", len(et.outdated_live_groups()) == 1)
+    res = bpy.ops.keyops.edge_trim_live_update()
+    trim.update_tag()
+    dg = bpy.context.evaluated_depsgraph_get()
+    faces = len(trim.evaluated_get(dg).to_mesh().polygons)
+    trim.evaluated_get(dg).to_mesh_clear()
+    vals = {n: pv.mod_input(mod, n) for n in ("Width", "Trim Count", "UV Width", "Offset Y", "Gone")}
+    check("Edge Trim modifier: updating from a changed group keeps what still fits, defaults the rest, and works",
+          res == {'FINISHED'} and et.live_version(mod.node_group) == et.LIVE_VERSION and abs(vals["Width"] - 0.15) < 1e-6
+          and vals["Trim Count"] == 5 and abs(vals["UV Width"] - 1.0) < 1e-6 and abs(vals["Offset Y"]) < 1e-6
+          and vals["Gone"] is None and faces == 24, f"{res} {vals} faces {faces}")
+    # another build of the same version (the add-on's group changed without the number going up): offered the update
+    # too, and moved to the add-on's own build
+    stale = bpy.data.node_groups[et.LIVE_GROUP].copy()
+    stale["keyops_build"] = "older-build"
+    mod.node_group = stale
+    check("Edge Trim modifier: the add-on knows its group's build", bool(et.LIVE_BUILD), str(et.LIVE_BUILD))
+    check("Edge Trim modifier: a trim on another build of the same version is offered the update",
+          len(et.outdated_live_groups()) == 1 and et.live_version(stale) == et.LIVE_VERSION)
+    res = bpy.ops.keyops.edge_trim_live_update()
+    check("Edge Trim modifier: ... and the update moves it to the add-on's build",
+          res == {'FINISHED'} and mod.node_group.get("keyops_build") == et.LIVE_BUILD and not et.outdated_live_groups(),
+          f"{res} {mod.node_group.get('keyops_build')}")
+    vt = et.version_text(et.LIVE_VERSION)
+    check(f"Edge Trim modifier: versions go in small steps (now v{vt}, major.minor); older: 1.0 and the development builds",
+          et.LIVE_VERSION[0] == 1 and len(et.LIVE_VERSION) == 2 and mod.name.endswith("v" + vt)
+          and (1, 0) < et.LIVE_VERSION and (1, 0, 4) < et.LIVE_VERSION and et.live_version(mod.node_group) == et.LIVE_VERSION,
+          mod.name)
+    mod.node_group["keyops_version"] = 4  # a trim from a development build
+    check("Edge Trim modifier: a trim from a development build is offered the update", len(et.outdated_live_groups()) == 1)
+    mod.node_group["keyops_version"] = et.version_text(et.LIVE_VERSION)
+
+
+
+def test_edge_trim_live_settings():
+    et = sys.modules[MOD + ".operators.edge_trim"]
+    tp = sys.modules[MOD + ".operators.toolkit_panel"]
+    pv = sys.modules[MOD + ".ui.trim_preview"]
+    check("Edge Trim modifier: strips count from the top of the sheet",
+          et.strip_range(4, 1) == (0.75, 1.0) and et.strip_range(4, 4) == (0.0, 0.25) and et.strip_range(4, 9) == (0.0, 0.25))
+    clear_scene()
+    sheet = bpy.data.materials.new("Sheet")
+    bpy.ops.mesh.primitive_cube_add(size=2)
+    obj = bpy.context.object
+    obj.data.materials.append(bpy.data.materials.new("Own"))
+    res = bpy.ops.keyops.edge_trim_live(material="Sheet", strips=4, strip=2, uv_scale=2.0, edge_loops=2)
+    trim = bpy.context.active_object
+    mod = pv.live_mod(trim)
+    vals = {n: pv.mod_input(mod, n) for n in ("Trim Count", "Trim Index", "UV per Metre", "Extra Edge Loops", "Material")} \
+        if mod else {}
+    dg = bpy.context.evaluated_depsgraph_get()
+    uv = trim.evaluated_get(dg).data.uv_layers.get("UVMap")
+    vs = [d.uv[1] for d in uv.data] if uv else []
+    check("Edge Trim modifier: the redo panel's material and trim sheet strip go to the modifier (Trim Count and Trim Index in it too)",
+          res == {'FINISHED'} and vals.get("Material") == sheet and trim.data.materials[:] == [sheet]
+          and vals["Trim Count"] == 4 and vals["Trim Index"] == 2
+          and abs(vals["UV per Metre"] - 2.0) < 1e-6 and vals["Extra Edge Loops"] == 2, str(vals))
+    check("Edge Trim modifier: Trim Count and Trim Index put the UVs on that trim (2 of 4: V 0.5-0.75)",
+          vs and abs(min(vs) - 0.5) < 1e-4 and abs(max(vs) - 0.75) < 1e-4, f"{min(vs):.3f}-{max(vs):.3f}" if vs else "none")
+    activate = bpy.context.view_layer.objects
+    activate.active = obj
+    for o in bpy.context.selected_objects:
+        o.select_set(False)
+    obj.select_set(True)
+    res = bpy.ops.keyops.edge_trim_live(material="Missing")
+    check("Edge Trim modifier: a material that isn't in the file falls back to the source's",
+          res == {'FINISHED'} and pv.mod_input(pv.live_mod(bpy.context.active_object), "Material") == obj.data.materials[0])
+    # the settings are kept only for the session, by Blender (its last used operator settings): nothing on disk
+    store = sys.modules[MOD + ".settings_store"]
+    for o in bpy.context.selected_objects:
+        o.select_set(False)
+    obj.select_set(True)
+    activate.active = obj
+    bpy.ops.keyops.edge_trim_live(width=0.07, strips=6, strip=5)
+    bpy.ops.keyops.edge_trim(width=0.07)
+    check("Edge Trim: the settings aren't written to disk (Blender keeps them for the session)",
+          not any(store.has_file(n) for n in ("live_edge_trim", "edge_trim"))
+          and not any(n in store._sections for n in ("live_edge_trim", "edge_trim")),
+          str([n for n in ("live_edge_trim", "edge_trim") if store.has_file(n) or n in store._sections]))
+    # the preview's texture: the normal map, else base color
+    mat = bpy.data.materials.new("Tex")
+    mat.use_nodes = True
+    nt = mat.node_tree
+    bsdf = nt.nodes.get("Principled BSDF")
+    img_n = bpy.data.images.new("nrm", 4, 4)
+    tex_n = nt.nodes.new("ShaderNodeTexImage")
+    tex_n.image = img_n
+    nmap = nt.nodes.new("ShaderNodeNormalMap")
+    nt.links.new(tex_n.outputs["Color"], nmap.inputs["Color"])
+    nt.links.new(nmap.outputs["Normal"], bsdf.inputs["Normal"])
+    first = pv.sheet_image(mat)
+    img_c = bpy.data.images.new("col", 4, 4)
+    tex_c = nt.nodes.new("ShaderNodeTexImage")
+    tex_c.image = img_c
+    nt.links.new(tex_c.outputs["Color"], bsdf.inputs["Base Color"])
+    second = pv.sheet_image(mat)
+    check("Trim sheet preview: shows the normal map, else the base color texture",
+          first == (img_n, "Normal") and second == (img_n, "Normal"), f"{first} {second}")
+    nt.links.remove(nmap.outputs["Normal"].links[0])
+    third = pv.sheet_image(mat)
+    check("... the base color texture when there's no normal map", third == (img_c, "Base Color"), str(third))
+    check("Trim sheet preview: finds the trim to show", pv.target(bpy.context) == bpy.context.active_object)
+    # another copy of Key Ops loaded besides this one (an old install, a code editor's copy) is found and named
+    import types
+    et = sub("operators.edge_trim")
+    check("Edge Trim: no other copy of Key Ops found when there is none", et.other_copies() == [], str(et.other_copies()))
+    fake = types.ModuleType("old_keyops.operators.edge_trim")
+    fake.__file__ = "/somewhere/old_keyops/operators/edge_trim.py"
+    sys.modules[fake.__name__] = fake
+    try:
+        copies = et.other_copies()
+    finally:
+        del sys.modules[fake.__name__]
+    check("Edge Trim: another loaded copy of Key Ops is found, with its folder",
+          copies == [("old_keyops", "/somewhere/old_keyops")], str(copies))
+
+
+
+def _uv_span(obj):
+    dg = bpy.context.evaluated_depsgraph_get()
+    me = obj.evaluated_get(dg).data
+    uv = me.uv_layers.get("UVMap") or (me.uv_layers[0] if len(me.uv_layers) else None)
+    if uv is None:
+        return None
+    us = [d.uv[0] for d in uv.data]
+    vs = [d.uv[1] for d in uv.data]
+    return min(us), max(us), min(vs), max(vs)
+
+
+def test_edge_trim_uv_controls():
+    clear_scene()
+    bpy.ops.mesh.primitive_cube_add(size=2)
+    obj = bpy.context.object
+    # UV Width: half of strip 1 of 4 (V 0.75-1.0) around its middle: V 0.8125-0.9375
+    bpy.ops.keyops.edge_trim_live(strips=4, strip=1, uv_width=0.5, u_mode='FIT', edge_loops=0)
+    span = _uv_span(bpy.context.active_object)
+    check("Edge Trim modifier: UV Width squeezes the trim across its strip, around the strip's middle",
+          span and abs(span[2] - 0.8125) < 1e-4 and abs(span[3] - 0.9375) < 1e-4, str(span))
+    # Fit to Sheet: each trim (a 2 m cube edge) spans U 0-1 once
+    check("Edge Trim modifier: Fit to Sheet spans the sheet once per trim", span and abs(span[0]) < 1e-4
+          and abs(span[1] - 1.0) < 1e-4, str(span))
+
+
+def test_edge_trim_static_options():
+    pv = sys.modules[MOD + ".ui.trim_preview"]
+    # Object Mode: by angle, plain geometry in its own object (no modifier), with the material and strip
+    clear_scene()
+    bpy.ops.mesh.primitive_cube_add(size=2)
+    obj = bpy.context.object
+    sheet = bpy.data.materials.new("Sheet")
+    before = set(bpy.data.objects)
+    res = bpy.ops.keyops.edge_trim(material=sheet.name, strips=4, strip=2, offset=0.002)
+    new = [o for o in bpy.data.objects if o not in before]
+    trim = new[0] if len(new) == 1 else None
+    span = _uv_span(trim) if trim else None
+    check("Make Edge Trim (Object Mode): every sharp edge, plain geometry in its own object",
+          res == {'FINISHED'} and trim is not None and not trim.modifiers and len(trim.data.polygons) == 24,
+          f"{res} {len(trim.data.polygons) if trim else None}")
+    check("Make Edge Trim: the material and the strip (2 of 4: V 0.5-0.75)", trim is not None
+          and trim.data.materials[:] == [sheet] and span and abs(span[2] - 0.5) < 1e-4 and abs(span[3] - 0.75) < 1e-4,
+          str(span))
+    check("Make Edge Trim: no temporary objects or attributes left behind",
+          not any(o.name.startswith(".keyops_trim") for o in bpy.data.objects)
+          and not any(a.name.startswith("keyops_trim") for a in obj.data.attributes))
+    # into the source mesh, in Edit Mode, flat with its corner marked sharp
+    clear_scene()
+    bpy.ops.mesh.primitive_cube_add(size=2)
+    obj = bpy.context.object
+    n_faces = len(obj.data.polygons)
+    bpy.ops.object.mode_set(mode='EDIT')
+    bm = bmesh.from_edit_mesh(obj.data)
+    for e in bm.edges:
+        e.select_set(all(v.co.z > 0.99 for v in e.verts))
+    bmesh.update_edit_mesh(obj.data)
+    res = bpy.ops.keyops.edge_trim(separate=False, smooth=False, by_angle=False)
+    bpy.ops.object.mode_set(mode='OBJECT')
+    me = obj.data
+    added = len(me.polygons) - n_faces
+    sharp = sum(1 for e in me.edges if e.use_edge_sharp)
+    check("Make Edge Trim (Edit Mode, into the mesh): the trim's faces join the mesh",
+          res == {'FINISHED'} and added == 8 and len(bpy.data.objects) == 1, f"{res} added {added}")
+    check("Make Edge Trim: flat shading marks the L's corner sharp", sharp >= 4, f"{sharp} sharp")
+    # mirrored object: the trim's faces face out (as Blender shows a mirrored object)
+    clear_scene()
+    bpy.ops.mesh.primitive_cube_add(size=2)
+    obj = bpy.context.object
+    obj.scale = (-1.0, 1.0, 1.0)
+    bpy.context.view_layer.update()
+    before = set(bpy.data.objects)
+    bpy.ops.keyops.edge_trim(offset=0.002)
+    trim = [o for o in bpy.data.objects if o not in before][0]
+    mw = trim.matrix_world
+    me = trim.data
+    outward = 0
+    for p in me.polygons:
+        c = mw @ p.center
+        n = (mw.to_3x3().inverted().transposed() @ p.normal).normalized()  # (the normal as Blender shows it)
+        outward += 1 if n.dot(c) > 0 else 0
+    check("Make Edge Trim on a mirrored object: its faces face out", outward >= len(me.polygons) * 0.9,
+          f"{outward}/{len(me.polygons)}")
+    # Wrap Edge keeps the older trim (selected edges in Edit Mode)
+    clear_scene()
+    bpy.ops.mesh.primitive_cube_add(size=2)
+    obj = bpy.context.object
+    bpy.ops.object.mode_set(mode='EDIT')
+    bm = bmesh.from_edit_mesh(obj.data)
+    for e in bm.edges:
+        e.select_set(all(v.co.z > 0.99 for v in e.verts))
+    bmesh.update_edit_mesh(obj.data)
+    res = bpy.ops.keyops.edge_trim(by_angle=False)
+    bpy.ops.object.mode_set(mode='OBJECT')
+    check("Make Edge Trim: the selected edges in Edit Mode, into their own object", res == {'FINISHED'}
+          and len(bpy.data.objects) == 2, str(res))
+    # in sync: both operators have exactly the same trim settings (one definition), Make Edge Trim adds its output
+    live = {p.identifier for p in bpy.ops.keyops.edge_trim_live.get_rna_type().properties} - {"rna_type", "preview"}
+    static = {p.identifier for p in bpy.ops.keyops.edge_trim.get_rna_type().properties} - {"rna_type", "smooth",
+                                                                                         "separate", "clear_modifiers"}
+    check("Edge trims: Make Edge Trim and Make Edge Trim modifier have the same settings", live == static,
+          f"{sorted(live ^ static)}")
+
+
+
+def test_edge_trim_parent_and_updates():
+    import math
+    et = sys.modules[MOD + ".operators.edge_trim"]
+    tp = sys.modules[MOD + ".operators.toolkit_panel"]
+    # the new trim gets the source's parent, and stays where it was (its modifier works in world space)
+    clear_scene()
+    bpy.ops.object.empty_add(location=(3, 1, 2))
+    rig = bpy.context.object
+    rig.rotation_euler = (0.3, 0.0, 0.8)
+    bpy.ops.mesh.primitive_cube_add(size=2)
+    cube = bpy.context.object
+    cube.parent = rig
+    bpy.context.view_layer.update()
+    for o in bpy.context.selected_objects:
+        o.select_set(False)
+    cube.select_set(True)
+    bpy.context.view_layer.objects.active = cube
+    bpy.ops.keyops.edge_trim_live()
+    trim = bpy.context.active_object
+    bpy.context.view_layer.update()
+    ident = trim.matrix_world.to_4x4()
+    still = all(abs(ident[i][j] - (1.0 if i == j else 0.0)) < 1e-5 for i in range(4) for j in range(4))
+    check("Edge Trim modifier: the trim gets the source's parent and stays in place", trim.parent == rig and still,
+          f"parent {trim.parent} identity {still}")
+    for o in bpy.context.selected_objects:
+        o.select_set(False)
+    cube.select_set(True)
+    bpy.context.view_layer.objects.active = cube
+    before = set(bpy.data.objects)
+    bpy.ops.keyops.edge_trim(offset=0.002)
+    static = [o for o in bpy.data.objects if o not in before]
+    check("Make Edge Trim: the trim object gets the source's parent", static and static[0].parent == rig)
+    # an older group that only another node group uses (no trim to move): not asked about, so no endless asking
+    clear_scene()
+    old = bpy.data.node_groups.new("Edge Trim Live v1.0", 'GeometryNodeTree')
+    holder = bpy.data.node_groups.new("Holder", 'GeometryNodeTree')
+    node = holder.nodes.new("GeometryNodeGroup")
+    node.node_tree = old
+    check("Edge Trim modifier: an old group nothing updatable uses isn't an outdated trim (no endless asking)",
+          not et.outdated_live_mods() and old.users > 0)
+    bpy.data.node_groups.remove(holder)
+    bpy.data.node_groups.remove(old)
+    # an update keeps every value as it was (nothing is converted: the add-on isn't released yet)
+    bpy.ops.mesh.primitive_cube_add(size=2)
+    cube = bpy.context.object
+    bpy.ops.keyops.edge_trim_live()
+    trim = bpy.context.active_object
+    mod = et.live_mod(trim)
+    group = mod.node_group
+    tp.set_gn_input(mod, "Offset X", 0.4)
+    tp.set_gn_input(mod, "Rotate 90°", True)
+    group["keyops_version"] = "1.1"
+    res = bpy.ops.keyops.edge_trim_live_update()
+    ox, oy = et.get_live_input(mod, "Offset X"), et.get_live_input(mod, "Offset Y")
+    check("Edge Trim modifier: updating keeps Offset X / Y and Rotate 90° as they were",
+          res == {'FINISHED'} and abs(ox - 0.4) < 1e-5 and abs(oy) < 1e-5
+          and bool(et.get_live_input(mod, "Rotate 90°")), f"{ox} {oy}")
 
 
 def test_smart_extrude():
@@ -1105,12 +1470,12 @@ def test_node_group_versions():
           files[-1] == "node_groups.blend" and all(
               tuple(int(x) for x in f[len("node_groups_"):-len(".blend")].split("_")) <= bpy.app.version[:2]
               for f in files[:-1]), str(files))
-    for g in [g for g in bpy.data.node_groups if g.name == "Edge Trim Live"]:
+    for g in [g for g in bpy.data.node_groups if g.name == "Edge Trim"]:
         bpy.data.node_groups.remove(g)
-    group = ng.get_node_group("Edge Trim Live")
+    group = ng.get_node_group("Edge Trim")
     gizmos = sum(1 for n in group.nodes if n.bl_idname == "GeometryNodeGizmoLinear")
-    want = 3 if bpy.app.version >= (4, 3) else 0
-    check(f"Node groups: Live Edge Trim has {want} viewport gizmos in this version", gizmos == want, str(gizmos))
+    want = 2 if bpy.app.version >= (4, 3) else 0  # Width and Offset
+    check(f"Node groups: Edge Trim modifier has {want} viewport gizmos in this version", gizmos == want, str(gizmos))
     names = ["Delete Loose Edge", "Duplicate Linked Modifiers", "Extrude Edge By Normal", "Offset UV",
              "SharpFromUVIslands", "Triplanar UV", "Unwrap In Place Tool"]
     missing = []
@@ -1220,7 +1585,7 @@ def test_edge_trim_small_scale():
         e.select_set(all(v.co.z > 0.99 for v in e.verts))
     bmesh.update_edit_mesh(obj.data)
     before = set(bpy.data.objects)
-    bpy.ops.keyops.edge_trim(width_a=0.05, offset=0.0)
+    bpy.ops.keyops.edge_trim(width=0.05, offset=0.0, by_angle=False)
     bpy.ops.object.mode_set(mode='OBJECT')
     bpy.context.view_layer.update()
     new = [o.matrix_world @ v.co for o in set(bpy.data.objects) - before for v in o.data.vertices]
@@ -1574,6 +1939,58 @@ def test_parent_used_no_move():
           f"parent {objs['C'].parent}")
 
 
+def test_slide_scale_preserve_uv():
+    """Slide Scale with Preserve UVs: on a flat grid whose UVs are a plain map of its positions, every vertex that
+    slid keeps the texture where it was (its UV is the map of where it is now); off, the UVs stay as they were."""
+    for preserve in (False, True):
+        clear_scene()
+        bpy.ops.mesh.primitive_grid_add(x_subdivisions=8, y_subdivisions=8, size=2)
+        obj = bpy.context.object
+        bpy.ops.object.mode_set(mode='EDIT')
+        bm = bmesh.from_edit_mesh(obj.data)
+        uv = bm.loops.layers.uv.active
+        for f in bm.faces:  # UVs: the plain map of the positions
+            for loop in f.loops:
+                loop[uv].uv = ((loop.vert.co.x + 1) / 2, (loop.vert.co.y + 1) / 2)
+        for v in bm.verts:
+            v.select = abs(v.co.x) < 0.4 and abs(v.co.y) < 0.4
+        bm.select_flush(True)
+        bmesh.update_edit_mesh(obj.data)
+        before = {v.index: v.co.copy() for v in bm.verts}
+        bpy.ops.keyops.slide_scale(factor=0.6, preserve_uv=preserve)
+        bm = bmesh.from_edit_mesh(obj.data)
+        uv = bm.loops.layers.uv.active
+        moved = [v for v in bm.verts if (v.co - before[v.index]).length > 1e-4]
+        off = max(((loop[uv].uv - Vector(((v.co.x + 1) / 2, (v.co.y + 1) / 2))).length
+                   for v in moved for loop in v.link_loops), default=0.0)
+        stayed = max(((loop[uv].uv - Vector(((before[v.index].x + 1) / 2, (before[v.index].y + 1) / 2))).length
+                      for v in moved for loop in v.link_loops), default=0.0)
+        if preserve:
+            check("Slide Scale, Preserve UVs: every moved vertex keeps the texture where it was on the surface",
+                  moved and off < 1e-4, f"{len(moved)} moved, UVs off by {off:.5f}")
+        else:
+            check("Slide Scale, Preserve UVs off: the UVs stay as they were", moved and stayed < 1e-6,
+                  f"{len(moved)} moved, {stayed:.5f}")
+        bpy.ops.object.mode_set(mode='OBJECT')
+
+
+def test_experimental_tools():
+    """Push / Pull (and Smart Extrude with it) are experimental: off and hidden until Experimental Features is on."""
+    pkg = sys.modules[MOD]
+    F = pkg.features
+    PU = sys.modules[MOD + ".utils.pref_utils"]
+    p = bpy.context.preferences.addons[MOD].preferences
+    p.enable_push_pull = True
+    p.experimental = False
+    check("Experimental: Push / Pull is off while Experimental Features is off (even with its own switch on)",
+          not PU.feature_on("push_pull") and not F.is_enabled("push_pull", p))
+    check("... and its card is hidden", "push_pull" not in [f.id for f in F.visible_features(p)])
+    p.experimental = True
+    check("Experimental: on with Experimental Features on", PU.feature_on("push_pull") and F.is_enabled("push_pull", p)
+          and "push_pull" in [f.id for f in F.visible_features(p)])
+    p.experimental = False
+
+
 def test_slide_scale_lines_and_rotate():
     import math
     clear_scene()
@@ -1639,12 +2056,12 @@ def run():
               test_attribute_ops, test_parent_used_objects_unique, test_lattice_min_box,
               test_modifier_order, test_realign_rotation, test_slide_scale,
               test_full_edge_loop, test_macro_operator_params, test_attribute_view, test_menu_preview_mode, test_menu_preview_submenu_edit, test_hide_ui,
-              test_triplanar, test_edge_trim_live, test_smart_extrude, test_node_group_versions,
+              test_triplanar, test_edge_trim_live, test_edge_trim_live_object_mode, test_edge_trim_live_settings, test_edge_trim_uv_controls, test_edge_trim_static_options, test_edge_trim_parent_and_updates, test_smart_extrude, test_node_group_versions,
               test_cutter_mirror_preview_joined, test_cutter_array, test_edge_trim_small_scale,
               test_realign_linked_scales, test_fast_bevel_keys, test_realign_fresh_cube,
               test_element_mode_sync, test_rebevel_rework, test_lattice_best_fit_modes,
               test_realign_keeps_location, test_parent_used_no_move,
-              test_slide_scale_lines_and_rotate):
+              test_slide_scale_lines_and_rotate, test_slide_scale_preserve_uv, test_experimental_tools):
         try:
             t()
         except Exception as e:  # noqa: BLE001

@@ -10,8 +10,8 @@ get_node_group() takes a group from the newest file the running Blender can read
 supported version gets the best build it can open, and 4.2 keeps working.
 
 To change a group: rebuild it with scripts/build_node_groups.py (see its docstring), or edit it by hand in the
-right Blender version. Keep its name and socket identifiers (operators set inputs by identifier, e.g.
-"Socket_2"), the same in every file, and keep its fake user.
+right Blender version. Keep its name and its inputs' names (operators set inputs by name), the same in every file,
+and keep its fake user. Its nested groups (named ".Edge Trim ...") come along with it.
 """
 import os
 import re

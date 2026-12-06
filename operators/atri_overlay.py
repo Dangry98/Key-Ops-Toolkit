@@ -17,7 +17,6 @@ from ..utils.draw_utils import point_flat_shader
 from . import atri_view as V
 
 MAX_LABELS = 400
-TRUE_COLOR = (1.0, 1.0, 1.0)
 
 _handlers = []
 _cache = {"data": None, "batches": None, "range": None, "rgba": None, "labels_key": None, "labels": None}
@@ -60,8 +59,15 @@ def _colors(data, opacity):
 
 # ---------------------------------------------------------------- batches
 
-def _build(data, opacity):
+def _selected_only():
+    wm = bpy.context.window_manager
+    return getattr(wm, "keyops_atri_scope", 'ALL') == 'SELECTED'
+
+
+def _build(data, opacity, selected_only=False):
     rgba, rng = _colors(data, opacity)
+    if selected_only:  # (Selected: the others not drawn)
+        rgba[~data["sel"].astype(bool), 3] = 0.0
     out = []
     if data["domain"] == 'EDGE':
         if len(data["edges"]):
@@ -101,9 +107,10 @@ def _current(context):
     # the Viewer's own opacity (viewport Overlays > Viewer Node), so both previews look the same
     overlay = getattr(context.space_data, "overlay", None)
     opacity = float(getattr(overlay, "viewer_attribute_opacity", 1.0))
-    if _cache["data"] is not data or _cache.get("opacity") != opacity:
-        _cache["batches"], _cache["range"], _cache["rgba"] = _build(data, opacity)
-        _cache["data"], _cache["opacity"], _cache["labels_key"] = data, opacity, None
+    only = _selected_only()
+    if _cache["data"] is not data or _cache.get("opacity") != opacity or _cache.get("only") != only:
+        _cache["batches"], _cache["range"], _cache["rgba"] = _build(data, opacity, only)
+        _cache["data"], _cache["opacity"], _cache["only"], _cache["labels_key"] = data, opacity, only, None
     return obj, data
 
 
@@ -174,16 +181,17 @@ def _short(v, dt):
 
 
 def _layout_labels(context, obj, data, cell_w, cell_h):
-    """Screen positions and text of the labels: the selected elements (or all when nothing is selected; for a
-    boolean, the ones set), only those facing the view and on screen, nearest first, one per screen cell (as
-    wide as a label) so they never pile up."""
+    """Screen positions and text of the labels: Selected, the selected elements; All, every element (for a
+    boolean, the ones set); only those facing the view and on screen, nearest first, one per screen cell (as wide
+    as a label) so they never pile up."""
     region, rv3d = context.region, context.region_data
+    only = _selected_only()
     key = (id(data), tuple(map(tuple, rv3d.perspective_matrix)), tuple(map(tuple, obj.matrix_world)),
-           region.width, region.height, cell_w, cell_h)
+           region.width, region.height, cell_w, cell_h, only)
     if key == _cache["labels_key"]:
         return _cache["labels"]
     pos, sel = data["pos"], data["sel"]
-    if sel.any():
+    if only:
         idx = np.flatnonzero(sel)
     elif data["type"] == 'BOOLEAN':
         idx = np.flatnonzero(data["values"])
@@ -232,22 +240,25 @@ def _layout_labels(context, obj, data, cell_w, cell_h):
     return labels
 
 
-FALSE_TEXT = (0.62, 0.62, 0.62)
+def _theme_text():
+    """The 3D View's overlay text colour from the theme (what Blender writes its own viewport text in)."""
+    try:
+        c = bpy.context.preferences.themes[0].view_3d.view_overlay
+        return (c[0], c[1], c[2], 1.0)
+    except (AttributeError, IndexError, TypeError):
+        return (1.0, 1.0, 1.0, 1.0)
 
 
 def _label_color(v, dt, i):
-    """(text color, backing color) of a value's label: a color attribute in its own color, True orange and False
-    grey, numbers and vectors in the color their element is drawn with (lightened). The backing is dark, or
-    light under dark text, so the text reads on any surface."""
+    """A value's text colour: like Blender's own viewport text (the theme's overlay text colour, outlined so it
+    reads on any surface); a color attribute in its own color, False dimmed."""
     if dt in ('FLOAT_COLOR', 'BYTE_COLOR'):
         rgb = tuple(float(c) for c in _to_display(np.asarray(v[:3], dtype=np.float64)))
-    elif dt == 'BOOLEAN':
-        rgb = TRUE_COLOR if v else FALSE_TEXT
-    else:
-        rgba = _cache["rgba"]
-        rgb = tuple(float(c) * 0.7 + 0.3 for c in rgba[i, :3]) if rgba is not None and i < len(rgba) else (1, 1, 1)
-    dark = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2] < 0.3
-    return (*rgb, 1.0), ((0.85, 0.85, 0.85, 0.75) if dark else (0.05, 0.05, 0.05, 0.7))
+        return (*rgb, 1.0)
+    text = _theme_text()
+    if dt == 'BOOLEAN' and not v:
+        return (text[0], text[1], text[2], 0.6)
+    return text
 
 
 def _text(font, x, y, s, color=(1.0, 1.0, 1.0, 1.0)):
@@ -265,9 +276,10 @@ def _draw_pixel():
     scale = context.preferences.view.ui_scale
     font = 0
     blf.size(font, round(11 * scale))
+    # outlined like Blender's own viewport text (measurements, indices): a soft dark halo, no boxes
     blf.enable(font, blf.SHADOW)
-    blf.shadow(font, 3, 0.0, 0.0, 0.0, 1.0)
-    blf.shadow_offset(font, 1, -1)
+    blf.shadow(font, 5, 0.0, 0.0, 0.0, 0.85)
+    blf.shadow_offset(font, 0, 0)
     if data is not None and getattr(wm, "keyops_atri_labels", True):
         text_h = blf.dimensions(font, "0")[1]
         vals = data["values"]
@@ -275,35 +287,10 @@ def _draw_pixel():
                       for i in (0, len(vals) // 2, len(vals) - 1)), default=0) if len(vals) else 0
         cell_w = round(widest + 12 * scale)
         labels = _layout_labels(context, obj, data, cell_w, round(text_h + 8 * scale))
-        # each label sits on a small backing (dark, or light under dark text) so its color reads on any surface
-        pad_x, pad_y = 3 * scale, 2 * scale
-        backs = {}
-        placed = []
-        for x, y, s, (color, back) in labels:
-            tw = blf.dimensions(font, s)[0]
-            x0, y0 = x - tw / 2, y - text_h / 2
-            backs.setdefault(back, []).append((x0 - pad_x, y0 - pad_y, x0 + tw + pad_x, y0 + text_h + pad_y))
-            placed.append((x0, y0, s, color))
-        _draw_backs(backs)
-        blf.disable(font, blf.SHADOW)
-        for x0, y0, s, color in placed:
-            _text(font, x0, y0, s, color)
-        blf.enable(font, blf.SHADOW)
+        for x, y, s, color in labels:
+            _text(font, x - blf.dimensions(font, s)[0] / 2, y - text_h / 2, s, color)
     _draw_legend(context, obj, data, font, scale)
     blf.disable(font, blf.SHADOW)
-
-
-def _draw_backs(backs):
-    sh = gpu.shader.from_builtin('UNIFORM_COLOR')
-    gpu.state.blend_set('ALPHA')
-    for color, rects in backs.items():
-        pos = [p for x0, y0, x1, y1 in rects for p in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]
-        idx = [t for n in range(len(rects)) for t in ((4 * n, 4 * n + 1, 4 * n + 2), (4 * n, 4 * n + 2, 4 * n + 3))]
-        batch = batch_for_shader(sh, 'TRIS', {"pos": pos}, indices=idx)
-        sh.bind()
-        sh.uniform_float("color", color)
-        batch.draw(sh)
-    gpu.state.blend_set('NONE')
 
 
 def _draw_legend(context, obj, data, font, scale):
@@ -313,10 +300,10 @@ def _draw_legend(context, obj, data, font, scale):
     y = 22 * scale
     attr = obj.data.attributes.active if obj is not None and obj.type == 'MESH' else None
     if attr is None:
-        _text(font, left, y, "No active attribute", (1.0, 0.8, 0.5, 1.0))
+        _text(font, left, y, "No active attribute", _theme_text())
         return
     if attr.data_type not in V.READ:
-        _text(font, left, y, f"{attr.name}: this type can't be shown", (1.0, 0.8, 0.5, 1.0))
+        _text(font, left, y, f"{attr.name}: this type can't be shown", _theme_text())
         return
     dom = {'POINT': "Vertex", 'EDGE': "Edge", 'FACE': "Face", 'CORNER': "Face Corner"}.get(attr.domain, attr.domain)
     kind = attr.data_type.replace("_", " ").title().replace("Float2", "2D Vector").replace("Int32 2D", "2D Integer")
@@ -328,7 +315,9 @@ def _draw_legend(context, obj, data, font, scale):
         elif data["type"] == 'BOOLEAN':
             on = int(data["values"].sum())
             title += f"  ·  {on} of {len(data['values'])} set"
-    _text(font, left, y, title)
+    if _selected_only():
+        title += "  ·  selected"
+    _text(font, left, y, title, _theme_text())
 
 
 # ---------------------------------------------------------------- switching on and off
@@ -362,16 +351,26 @@ def _on_labels(self, context):
     _tag_views()
 
 
+def _on_scope(self, context):
+    _cache["labels_key"] = None
+    _tag_views()
+
+
 def register():
     bpy.types.WindowManager.keyops_atri_show = bpy.props.BoolProperty(
         name="Show in Viewport", default=False, update=_on_show,
         description="Color the mesh in the viewport by the active attribute and write each value next to its element")
     bpy.types.WindowManager.keyops_atri_labels = bpy.props.BoolProperty(
         name="Values", default=True, update=_on_labels,
-        description="Write the values in the viewport: of the selected elements, or of all when nothing is selected")
+        description="Write the values in the viewport next to their elements")
+    bpy.types.WindowManager.keyops_atri_scope = bpy.props.EnumProperty(
+        name="Show On", default='ALL', update=_on_scope, items=(
+            ('SELECTED', "Selected", "Color and write the values of the selected elements only", 'RESTRICT_SELECT_OFF', 0),
+            ('ALL', "All", "Color and write the values of every element", 'MESH_DATA', 1)))
 
 
 def unregister():
     set_shown(False)
+    del bpy.types.WindowManager.keyops_atri_scope
     del bpy.types.WindowManager.keyops_atri_labels
     del bpy.types.WindowManager.keyops_atri_show
