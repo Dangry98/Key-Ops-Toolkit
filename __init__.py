@@ -23,7 +23,7 @@ from . import features, pie_menus, properties
 from .addon_preferences import KeyOpsPreferences
 from .menu import pies
 from .operators import (
-    add_mesh, add_modifier, atri_op, auto_delete, auto_lod, cad_decimate, curve_tools, double_click_select_island,
+    add_mesh, add_modifier, atri_op, auto_delete, auto_lod, cad_decimate, curve_tools, decal_uv, double_click_select_island,
     edge_trim, extract_geometry, extrude_edge_along_normals, fast_merge, fast_mirror, fast_solidify,
     flatten, legacy_shortcuts, looptools_menu, material_index, maya_navigation, maya_pivot, mesh_cleanup,
     modi_key, offset_extrude_edge, optional_keys, origin_to_selection, outliner_options,
@@ -32,7 +32,7 @@ from .operators import (
     uv_tools, viewport_menu,
 )
 from .operators.xray_select import register_xray_select, unregister_xray_select
-from .tools import cutter_tool, fast_loop_cut, merge_tool
+from .tools import cutter_tool, decal_tool, fast_loop_cut, merge_tool
 from .ui import hide_ui, toolkit_paneL_ui, welcome
 from .utils.pref_utils import get_keyops_prefs, register_icon_refresh, unregister_icon_refresh, unregister_icons
 
@@ -65,6 +65,8 @@ def register():
     register_module(merge_tool)
     register_module(fast_loop_cut)
     register_module(cutter_tool)
+    register_module(decal_tool)
+    register_module(decal_uv)
 
     # Modeling
     register_module(fast_merge)
@@ -203,6 +205,8 @@ def unregister():
     unregister_module(auto_delete)
     unregister_module(fast_merge)
 
+    unregister_module(decal_uv)
+    unregister_module(decal_tool)
     unregister_module(cutter_tool)
     unregister_module(fast_loop_cut)
     unregister_module(merge_tool)

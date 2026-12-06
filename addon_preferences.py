@@ -310,7 +310,8 @@ class KeyOpsPreferences(bpy.types.AddonPreferences):
             ("COMPACT_LIST", "Compact List", "Compact List", "ALIGN_LEFT", 1)],
         default="COMPACT_LIST") # type: ignore  
     material_list_show_icons: BoolProperty(name="Show Icons", default=True) # type: ignore
-    experimental: BoolProperty(name="Experimental", default=False, description="Enable Experimental Features") # type: ignore
+    experimental: BoolProperty(name="Experimental", default=False,
+                               description="Show experimental features in the list, so they can be turned on") # type: ignore
 
     # ================================================================ drawing
 
@@ -359,6 +360,8 @@ class KeyOpsPreferences(bpy.types.AddonPreferences):
             row.prop(self, "ui_search", text="", icon='VIEWZOOM', placeholder="Search all features")
         else:
             row.prop(self, "ui_search", text="", icon='VIEWZOOM')
+        # experimental features stay hidden until this is on
+        row.prop(self, "experimental", text="", icon='EXPERIMENTAL', toggle=True)
         right.separator(factor=0.5)
 
         order = {c[0]: i for i, c in enumerate(F.CATEGORIES)}

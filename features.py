@@ -21,7 +21,7 @@ from .operators import (
     maya_pivot, modi_key, optional_keys, outliner_options, poly_count_list, quick_export, smart_extrude, snap_to_floor,
     toggle_retopology, toolkit_panel, uv_tools, viewport_menu,
 )
-from .tools import cutter_tool, fast_loop_cut, merge_tool
+from .tools import cutter_tool, decal_tool, fast_loop_cut, merge_tool
 
 DOCS_URL = "https://dangry98.github.io/Key-Ops-Toolkit/"
 PREFS_VERSION = 2
@@ -38,7 +38,7 @@ CATEGORIES = (
 )
 
 # Features that live in the toolbar: the preferences show their toolbar icon next to the name
-TOOLBAR_TOOLS = {"merge_tool", "fast_loop_cut", "cutter_tool", "push_pull"}
+TOOLBAR_TOOLS = {"merge_tool", "fast_loop_cut", "cutter_tool", "push_pull", "decal_tool"}
 
 STYLES = (
     ("ESSENTIALS", "Essentials", "Tools, panels and menus. No shortcuts", "NONE", 0),
@@ -98,6 +98,9 @@ FEATURES = (
     Feature("push_pull", "Push / Pull", "TOOLS",
             "Drag faces out or in: square walls stretch, otherwise it extrudes and merges or cuts. Toolbar tool.",
             "modeling-tools.html#push-pull"),
+    Feature("decal_tool", "Decal", "TOOLS",
+            "Click on a surface to place a decal, drag it along the surface and move its UVs in the viewport. Toolbar tool.",
+            "modeling-tools.html#decal", default_on=False, experimental=True),
     Feature("fast_merge", "Merge & Connect", "MODELING",
             "Merge to nearest or active vertex, and connect, with one key.",
             "extras.html#fast-merge",
@@ -227,6 +230,7 @@ SET_ENABLED = {
     "cutter_tool": cutter_tool.set_enabled,
     "fast_loop_cut": fast_loop_cut.set_enabled,
     "push_pull": smart_extrude.set_enabled,
+    "decal_tool": decal_tool.set_enabled,
 }
 
 # The shortcuts each feature adds: the lists its module keeps of the keymap items it registered
@@ -260,7 +264,8 @@ def prefs():
 
 def visible_features(p=None):
     p = p or prefs()
-    return [f for f in FEATURES if f.available() and not f.experimental]
+    show_experimental = p is not None and getattr(p, "experimental", False)
+    return [f for f in FEATURES if f.available() and (show_experimental or not f.experimental)]
 
 
 # ---------------------------------------------------------------- shortcuts
