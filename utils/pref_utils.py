@@ -18,7 +18,13 @@ def feature_on(feature_id):
     """Whether a feature's switch is on. Without preferences everything counts as on, so tools,
     panels and menus never disappear because the preferences weren't there yet."""
     prefs = get_keyops_prefs()
-    return prefs is None or getattr(prefs, f"enable_{feature_id}")
+    if prefs is None:
+        return True
+    from .. import features as F
+    f = F.FEATURE_BY_ID.get(feature_id)
+    if f is not None and f.experimental and not getattr(prefs, "experimental", False):
+        return False  # (experimental: only with Experimental Features on)
+    return getattr(prefs, f"enable_{feature_id}")
 
 def unregister_keymaps(keymaps):
     for km, kmi in keymaps:

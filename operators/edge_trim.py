@@ -1,610 +1,754 @@
-"""Make Edge Trim: turn selected edge chains into L-shaped trim strips (two flanges at 90 degrees) with UVs laid
-out for a trim sheet.
+"""Edge trims: L-shaped trim strips (two flanges) along edges, with UVs laid out for a trim sheet.
 
-Select edges, run it, get a trim: each chain gets an L profile swept along it, mitred at the turns so the
-flanges keep their width. The default Mixed profile lays each flange on the face beside the edge, at whatever
-angle the faces meet (so a trim on a slope or an n-gon never cuts into it), and stands one flange up on
-border edges. Its UVs are one piece: U runs along the length (fitted to the sheet, or tiled per
-metre), V spans the chosen strip of the trim sheet across the L, split at the corner by flange width, so a
-trim texture lines up without any UV editing. Works on open chains and closed loops, on wire edges or edges
-on a surface. Which side the L goes on and which way it points are guessed from the geometry so it hugs the
-faces at the edge (around an outside corner, into an inside one); Flip Side and Flip Up override the guess.
+Both operators make the same trim, from one Geometry Nodes group (resources/node_groups.blend, built by
+scripts/build_node_groups.py):
+- Make Edge Trim modifier: a new object whose modifier follows the mesh and updates whenever it changes.
+- Make Edge Trim: the same trim as plain geometry (the modifier made in world space and applied).
+Their settings are one definition (TrimSettings), drawn by one function and passed to the modifier by one function
+(new_trim), so the operators and the modifier always offer the same options.
+
+Each flange lies on the face beside the edge, at whatever angle the faces meet; border edges get one flange
+standing up. The trim keeps at least Offset clear of the surface, stops where the surface under a flange ends, and
+meets other trims at a corner in a mitre. U runs along the trim, V across the chosen strip of the sheet.
 """
+
+import math
 
 import bmesh
 import bpy
-from bpy.props import BoolProperty, EnumProperty, FloatProperty
-from mathutils import Vector
-from mathutils.geometry import intersect_line_line
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
 
-from itertools import combinations
-
-Z_UP = Vector((0.0, 0.0, 1.0))
-
-
-def _chain_plane_normal(verts, closed):
-    """The normal of the plane a (loose) chain lies in, pointing up-ish; world up for a straight chain."""
-    co = [v.co for v in verts]
-    normal = Vector()
-    for i in range(len(co) - (0 if closed else 2)):
-        a, b, c = co[i], co[(i + 1) % len(co)], co[(i + 2) % len(co)]
-        normal += (b - a).cross(c - b)
-    if normal.length < 1e-9:
-        return Z_UP.copy()
-    normal.normalize()
-    return -normal if normal.dot(Z_UP) < 0 else normal
+LIVE_GROUP = "Edge Trim"
+LIVE_MOD = "Edge Trim"
+# The node group's version, "major.minor", stored on it as the "keyops_version" custom property (groups from before
+# versions were stored are 1.0). Raise it in small steps (1.1, 1.2...) with EDGE_TRIM_VERSION in
+# scripts/build_node_groups.py whenever the group changes: files whose trims use an older build are then asked to
+# update them (upgrade_modifier keeps every setting the new group still has).
+LIVE_VERSION = (1, 5)
 
 
-def _base_face(edge):
-    """The face an upright trim stands on: the one facing most upward (a floor or a top), else any."""
-    faces = list(edge.link_faces) if edge else []
-    return max(faces, key=lambda f: f.normal.dot(Z_UP)) if faces else None
+# ---------------------------------------------------------------- versions and updates
+
+def live_version(group):
+    """The version of a Edge Trim modifier node group as a tuple: (1, 0) for groups made before versions were stored;
+    development builds stamped 2, 3 or 4 count as (1, 0, n), older than 1.1."""
+    value = group.get("keyops_version")
+    if value is None:
+        return (1, 0)
+    if isinstance(value, int):
+        return (1, 0, value)
+    try:
+        return tuple(int(x) for x in str(value).split("."))
+    except ValueError:
+        return (1, 0)
 
 
-def _in_face(face, mid, t):
-    """Direction inside a face, across the edge (perpendicular to it), from the edge into the face. Found from
-    the face's winding (its normal crossed with the edge, in loop order, points inside), so it is right for
-    concave n-gons too, whose centre can lie outside them."""
-    for loop in face.loops:
-        a, b = loop.vert.co, loop.link_loop_next.vert.co
-        if ((a + b) / 2 - mid).length < 1e-6:
-            d = face.normal.cross(b - a)
-            d -= d.project(t)
-            if d.length > 1e-12:
-                return d.normalized()
-    d = face.calc_center_median() - mid
-    d -= d.project(t)
-    d -= d.project(face.normal)
-    return d.normalized() if d.length > 1e-9 else None
-
-
-def _mixed_dirs(faces):
-    """Mixed profile: ("TWO", face A, face B, decided) for an edge between two faces, ("ONE", face, None) for a
-    border edge, or None when the edge has no faces / more than two. On its own an edge puts A on the more
-    upward face (a box top, a floor); decided is False when neither is, and the side then picks. Along a chain
-    _segment_frames only uses this for the first edge and carries A on from there, so A never jumps from one
-    face to the other halfway. A border edge's second flange stands up from its face."""
-    if not faces or len(faces) > 2:
+def _shipped_build():
+    """The fingerprint of the Edge Trim modifier group this add-on ships (resources/edge_trim_build.txt), or None."""
+    import os
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "resources", "edge_trim_build.txt")
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip() or None
+    except OSError:
         return None
-    if len(faces) == 1:
-        return ("ONE", faces[0], None)
-    fa, fb = faces
-    if abs(fa.normal.dot(Z_UP) - fb.normal.dot(Z_UP)) > 0.1:
-        if fb.normal.dot(Z_UP) > fa.normal.dot(Z_UP):
-            fa, fb = fb, fa
-        return ("TWO", fa, fb, True)
-    return ("TWO", fa, fb, False)
 
 
-def _segment_frames(verts, closed, profile):
-    """Per edge of the chain: (tangent, up, side, inward). Up comes from the edge's faces: a wrap trim bisects
-    them, an upright trim stands on the most upward one. Loose edges use the plane the chain lies in, or world
-    up. Inward points from the edge toward its face, or toward the middle of a loose loop: the side the L
-    most likely belongs on (used to guess the side)."""
-    n = len(verts)
-    frames = []
-    plane_up = _chain_plane_normal(verts, closed)
-    centre = sum((v.co for v in verts), Vector()) / n
-    prev = None  # Mixed: (tangent, flange A direction) of the previous edge, to carry A along the chain
-    for i in range(n if closed else n - 1):
-        v0, v1 = verts[i], verts[(i + 1) % n]
-        t = v1.co - v0.co
-        t = t.normalized() if t.length > 1e-9 else Vector((1.0, 0.0, 0.0))
-        edge = next((e for e in v0.link_edges if e.other_vert(v0) is v1), None)
-        mid = (v0.co + v1.co) / 2
-        base = _base_face(edge)
-        if base is not None and profile == "UPRIGHT":
-            up = base.normal.copy()
-        else:
-            up = Vector()
-            for f in (edge.link_faces if edge else ()):
-                up += f.normal
-        if up.length < 1e-6:  # no faces (loose vertex normals are meaningless): the chain's plane
-            up = plane_up.copy()
-        up = up - up.project(t)
-        if up.length < 1e-6:
-            up = Z_UP - Z_UP.project(t)
-            if up.length < 1e-6:
-                up = Vector((0.0, 1.0, 0.0))
-        up.normalize()
-        if base is not None:
-            inward = base.calc_center_median() - mid
-        elif closed:
-            inward = centre - mid
-        else:
-            inward = Vector()
-        faces = list(edge.link_faces) if edge else []
-        normals = sum((f.normal for f in faces), Vector())
-        side = t.cross(up).normalized()
-        dirs = None
-        if profile == "MIXED":
-            kind = _mixed_dirs(faces)
-            if kind is not None and kind[0] == "TWO":
-                fa, fb = kind[1], kind[2]
-                da, db = _in_face(fa, mid, t), _in_face(fb, mid, t)
-                if da is not None and db is not None:
-                    if prev is not None:
-                        # carry A on: turn the previous A direction through the corner and keep the face it
-                        # lands on. Picking per edge can swap faces halfway round (a loop around an end face
-                        # meets faces above, beside and below it), and the mitre between a flange on one face
-                        # and a flange on the other shoots off the surface
-                        carried = prev[0].rotation_difference(t) @ prev[1]
-                        if db.dot(carried) > da.dot(carried):
-                            da, db, fa, fb = db, da, fb, fa
-                    elif not kind[3] and da.dot(side) < 0:
-                        da, db, fa, fb = db, da, fb, fa  # nothing else decides: A on the +side
-                    prev = (t, da)
-                    lift = fa.normal + fb.normal
-                    # two faces folding at the edge, or lying flat in one plane (a line across a surface: the trim
-                    # lies flat on both sides, like a decal)
-                    dirs = (da, db, lift.normalized() if lift.length > 1e-9 else up.copy())
-            elif kind is not None:
-                da = _in_face(kind[1], mid, t)
-                if da is not None:
-                    dirs = (da, kind[1].normal.copy(), kind[1].normal.copy())
-        frames.append((t, up, side, inward, normals, _up_vote(faces, base, up, mid, t, profile), dirs))
-    return frames
+LIVE_BUILD = _shipped_build()
 
 
-def _toward(face, mid, t):
-    """Unit direction from the edge's middle into a face, across the edge (zero when it can't tell)."""
-    d = face.calc_center_median() - mid
-    d -= d.project(t) if t.length > 1e-9 else Vector()
-    return d.normalized() if d.length > 1e-9 else Vector()
+def is_outdated(group):
+    """An older Edge Trim modifier group: an older version, or another build of this one (the add-on's group changed
+    without the version number going up, as between development builds)."""
+    if live_version(group) < LIVE_VERSION:
+        return True
+    return LIVE_BUILD is not None and group.get("keyops_build") != LIVE_BUILD
 
 
-def _up_vote(faces, base, up, mid, t, profile):
-    """How strongly this edge wants the L to hug its two faces with Up as is (+) or flipped (-), 0 if no opinion.
-
-    The intended trim hugs the surfaces at the edge: on an outside corner (a box top) it wraps around the
-    outside, in an inside corner (floor meeting wall) it sits in the corner. Upright: the standing flange should
-    run along the other face, so Up points the way the other face goes. Wrap: both flanges lie back along the
-    faces, which needs Up pointing out of the solid on an outside corner and into the room in an inside one."""
-    if len(faces) != 2:
-        return 0.0
-    fa, fb = faces
-    if profile == "UPRIGHT" and base is not None:
-        other = fb if base is fa else fa
-        vote = up.dot(_toward(other, mid, t))
-    else:  # inside corner: each face rises toward the other's normal side
-        concave = fa.normal.dot(_toward(fb, mid, t)) + fb.normal.dot(_toward(fa, mid, t))
-        vote = -concave / 2
-    return vote if abs(vote) > 0.2 else 0.0  # nearly flat: no reliable opinion
+def version_text(version):
+    """1.2 for (1, 2); a development build (1, 0, n) shows as 1.0."""
+    return ".".join(str(x) for x in version[:2])
 
 
-def guess_side(frames):
-    """+1 or -1: the side most of the chain's edges point inward on (toward their face or the loop's middle)."""
-    score = sum(f[2].dot(f[3]) for f in frames)
-    return -1.0 if score < 0 else 1.0
+def is_live_group(group):
+    return group is not None and group.bl_idname == 'GeometryNodeTree' and group.name.startswith(LIVE_GROUP)
 
 
-def guess_up(frames):
-    """+1 or -1: whether the chain's Up should be flipped so the L hugs the faces, by a vote along the chain
-    so one chain never twists from one side to the other halfway."""
-    return -1.0 if sum(f[5] for f in frames) < 0 else 1.0
+def live_mod(obj):
+    """The Edge Trim modifier of `obj`, if it has one."""
+    if obj is None or obj.type != 'MESH':
+        return None
+    for mod in obj.modifiers:
+        if mod.type == 'NODES' and is_live_group(mod.node_group):
+            return mod
+    return None
 
 
-def _pair_score(v, a, b):
-    """How well two edges at v continue each other: straight on scores highest; level pairs (a loop around a
-    box top) win over vertical ones when the angles tie."""
-    da = (a.other_vert(v).co - v.co).normalized()
-    db = (b.other_vert(v).co - v.co).normalized()
-    level = abs(da.cross(db).normalized().dot(Z_UP)) if da.cross(db).length > 1e-6 else 1.0
-    return -da.dot(db) + 0.5 * level
+def outdated_live_mods():
+    """(object, modifier) for every Edge Trim modifier in this file on an older group that the update can move:
+    on a local object (not linked from another file or overridden from one) using a local group."""
+    out = []
+    for obj in bpy.data.objects:
+        if obj.library is not None or obj.override_library is not None:
+            continue
+        for mod in obj.modifiers:
+            group = getattr(mod, "node_group", None) if mod.type == 'NODES' else None
+            if is_live_group(group) and group.library is None and is_outdated(group):
+                out.append((obj, mod))
+    return out
 
 
-def trim_chains(bm):
-    """The selected edges as ordered chains (verts, closed), also when the selection branches: where three or
-    more edges meet, the two that continue each other best carry on as one chain and the others end there.
-    A box outline (top loop and its upright edges) gives the top loop plus one chain per upright edge."""
-    selected = [e for e in bm.edges if e.select]
-    at = {}
-    for e in selected:
-        for v in e.verts:
-            at.setdefault(v, []).append(e)
-    partner = {}  # (vertex, edge) -> the edge the chain continues on at that vertex
-    for v, edges in at.items():
-        free = list(edges)
-        if len(free) == 2:
-            pairs = [tuple(free)]
-        else:
-            pairs = []
-            for a, b in sorted(combinations(free, 2), key=lambda p: -_pair_score(v, *p)):
-                if a in free and b in free and _pair_score(v, a, b) > -0.5:
-                    pairs.append((a, b))
-                    free.remove(a)
-                    free.remove(b)
-        for a, b in pairs:
-            partner[(v, a)], partner[(v, b)] = b, a
-
-    def walk(v, e):
-        verts, edges = [v], [e]
-        while True:
-            v = e.other_vert(v)
-            nxt = partner.get((v, e))
-            if nxt is None or nxt in edges:
-                closed = nxt is not None and nxt is edges[0]
-                if not closed:
-                    verts.append(v)
-                return verts, edges, closed
-            verts.append(v)
-            edges.append(nxt)
-            e = nxt
-
-    used, chains = set(), []
-    for e in selected:  # open chains first: start at an end (a vertex where the edge doesn't carry on)
-        for v in e.verts:
-            if e not in used and (v, e) not in partner:
-                verts, edges, _closed = walk(v, e)
-                used.update(edges)
-                chains.append((verts, False))
-    for e in selected:  # what's left are loops
-        if e not in used:
-            verts, edges, closed = walk(e.verts[0], e)
-            used.update(edges)
-            chains.append((verts, closed))
-    return chains, 0
+def outdated_live_groups():
+    """The older Edge Trim modifier groups that local trims in this file still use (each once)."""
+    seen = []
+    for _obj, mod in outdated_live_mods():
+        if mod.node_group not in seen:
+            seen.append(mod.node_group)
+    return seen
 
 
-def _profile(up, side, opts, a, b, dirs=None):
-    """The L's three points (flange A end, corner, flange B end) as offsets from the edge, in one frame."""
-    if dirs is not None:  # Mixed: each flange lies on its face; the gap lifts the trim off both faces
-        da, db, lift = dirs
-        corner = lift * opts.offset
-        return (corner + da * a, corner, corner + db * b)
-    corner = up * opts.offset
-    if opts.profile == "WRAP":  # fold around the edge: both flanges lie back along the surface, 90 degrees apart
-        d1, d2 = (-up + side).normalized(), (-up - side).normalized()
-    else:  # stand up: one flange along the normal, one lying on the surface
-        d1, d2 = up, side
-    return (corner + d1 * a, corner, corner + d2 * b)
+def live_mod_name(version=LIVE_VERSION):
+    return f"{LIVE_MOD} v{version_text(version)}"
 
 
-def _mitre(p, off_prev, t_prev, off_next, t_next, limit):
-    """Where the profile line of the previous edge meets the one of the next edge at point p."""
-    a0, b0 = p + off_prev, p + off_next
-    if t_prev.cross(t_next).length < 1e-4:  # straight on: no mitre needed
-        return (a0 + b0) / 2
-    hit = intersect_line_line(a0, a0 + t_prev, b0, b0 + t_next)
-    if hit is None:
-        return (a0 + b0) / 2
-    m = (hit[0] + hit[1]) / 2
-    if (m - p).length > limit:  # a very sharp turn: don't shoot off into the distance
-        m = p + (m - p).normalized() * limit
-    return m
+def latest_live_group():
+    """The add-on's current Edge Trim modifier group. An older one in the file is renamed out of the way (its trims
+    keep using it until they are updated) so the current build is appended next to it."""
+    from ..utils.node_groups import get_node_group
+    group = bpy.data.node_groups.get(LIVE_GROUP)
+    if group is not None and group.library is None and is_outdated(group):
+        group.name = f"{LIVE_GROUP} v{version_text(live_version(group))} (older build)"
+    return get_node_group(LIVE_GROUP)
 
 
-def _world_len(m3, v):
-    return (m3 @ v).length if m3 is not None else v.length
+def get_live_input(mod, name):
+    """The value of the modifier's input `name` (None when the group has no such input)."""
+    from .toolkit_panel import gn_input_id
+    from ..utils.utilities import BLENDER_VERSION_MAJOR_POINT_MINOR
+    ident = gn_input_id(mod, name)
+    if ident is None:
+        return None
+    if BLENDER_VERSION_MAJOR_POINT_MINOR >= 5.2 and hasattr(mod, "properties"):
+        return getattr(getattr(mod.properties.inputs, ident), "value", None)
+    return mod.get(ident)
 
 
-def _to_world_size(m3, o):
-    """An offset meant to be o.length metres in the scene, whatever the object's scale: same direction,
-    stretched so the object's transform brings it back to that length."""
-    if m3 is None:
-        return o
-    w = (m3 @ o).length
-    return o * (o.length / w) if w > 1e-12 else o
-
-
-def make_trims(bm, opts, m3=None, out=None):
-    """Build an L trim along every selected chain of bm; returns (chains done, branching selections skipped, new
-    faces). out: the bmesh the trims go into (default bm itself). With a separate one the edited mesh is only
-    read: nothing in it changes, which keeps big meshes fast (no split, no write-back)."""
-    chains, skipped = trim_chains(bm)
-    target = bm if out is None else out
-    uv = target.loops.layers.uv.active or target.loops.layers.uv.new("UVMap")
-    new_faces = []
-    if out is None:
-        for f in bm.faces:
-            f.select = False
-        for e in bm.edges:
-            e.select = False
-        for v in bm.verts:
-            v.select = False
-
-    a, b = opts.width_a, (opts.width_b if opts.separate_widths else opts.width_a)
-    total = abs(a) + abs(b)  # a negative width points the flange the other way; the UV split uses its size
-    v_corner = opts.v_min + (opts.v_max - opts.v_min) * (abs(a) / total if total > 0 else 0.5)
-    limit = 4.0 * (abs(opts.offset) + max(abs(a), abs(b)))  # fallback for a chain without profiles
-    corner_edges = []
-
-    def chain_length(verts, closed):
-        n = len(verts)
-        return sum(_world_len(m3, verts[(i + 1) % n].co - verts[i].co) for i in range(n if closed else n - 1))
-    spans = [chain_length(v, c) for v, c in chains]
-    all_length = sum(spans) or 1.0
-    u_start = 0.0  # Fit to Sheet: the chains share U 0 to 1, end to end, so none overlap and density matches
-    for (verts, closed), span in zip(chains, spans):
-        n = len(verts)
-        frames = _segment_frames(verts, closed, opts.profile)
-        sign = guess_side(frames) * (-1.0 if opts.flip_side else 1.0)  # best guess, or the other side
-        up_sign = guess_up(frames) * (-1.0 if opts.flip_up else 1.0)  # hug the faces, or the other way
-        segs = [(f[0], f[1] * up_sign, f[2] * sign) for f in frames]
-        outward = [f[4] for f in frames]  # the edge's face normals: the trim's visible side faces the same way
-        # Mixed falls back to Upright for wire edges (and where the faces can't tell)
-        def mixed(dirs):
-            # Flip Side swaps which face gets which flange; Flip Up puts the trim on the other side of the surface
-            if dirs is None or opts.profile != "MIXED":
-                return None
-            da, db, lift = dirs
-            if opts.flip_side:
-                da, db = db, da
-            return (da, db, -lift if opts.flip_up else lift)
-        profiles = [_profile(up, side, opts, a, b, mixed(f[6])) for (_t, up, side), f in zip(segs, frames)]
-        # widths and the gap are metres in the scene: undo the object's scale on them
-        profiles = [tuple(_to_world_size(m3, o) for o in prof) for prof in profiles]
-        # how far a sharp corner may reach, in the same (object) units as the profiles
-        chain_limit = 4.0 * max((o.length for prof in profiles for o in prof), default=limit / 4.0) or limit
-        rows = []  # per point: (flange A end, corner, flange B end)
-        for i, v in enumerate(verts):
-            prev_s = (i - 1) % len(segs) if (closed or i > 0) else None
-            next_s = i if (closed or i < n - 1) else None
-            pts = []
-            for k in range(3):
-                if prev_s is None:
-                    pts.append(v.co + profiles[next_s][k])
-                elif next_s is None:
-                    pts.append(v.co + profiles[prev_s][k])
-                else:
-                    pts.append(_mitre(v.co, profiles[prev_s][k], segs[prev_s][0], profiles[next_s][k], segs[next_s][0], chain_limit))
-            rows.append(tuple(target.verts.new(p) for p in pts))
-
-        # U along the length, measured on the corner line so both flanges share it: one piece in UV
-        lengths = [0.0]
-        for i in range(1, n + (1 if closed else 0)):
-            lengths.append(lengths[-1] + _world_len(m3, rows[i % n][1].co - rows[i - 1][1].co))
-        total_len = lengths[-1] or 1.0
-        if opts.u_mode == "FIT":  # this chain's share of the strip, in proportion to its length
-            u_per_metre = (span / all_length) / total_len
-            u_base = u_start
-            u_start += span / all_length
-        elif opts.u_mode == "ASPECT":  # square texels: a metre along the trim gets as much U as V gets across it
-            u_per_metre = abs(opts.v_max - opts.v_min) / total if total > 0 else 1.0
-            u_base = 0.0
-        else:
-            u_per_metre, u_base = opts.u_scale, 0.0
-        for i in range(len(lengths) - 1):
-            j = (i + 1) % n
-            _t, up_s, side_s = segs[i]
-            # wrap: faces point away from the edge they cover; upright: into the L, the side you see
-            # on a surface: the same way as the faces under it, so it reads right on inside and outside corners
-            facing = up_s if opts.profile == "WRAP" else up_s + side_s
-            if outward[i].length > 1e-6:
-                facing = outward[i]
-            u0 = u_base + lengths[i] * u_per_metre + opts.u_offset
-            u1 = u_base + lengths[i + 1] * u_per_metre + opts.u_offset
-            for k0, k1, v0, v1 in ((0, 1, opts.v_max, v_corner), (1, 2, v_corner, opts.v_min)):
-                quad = [rows[i][k0], rows[j][k0], rows[j][k1], rows[i][k1]]
-                uvs = [(u0, v0), (u1, v0), (u1, v1), (u0, v1)]
-                face = target.faces.new(quad)
-                face.normal_update()
-                if (face.normal.dot(facing) < 0) != opts.flip_normals:
-                    face.normal_flip()
-                uv_by_vert = {quad[q]: uvs[q] for q in range(4)}  # by vertex, so flipping keeps them in place
-                for loop in face.loops:
-                    loop[uv].uv = uv_by_vert[loop.vert]
-                face.select = True
-                face.smooth = opts.smooth
-                new_faces.append(face)
-            corner = next((e for e in rows[i][1].link_edges if e.other_vert(rows[i][1]) is rows[j][1]), None)
-            if corner is not None:
-                corner_edges.append(corner)
-    if opts.smooth:  # smooth all the way: no sharp edges anywhere on the trim
-        for f in new_faces:
-            for e in f.edges:
-                e.smooth = True
+def set_live_menu(mod, name, items, value):
+    """Set a menu input of the modifier to the item `value`; `items`: the menu's items in the order the group made
+    them (older Blender stores a menu value by that index)."""
+    from .toolkit_panel import gn_input_id
+    from ..utils.utilities import BLENDER_VERSION_MAJOR_POINT_MINOR
+    ident = gn_input_id(mod, name)
+    if ident is None:
+        return False
+    if BLENDER_VERSION_MAJOR_POINT_MINOR >= 5.2 and hasattr(mod, "properties"):
+        getattr(mod.properties.inputs, ident).value = value
     else:
-        for e in corner_edges:
-            e.smooth = False
-    target.select_flush(True)
-    return len(chains), skipped, new_faces
+        mod[ident] = items.index(value)
+    return True
 
 
-def clear_custom_normals(me):
-    """Drop custom split normals a trim object got from the mesh it came from (it has its own shading)."""
-    attr = me.attributes.get("custom_normal")
-    if attr is not None:  # Blender 4.4+: custom normals are an attribute
-        me.attributes.remove(attr)
-    elif getattr(me, "has_custom_normals", False):
+def set_live_mode(mod, by_angle):
+    """Mode menu: Attribute (marked edges) or Angle (every edge sharper than Angle)."""
+    return set_live_menu(mod, "Mode", ("Attribute", "Angle"), "Angle" if by_angle else "Attribute")
+
+
+def _input_values(mod):
+    """{name: (socket type, value)} of every input the modifier's group has (Geometry aside)."""
+    out = {}
+    for it in mod.node_group.interface.items_tree:
+        if it.item_type == 'SOCKET' and it.in_out == 'INPUT' and it.socket_type != 'NodeSocketGeometry':
+            out[it.name] = (it.socket_type, get_live_input(mod, it.name))
+    return out
+
+
+def upgrade_modifier(mod, new_group):
+    """Move one modifier to `new_group`, keeping its settings: every input the new group still has (same name and
+    kind) gets the value it had; inputs that are gone are dropped, new ones start at their defaults. (Nothing is
+    released yet, so no version needs its old settings converted; matching by name keeps an update safe whatever
+    changed between the groups: inputs added, removed, moved or turned into another kind.)"""
+    from .toolkit_panel import set_gn_input
+    before = _input_values(mod)
+    mod.node_group = new_group
+    for name, (kind, value) in _input_values(mod).items():
+        old = before.get(name)
+        if old is None or old[0] != kind or old[1] is None or old[1] == value:
+            continue
         try:
-            me.normals_split_custom_set([(0.0, 0.0, 0.0)] * len(me.loops))  # zero vectors: back to automatic
-        except (RuntimeError, ValueError, TypeError):
-            pass
+            set_gn_input(mod, name, old[1])
+        except (TypeError, ValueError, AttributeError, KeyError, RuntimeError):
+            pass  # a value the new input can't take (e.g. a menu item that's gone): its default
+    if mod.name.startswith(LIVE_MOD):
+        mod.name = live_mod_name()
+    mod.show_group_selector = False
 
 
-class KEYOPS_OT_edge_trim(bpy.types.Operator):
-    bl_idname = "keyops.edge_trim"
-    bl_label = "Make Edge Trim"
-    bl_description = ("Turn the selected edges into L-shaped trims (two flanges at 90 degrees) with UVs laid out "
-                      "for a trim sheet")
-    bl_options = {'REGISTER', 'UNDO'}
+def update_live_trims():
+    """Move every local Edge Trim modifier on an older group to the current one. Old groups nothing uses any
+    more are removed. Returns how many modifiers were updated."""
+    mods = outdated_live_mods()
+    if not mods:
+        return 0
+    old = outdated_live_groups()
+    new = latest_live_group()
+    for _obj, mod in mods:
+        upgrade_modifier(mod, new)
+    for group in old:
+        if group.use_fake_user and group.users == 1:
+            group.use_fake_user = False
+        if group.users == 0:
+            bpy.data.node_groups.remove(group)
+    return len(mods)
 
-    profile: EnumProperty(name="Profile", default="MIXED", items=(
-        ("MIXED", "Mixed", "Each flange lies on the face beside the edge, at whatever angle the faces meet, so the "
-                           "trim always follows the surface (a fold around outside corners, into inside ones). "
-                           "Border edges get one flange standing up; loose edges stand up like Upright"),
-        ("WRAP", "Wrap Edge", "Fold around the edge like a corner moulding: both flanges lie back along the surface, "
-                              "90 degrees apart"),
-        ("UPRIGHT", "Upright", "Stand one flange up from the surface, the other lying on it"))) # type: ignore
-    width_a: FloatProperty(name="Width", default=0.05, soft_min=-1.0, soft_max=1.0, subtype='DISTANCE',
-                           description="Width of the flanges. Negative points them the other way") # type: ignore
-    separate_widths: BoolProperty(name="Different Widths", default=False,
-                                  description="Give the second flange its own width") # type: ignore
-    width_b: FloatProperty(name="Second Width", default=0.05, soft_min=-1.0, soft_max=1.0, subtype='DISTANCE') # type: ignore
-    offset: FloatProperty(name="Offset", default=0.0, soft_min=-0.1, soft_max=0.1, subtype='DISTANCE',
-                          description="Gap between the trim and the surface, so they don't overlap") # type: ignore
-    flip_side: BoolProperty(name="Flip Side", default=False,
-                            description="Put the L on the other side of the edges. Key Ops first guesses the side "
-                                        "from the geometry: toward the face the edges border, or into a loop") # type: ignore
-    flip_up: BoolProperty(name="Flip Up", default=False,
-                          description="Point the L the other way along the surface normal. Key Ops first guesses it so "
-                                      "the trim hugs the faces at the edge: around an outside corner, into an inside one") # type: ignore
-    flip_normals: BoolProperty(name="Flip Normals", default=False) # type: ignore
-    smooth: BoolProperty(name="Smooth Shading", default=True,
-                         description="Shade the trim smooth, with no sharp edges and no custom normals. "
-                                     "Off: flat, with the corner of the L marked sharp") # type: ignore
-    v_min: FloatProperty(name="V Min", default=0.0, soft_min=0.0, soft_max=1.0,
-                         description="Bottom of the trim's strip on the trim sheet") # type: ignore
-    v_max: FloatProperty(name="V Max", default=0.125, soft_min=0.0, soft_max=1.0,
-                         description="Top of the trim's strip on the trim sheet") # type: ignore
+
+# A newer add-on doesn't touch the Edge Trim modifiers already in a file: they keep their own version of the group,
+# and a new trim gets the current one next to it (latest_live_group). Moving older ones over is up to the user
+# (Update Edge Trim Modifiers, from the search menu).
+
+
+# ---------------------------------------------------------------- the settings, shared by both operators
+
+LENGTH_MODES = {"PER_METRE": "Per Metre", "FIT": "Fit to Sheet", "ASPECT": "Keep Aspect"}
+
+
+def strip_range(strips, strip):
+    """V range of a strip on a trim sheet cut into `strips` equal rows, counted from the top."""
+    strips = max(1, strips)
+    strip = min(max(1, strip), strips)
+    return 1.0 - strip / strips, 1.0 - (strip - 1) / strips
+
+
+class TrimSettings:
+    """The trim's settings, the same in both operators (and, by name, in the modifier)."""
+    by_angle: BoolProperty(name="By Angle", default=True, options={'SKIP_SAVE'},
+                           description="Trim every edge sharper than Angle; off: the selected edges (Edit Mode only). "
+                                       "Chosen each time: the selected edges when some are selected in Edit Mode, "
+                                       "else by angle") # type: ignore
+
+    def pick_edges(self, context):
+        """By angle, or the selected edges: the selection whenever edges are selected in Edit Mode (unless a shortcut
+        or button says otherwise); by angle in Object Mode or with nothing selected."""
+        if self.properties.is_property_set("by_angle"):
+            return
+        if context.mode != 'EDIT_MESH':
+            self.by_angle = True
+            return
+        objs = [o for o in (context.objects_in_mode_unique_data or [context.edit_object]) if o and o.type == 'MESH']
+        self.by_angle = not any(o.data.total_edge_sel for o in objs)
+    angle: FloatProperty(name="Angle", default=0.6981317, min=0.0, max=3.1415927, subtype='ANGLE',
+                         description="Edges whose faces meet at this angle or more get the trim") # type: ignore
+    width: FloatProperty(name="Width", default=0.05, min=0.0, soft_min=0.001, soft_max=1.0, subtype='DISTANCE',
+                         description="Width of the flanges, in metres in the scene") # type: ignore
+    offset: FloatProperty(name="Offset", default=0.0002, soft_min=-0.1, soft_max=0.1, subtype='DISTANCE',
+                          description="Gap between the trim and the surface: the trim always keeps at least this "
+                                      "far above it") # type: ignore
+    mitre: BoolProperty(name="Mitre Corners", default=False,
+                        description="Cut the trims' ends where they meet at a corner along its bisector, like a "
+                                    "picture frame (off: square ends, straight rectangles that overlap)") # type: ignore
+    fit: BoolProperty(name="Fit Tight Spots", default=True,
+                      description="By angle: where a face between two trimmed edges is too narrow for two whole "
+                                  "flanges (a thin plate's side, a narrow strip), the trims there get narrower and meet "
+                                  "halfway instead of overlapping") # type: ignore
+    tolerance: FloatProperty(name="Stick Out Tolerance", default=1.0, min=0.0, max=1.0, subtype='FACTOR',
+                             description="How far a flange's end may float off the surface, as a share of Width, before "
+                                         "the flange is shortened (higher: wider trims, which may stand off a curved "
+                                         "surface a little; 0: strict). Clipping into the surface doesn't shorten it "
+                                         "(add Extra Edge Loops to clip less)") # type: ignore
+    connect: FloatProperty(name="Connect Distance", default=0.0, min=0.0, soft_max=0.05, subtype='DISTANCE',
+                           description="Join trim points closer together than this, so trims that nearly meet (at a "
+                                       "corner, where separate trims touch) are connected (0: off). The UVs stay as "
+                                       "they were") # type: ignore
+    edge_loops: IntProperty(name="Extra Edge Loops", default=0, min=0, soft_max=8, max=32,
+                            description="Extra loops across each flange, so it can bend over the surface beside its "
+                                        "face instead of cutting into it") # type: ignore
+    material: StringProperty(name="Material", default="",
+                             description="Material of the trim (empty: the source's own)") # type: ignore
+    strips: IntProperty(name="Trim Count", default=8, min=1, soft_max=32, max=256,
+                        description="How many trims the sheet has (equal rows)") # type: ignore
+    strip: IntProperty(name="Trim Index", default=1, min=1, soft_max=32, max=256,
+                       description="Which of the sheet's trims to use, counted from the top") # type: ignore
+    uv_width: FloatProperty(name="UV Width", default=1.0, min=0.0, soft_max=2.0,
+                            description="How much of the strip the trim covers across (1: all of it), around the "
+                                        "strip's middle: squeeze or widen the texture across the trim") # type: ignore
     u_mode: EnumProperty(name="Length", default="ASPECT", items=(
         ("ASPECT", "Keep Aspect", "No stretching: a metre along the trim gets as much of the sheet as the trim's "
                                   "width gets across it (square texels)"),
-        ("FIT", "Fit to Sheet", "The whole trim spans the sheet once, from left to right (U 0 to 1)"),
-        ("TILE", "Tile per Metre", "The texture repeats along the trim, a set number of times per metre"))) # type: ignore
-    u_scale: FloatProperty(name="UV per Metre", default=1.0, min=0.0, soft_max=10.0,
-                           description="How many times the trim texture repeats per metre of trim") # type: ignore
-    u_offset: FloatProperty(name="U Offset", default=0.0, soft_min=-1.0, soft_max=1.0) # type: ignore
+        ("FIT", "Fit to Sheet", "Each trim spans the sheet once, from left to right"),
+        ("PER_METRE", "Per Metre", "The texture repeats UV per Metre times a metre along the trim"))) # type: ignore
+    uv_scale: FloatProperty(name="UV per Metre", default=1.0, soft_min=0.0, soft_max=10.0,
+                            description="How often the texture repeats along the trim, per metre") # type: ignore
+    offset_x: FloatProperty(name="Offset X", default=0.0, soft_min=-1.0, soft_max=1.0,
+                            description="Move the trim's UVs left and right on the sheet") # type: ignore
+    offset_y: FloatProperty(name="Offset Y", default=0.0, soft_min=-1.0, soft_max=1.0,
+                            description="Move the trim's UVs up and down on the sheet") # type: ignore
+    uv_rotation: BoolProperty(name="Rotate 90°", default=False,
+                               description="Turn the UVs (90 degrees for a sheet with vertical strips)") # type: ignore
+
+    SHARED = ("by_angle", "angle", "width", "offset", "mitre", "fit", "tolerance", "connect", "edge_loops", "material", "strips", "strip", "uv_width", "u_mode",
+              "uv_scale", "offset_x", "offset_y", "uv_rotation")
+
+    def draw_settings(self, layout, context, preview=False, extra=None):
+        """The settings laid out like the modifier: the everyday ones, the trim sheet, and a folded Advanced
+        section; only what applies is shown (UV per Metre for Per Metre). `extra(layout)` adds an operator's own settings to Advanced."""
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        col = layout.column(heading="Edges")
+        if context.mode == 'EDIT_MESH':
+            col.prop(self, "by_angle")
+        if self.by_angle or context.mode != 'EDIT_MESH':
+            col.prop(self, "angle")
+        col = layout.column()
+        col.prop(self, "width")
+        col.prop(self, "offset")
+        col.prop_search(self, "material", bpy.data, "materials")
+        box = layout.box()
+        col = box.column()
+        col.label(text="Trim Sheet")
+        if preview:
+            col.prop(self, "preview")
+        sub = col.column(align=True)
+        sub.prop(self, "strips")
+        sub.prop(self, "strip")
+        col.prop(self, "u_mode")
+        if self.u_mode == "PER_METRE":
+            col.prop(self, "uv_scale")
+        col.prop(self, "uv_width")
+        sub = col.column(align=True)
+        sub.prop(self, "offset_x")
+        sub.prop(self, "offset_y")
+        col.prop(self, "uv_rotation")
+        header, body = layout.panel(f"keyops_trim_advanced_{type(self).__name__}", default_closed=True)
+        header.label(text="Advanced")
+        if body is not None:
+            col = body.column()
+            col.prop(self, "edge_loops")
+            col.prop(self, "mitre")
+            if self.by_angle or context.mode != 'EDIT_MESH':
+                col.prop(self, "fit")
+            col.prop(self, "tolerance", slider=True)
+            col.prop(self, "connect", slider=True)
+            if extra is not None:
+                extra(col)
+
+
+def new_trim(src, group, name, settings, attribute=None, parent=True, collection=None):
+    """A new object whose Edge Trim modifier follows `src` with `settings` (a TrimSettings): along the edges
+    marked by the boolean edge attribute `attribute`, or every edge sharper than Angle when None. It goes in the
+    source's collections and, with `parent`, under the source's parent (staying in place: the modifier works in
+    world space). Its material: the settings' material, else the source's."""
+    from .toolkit_panel import set_gn_input
+    trim_me = bpy.data.meshes.new(name)
+    trim = bpy.data.objects.new(name, trim_me)
+    for coll in ([collection] if collection is not None else src.users_collection):
+        coll.objects.link(trim)
+    if parent and src.parent is not None:
+        trim.parent = src.parent
+        trim.parent_type = 'OBJECT'
+        trim.matrix_parent_inverse = src.parent.matrix_world.inverted()  # (so it stays at the world origin)
+    mod = trim.modifiers.new(live_mod_name(), 'NODES')
+    mod.node_group = group
+    s = settings
+    set_gn_input(mod, "Source", src)
+    set_live_mode(mod, attribute is None)
+    if attribute is not None:
+        set_gn_input(mod, "Edge Attribute", attribute)
+    for key, value in (("Angle", s.angle), ("Width", s.width), ("Offset", s.offset), ("Mitre Corners", s.mitre), ("Fit Tight Spots", s.fit),
+                       ("Stick Out Tolerance", s.tolerance), ("Connect Distance", s.connect),
+                       ("Extra Edge Loops", s.edge_loops), ("Trim Count", s.strips), ("Trim Index", s.strip), ("UV Width", s.uv_width),
+                       ("UV per Metre", s.uv_scale), ("Offset X", s.offset_x), ("Offset Y", s.offset_y),
+                       ("Rotate 90°", s.uv_rotation)):
+        set_gn_input(mod, key, value)
+    set_live_menu(mod, "Length", ("Per Metre", "Fit to Sheet", "Keep Aspect"), LENGTH_MODES[s.u_mode])
+    mat = bpy.data.materials.get(s.material) if s.material else None
+    if mat is None:
+        mat = src.active_material or next((m for m in src.data.materials if m is not None), None)
+    # Keep Aspect on a sheet that isn't square: the texture's own width / height
+    from ..ui.trim_preview import texture_aspect
+    set_gn_input(mod, "Texture Aspect", texture_aspect(mat))
+    if mat is not None:
+        set_gn_input(mod, "Material", mat)
+        trim_me.materials.append(mat)
+    mod.show_group_selector = False
+    return trim
+
+
+def mark_selected_edges(src):
+    """A new edge attribute on `src`'s mesh holding its selected edges as weights (1.0, the rest 0.0); returns its
+    name. A weight scales the trim's Width on its edge, like a bevel weight: lower it later (Mesh > Set Attribute)
+    for a narrower trim there. In Edit Mode it goes straight into the mesh being edited, so nothing leaves Edit Mode
+    (which takes long in a big scene)."""
+    me = src.data
+    if me.is_editmode:
+        bm = bmesh.from_edit_mesh(me)
+        taken = set(me.attributes.keys()) | set(bm.edges.layers.float.keys()) | set(bm.edges.layers.int.keys())
+    else:
+        taken = set(me.attributes.keys())
+    n = 1
+    while f"keyops_trim_{n}" in taken:
+        n += 1
+    name = f"keyops_trim_{n}"
+    if me.is_editmode:
+        layer = bm.edges.layers.float.new(name)
+        for e in bm.edges:
+            e[layer] = 1.0 if e.select else 0.0
+        bmesh.update_edit_mesh(me, loop_triangles=False, destructive=True)
+    else:
+        attr = me.attributes.new(name=name, type='FLOAT', domain='EDGE')
+        attr.data.foreach_set("value", [1.0 if e.select else 0.0 for e in me.edges])
+    return name
+
+
+def unmark_edges(src, name):
+    """Remove an edge attribute mark_selected_edges made (in Edit Mode or not)."""
+    me = src.data
+    if me.is_editmode:
+        bm = bmesh.from_edit_mesh(me)
+        if name in bm.edges.layers.float:
+            bm.edges.layers.float.remove(bm.edges.layers.float[name])
+            bmesh.update_edit_mesh(me, loop_triangles=False, destructive=True)
+    elif name in me.attributes:
+        me.attributes.remove(me.attributes[name])
+
+
+# (the settings are kept for the session the way Blender keeps every operator's: its last used values, the redo
+# panel's included. Nothing is written to disk)
+
+
+def set_preview(context, on, trim=None):
+    """Turn the trim sheet preview on or off, showing `trim` (see ui/trim_preview.py)."""
+    from ..ui import trim_preview
+    trim_preview.show(context, on, trim)
+
+
+def show_modifier_tab(context):
+    """The Properties editor on the Modifiers tab, so the new trim's modifier is right there (where the screen has a
+    Properties editor and the tab can be shown)."""
+    screen = context.screen
+    for area in (screen.areas if screen is not None else ()):
+        if area.type == 'PROPERTIES':
+            try:
+                area.spaces.active.context = 'MODIFIER'
+            except (TypeError, AttributeError):
+                pass  # (no Modifiers tab for what's active)
+
+
+def _sources(context):
+    """The mesh objects to trim in Object Mode (not trims themselves), the active one first."""
+    sources = [o for o in context.selected_objects if o.type == 'MESH' and live_mod(o) is None]
+    if context.active_object in sources:
+        sources.remove(context.active_object)
+        sources.insert(0, context.active_object)
+    return sources
+
+
+# ---------------------------------------------------------------- operators
+
+class KEYOPS_OT_edge_trim_live(TrimSettings, bpy.types.Operator):
+    """Make a Edge Trim modifier: a new object whose Geometry Nodes modifier sweeps the trim along edges of the mesh and
+    updates whenever it changes. Every edge sharper than Angle (By Angle, and in Object Mode), or the selected
+    edges. Its settings are kept for the rest of the session; all stay editable in its modifier"""
+    bl_idname = "keyops.edge_trim_live"
+    bl_label = "Add Edge Trim Modifier"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    preview: BoolProperty(name="Preview", default=True,
+                          description="Show the trim sheet in the 3D View with the trim's UVs on it") # type: ignore
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object if context.mode == 'OBJECT' else context.edit_object
+        return context.mode in {'EDIT_MESH', 'OBJECT'} and obj is not None and obj.type == 'MESH'
+
+    def invoke(self, context, event):
+        self.pick_edges(context)
+        return self.execute(context)
+
+    def draw(self, context):
+        self.draw_settings(self.layout, context, preview=True)
+
+    def execute(self, context):
+        try:
+            group = latest_live_group()  # before anything changes: nothing to undo if it's missing
+        except (KeyError, OSError) as e:
+            self.report({'ERROR'}, f"Edge Trim modifier: {e}")
+            return {'CANCELLED'}
+        if context.mode == 'OBJECT':
+            sources = _sources(context)
+            if not sources:
+                self.report({'WARNING'}, "Select the mesh objects to put the trim on")
+                return {'CANCELLED'}
+            trims = [new_trim(src, group, f"{src.name}_Trim", self) for src in sources]
+            for o in context.selected_objects:
+                o.select_set(False)
+            for t in trims:
+                t.select_set(True)
+            context.view_layer.objects.active = trims[0]
+            made = trims[0]
+            msg = f"Edge Trim modifier on every edge sharper than {round(math.degrees(self.angle))}°"
+        else:
+            src = context.edit_object
+            if not self.by_angle and src.data.total_edge_sel == 0:
+                self.report({'WARNING'}, "Select the edges to put the trim on, or turn on By Angle")
+                return {'CANCELLED'}
+            # (the edges are marked in the mesh being edited: no leaving Edit Mode, the trim follows the edits)
+            name = None if self.by_angle else mark_selected_edges(src)
+            made = new_trim(src, group, f"{src.name}_Trim", self, name)
+            msg = (f"Edge Trim modifier on {made.name} (edges marked as {name})" if name else
+                   f"Edge Trim modifier on {made.name} (edges sharper than {round(math.degrees(self.angle))}°)")
+        set_preview(context, self.preview, made)
+        if made is not None and context.mode == 'OBJECT':
+            show_modifier_tab(context)
+        self.report({'INFO'}, msg)
+        return {'FINISHED'}
+
+
+class KEYOPS_OT_edge_trim(TrimSettings, bpy.types.Operator):
+    bl_idname = "keyops.edge_trim"
+    bl_label = "Make Edge Trim"
+    bl_description = ("Make the same trim as Edge Trim modifier, as plain geometry: along every edge sharper than Angle "
+                      "(By Angle, and in Object Mode) or the selected edges, into its own object or into the mesh")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    smooth: BoolProperty(name="Smooth Shading", default=True,
+                         description="Shade the trim smooth, with no sharp edges. Off: flat, with the corner of the "
+                                     "L marked sharp") # type: ignore
     separate: BoolProperty(name="Separate Object", default=True, description="Put the trims in their own object") # type: ignore
     clear_modifiers: BoolProperty(name="Remove Modifiers", default=True,
                                   description="The trim object starts without the modifiers of the mesh it came from") # type: ignore
 
     @classmethod
     def poll(cls, context):
-        return context.mode == 'EDIT_MESH'
+        if context.mode == 'EDIT_MESH':
+            return True
+        obj = context.active_object
+        return context.mode == 'OBJECT' and obj is not None and obj.type == 'MESH'
+
+    def invoke(self, context, event):
+        self.pick_edges(context)
+        return self.execute(context)
 
     def draw(self, context):
-        layout = self.layout
-        layout.use_property_split = True
-        layout.row().prop(self, "profile", expand=True)
-        col = layout.column(align=True)
-        col.prop(self, "width_a")
-        col.prop(self, "separate_widths")
-        if self.separate_widths:
-            col.prop(self, "width_b")
-        layout.prop(self, "offset")
-        col = layout.column(heading="Options")
-        col.prop(self, "flip_side")
-        col.prop(self, "flip_up")
-        col.prop(self, "flip_normals")
+        self.draw_settings(self.layout, context, extra=self._draw_result)
+
+    def _draw_result(self, col):
         col.prop(self, "smooth")
         col.prop(self, "separate")
-        sub = col.row()
-        sub.active = self.separate
-        sub.prop(self, "clear_modifiers")
-        layout.label(text="Trim Sheet UVs")
-        col = layout.column(align=True)
-        col.prop(self, "v_min")
-        col.prop(self, "v_max")
-        layout.prop(self, "u_mode")
-        col = layout.column(align=True)
-        if self.u_mode == "TILE":
-            col.prop(self, "u_scale")
-        col.prop(self, "u_offset")
+        if self.separate:
+            col.prop(self, "clear_modifiers")
 
     def execute(self, context):
-        done = skipped = 0
-        objs = [o for o in (context.objects_in_mode_unique_data or [context.edit_object]) if o.type == 'MESH']
-        for obj in objs:
-            bm = bmesh.from_edit_mesh(obj.data)
-            if self.separate:
-                # straight into a new object: the edited mesh isn't split and written back (Blender's Separate
-                # does that for the whole mesh, slow on big meshes in big scenes)
-                out = bmesh.new()
-                d, s, faces = make_trims(bm, self, obj.matrix_world.to_3x3(), out)
-                done, skipped = done + d, skipped + s
-                if faces:
-                    out.normal_update()
-                    me = bpy.data.meshes.new(f"{obj.name}_Trim")
-                    out.to_mesh(me)
-                    for mat in obj.data.materials:
-                        me.materials.append(mat)
-                    new = obj.copy()  # same place, settings and (unless cleared) modifiers
-                    new.data = me
-                    new.name = f"{obj.name}_Trim"
-                    if self.clear_modifiers:
-                        new.modifiers.clear()
-                    for coll in obj.users_collection:
-                        coll.objects.link(new)
-                out.free()
-                continue
-            d, s, _faces = make_trims(bm, self, obj.matrix_world.to_3x3())
-            done, skipped = done + d, skipped + s
-            bm.normal_update()
-            bmesh.update_edit_mesh(obj.data, loop_triangles=True, destructive=True)
-        if not done:
-            self.report({'WARNING'}, "Select the edges (or faces) to put trims on")
+        try:
+            group = latest_live_group()
+        except (KeyError, OSError) as e:
+            self.report({'ERROR'}, f"Make Edge Trim: {e}")
             return {'CANCELLED'}
-        if skipped:
-            self.report({'INFO'}, f"Skipped {skipped} selection(s) that branch")
+        if self.width <= 1e-6:
+            self.report({'WARNING'}, "Width is 0: no trim to make")
+            return {'CANCELLED'}
+        edit = context.mode == 'EDIT_MESH'
+        if edit:
+            objs = [o for o in (context.objects_in_mode_unique_data or [context.edit_object]) if o.type == 'MESH']
+            if not self.by_angle and not any(o.data.total_edge_sel for o in objs):
+                self.report({'WARNING'}, "Select the edges (or faces) to put trims on, or turn on By Angle")
+                return {'CANCELLED'}
+        else:
+            objs = _sources(context)
+            if not objs:
+                self.report({'WARNING'}, "Select the mesh objects to put trims on")
+                return {'CANCELLED'}
+        made = []
+        # the trims are worked out in a small scene of their own, holding only the temporary trims (their modifiers
+        # bring in the meshes they read): evaluating them there doesn't touch the rest of the user's scene, which
+        # takes long with thousands of objects. All of them at once: Blender evaluates them side by side
+        work = bpy.data.scenes.new(".keyops_edge_trim")
+        selected = edit and not self.by_angle
+        temps = []  # (source, temporary trim object, the edge attribute marked on the source or None)
+        try:
+            for obj in objs:
+                if selected and not (obj.data.total_edge_sel if obj.data.is_editmode else
+                                     any(e.select for e in obj.data.edges)):
+                    continue
+                attr = mark_selected_edges(obj) if selected else None
+                temps.append((obj, new_trim(obj, group, ".keyops_trim_temp", self, attr, parent=False,
+                                            collection=work.collection), attr))
+            if temps:
+                with bpy.context.temp_override(scene=work, view_layer=work.view_layers[0]):
+                    depsgraph = bpy.context.evaluated_depsgraph_get()
+                    for obj, temp, _attr in temps:
+                        me = self._finish_mesh(obj, bpy.data.meshes.new_from_object(temp.evaluated_get(depsgraph)))
+                        if me is not None:
+                            made.append((obj, me))
+        finally:
+            for obj, _temp, attr in temps:
+                if attr is not None:
+                    unmark_edges(obj, attr)
+            # (one batch: removing them one by one looks through the whole file each time)
+            bpy.data.batch_remove([work] + [t for _o, t, _a in temps] + [t.data for _o, t, _a in temps])
+        if not made:
+            self.report({'WARNING'}, "No trim: select the edges (or faces) to put trims on")
+            return {'CANCELLED'}
+        for obj, me in made:
+            self._place(obj, me, edit)
         return {'FINISHED'}
 
+    def _finish_mesh(self, obj, me):
+        """The applied trim of `obj` (a Edge Trim modifier made in world space: widths are metres in the scene, whatever
+        the object's scale) moved into the object's space and finished; None when there is no trim."""
+        if not len(me.polygons):
+            bpy.data.meshes.remove(me)
+            return None
+        uv = me.uv_layers.get("UVMap") or (me.uv_layers[0] if len(me.uv_layers) else None)
+        if uv is not None:  # (applied from the modifier it comes without an active UV map)
+            me.uv_layers.active = uv
+            uv.active_render = True
+        mw = obj.matrix_world
+        me.transform(mw.inverted())
+        if mw.to_3x3().determinant() < 0:
+            me.flip_normals()  # a mirrored object mirrors the trim back: keep its faces facing out
+        if not self.smooth:  # flat, with the corner of the L marked sharp
+            bm = bmesh.new()
+            bm.from_mesh(me)
+            for f in bm.faces:
+                f.smooth = False
+            for e in bm.edges:
+                if len(e.link_faces) == 2 and e.calc_face_angle(0.0) > 0.5:
+                    e.smooth = False
+            bm.to_mesh(me)
+            bm.free()
+        me.name = f"{obj.name}_Trim"
+        return me
 
-LIVE_GROUP = "Edge Trim Live"  # resources/node_groups.blend, built by scripts/build_node_groups.py
-LIVE_MOD = "Edge Trim (Live)"
+    def _place(self, obj, me, edit):
+        """The trim mesh: its own object (a copy of the source: same place, parent and settings), or into the
+        source."""
+        if self.separate:
+            new = obj.copy()
+            new.data = me
+            new.name = f"{obj.name}_Trim"
+            if self.clear_modifiers:
+                new.modifiers.clear()
+            for coll in obj.users_collection:
+                coll.objects.link(new)
+            new.select_set(False)  # (else, selected, it would join Edit Mode and get trimmed itself next time)
+            return
+        # into the source: its material slots, then the faces appended to its mesh
+        slots = list(obj.data.materials)
+        remap = []
+        for mat in me.materials:
+            if mat not in slots:
+                obj.data.materials.append(mat)
+                slots.append(mat)
+            remap.append(slots.index(mat))
+        if remap:
+            idx = [0] * len(me.polygons)
+            me.polygons.foreach_get("material_index", idx)
+            me.polygons.foreach_set("material_index", [remap[i] if i < len(remap) else i for i in idx])
+        if edit:
+            bm = bmesh.from_edit_mesh(obj.data)
+            bm.from_mesh(me)
+            bmesh.update_edit_mesh(obj.data, loop_triangles=True, destructive=True)
+        else:
+            bm = bmesh.new()
+            bm.from_mesh(obj.data)
+            bm.from_mesh(me)
+            bm.to_mesh(obj.data)
+            bm.free()
+        bpy.data.meshes.remove(me)
 
 
-class KEYOPS_OT_edge_trim_live(bpy.types.Operator):
-    """Make a live trim from the selected edges: a new object whose Geometry Nodes modifier sweeps the trim along
-    those edges and updates whenever the mesh changes. Width, offset, flips and trim sheet UVs stay editable in
-    its modifier"""
-    bl_idname = "keyops.edge_trim_live"
-    bl_label = "Make Live Edge Trim"
+class KEYOPS_OT_edge_trim_live_update(bpy.types.Operator):
+    """Update this file's Edge Trim modifiers to the latest version, keeping their settings"""
+    bl_idname = "keyops.edge_trim_live_update"
+    bl_label = "Update Edge Trim Modifiers"
     bl_options = {'REGISTER', 'UNDO'}
-
-    width: FloatProperty(name="Width", default=0.05, soft_min=-1.0, soft_max=1.0, subtype='DISTANCE') # type: ignore
-    offset: FloatProperty(name="Offset", default=0.002, soft_min=-0.1, soft_max=0.1, subtype='DISTANCE') # type: ignore
-    wrap: BoolProperty(name="Wrap", default=True,
-                       description="Fold around the edge; off: one flange stands up, one lies on the surface") # type: ignore
 
     @classmethod
     def poll(cls, context):
-        return context.mode == 'EDIT_MESH' and context.edit_object is not None and context.edit_object.type == 'MESH'
+        return bool(outdated_live_mods())
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_popup(self, width=380)
+
+    def draw(self, context):
+        old = outdated_live_groups()
+        versions = ", ".join(sorted({f"v{version_text(live_version(g))}" for g in old}))
+        col = self.layout.column(align=True)
+        col.label(text=f"{len(outdated_live_mods())} Edge Trim modifier(s) here use an older version ({versions}).",
+                  icon='ERROR')
+        col.label(text=f"Update them to v{version_text(LIVE_VERSION)}? Their settings are kept.")
+        row = self.layout.row()
+        row.operator_context = 'EXEC_DEFAULT'
+        row.operator(self.bl_idname, text="Update", icon='FILE_REFRESH')
+        row.operator("keyops.edge_trim_update_skip", text="Skip")
 
     def execute(self, context):
-        from ..utils.node_groups import get_node_group
-        from .toolkit_panel import set_gn_input
-        src = context.edit_object
-        if src.data.total_edge_sel == 0:
-            self.report({'WARNING'}, "Select the edges to put the trim on")
-            return {'CANCELLED'}
         try:
-            group = get_node_group(LIVE_GROUP)  # before anything changes: nothing to undo if it's missing
+            count = update_live_trims()
         except (KeyError, OSError) as e:
-            self.report({'ERROR'}, f"Live Edge Trim: {e}")
+            self.report({'ERROR'}, f"Edge Trim modifier: {e}")
             return {'CANCELLED'}
-        bpy.ops.object.mode_set(mode='OBJECT')  # attributes are written in Object Mode
-        try:
-            return self._make(context, src, group, set_gn_input)
-        finally:
-            if context.mode != 'EDIT_MESH':
-                bpy.ops.object.mode_set(mode='EDIT')  # keep editing: the trim follows
+        self.report({'INFO'}, f"Updated {count} Edge Trim modifier(s) to v{version_text(LIVE_VERSION)}")
+        return {'FINISHED'}
 
-    def _make(self, context, src, group, set_gn_input):
-        me = src.data
-        n = 1
-        while f"keyops_trim_{n}" in me.attributes:
-            n += 1
-        name = f"keyops_trim_{n}"
-        attr = me.attributes.new(name=name, type='BOOLEAN', domain='EDGE')
-        attr.data.foreach_set("value", [e.select for e in me.edges])
-        trim_me = bpy.data.meshes.new(f"{src.name}_Trim")
-        trim = bpy.data.objects.new(f"{src.name}_Trim", trim_me)
-        for coll in src.users_collection:
-            coll.objects.link(trim)
-        mod = trim.modifiers.new(LIVE_MOD, 'NODES')
-        mod.node_group = group
-        set_gn_input(mod, "Source", src)
-        set_gn_input(mod, "Edge Attribute", name)
-        set_gn_input(mod, "Width", self.width)
-        set_gn_input(mod, "Offset", self.offset)
-        set_gn_input(mod, "Wrap", self.wrap)
-        # the trim gets the source's material (its active one, else its first), and a slot for it
-        mat = src.active_material or next((m for m in src.data.materials if m is not None), None)
-        if mat is not None:
-            set_gn_input(mod, "Material", mat)
-            trim_me.materials.append(mat)
-        mod.show_group_selector = False
-        self.report({'INFO'}, f"Live trim on {trim.name} (edges marked as {name})")
+
+def other_copies():
+    """Other copies of Key Ops loaded in this Blender (module name, folder): one loaded besides this one can take over
+    its tools and menus, so the user keeps seeing an old version whatever they install."""
+    import os
+    import sys
+    this = __package__.rsplit(".", 1)[0]
+    found = []
+    for name, mod in list(sys.modules.items()):
+        if name.endswith(".operators.edge_trim") and name.rsplit(".", 2)[0] != this:
+            found.append((name.rsplit(".", 2)[0], os.path.dirname(os.path.dirname(getattr(mod, "__file__", "") or ""))))
+    return found
+
+
+def _warn_other_copies():
+    copies = other_copies()
+    if not copies:
+        return None
+    text = ["Another copy of Key Ops is loaded and can replace this one's tools (an older version):"]
+    text += [f"  {name}: {folder}" for name, folder in copies]
+    text.append("Disable or remove it in Preferences > Add-ons (or Get Extensions), then restart Blender.")
+    print("Key Ops:\n" + "\n".join(text))
+    wm = bpy.context.window_manager
+    if wm is not None and wm.windows:
+        def draw(menu, _context):
+            for ln in text:
+                menu.layout.label(text=ln)
+        with bpy.context.temp_override(window=wm.windows[0]):
+            wm.popup_menu(draw, title="Key Ops: two copies loaded", icon='ERROR')
+    return None
+
+
+class KEYOPS_OT_edge_trim_update_skip(bpy.types.Operator):
+    """Leave this file's Edge Trim modifiers as they are (not asked again until the file is opened again)"""
+    bl_idname = "keyops.edge_trim_update_skip"
+    bl_label = "Skip"
+    bl_options = {'INTERNAL'}
+
+    def execute(self, context):
         return {'FINISHED'}
 
 
 def register():
+    from ..ui import trim_preview
+    trim_preview.register()
     bpy.utils.register_class(KEYOPS_OT_edge_trim)
     bpy.utils.register_class(KEYOPS_OT_edge_trim_live)
+    bpy.utils.register_class(KEYOPS_OT_edge_trim_live_update)
+    bpy.utils.register_class(KEYOPS_OT_edge_trim_update_skip)
+    if not bpy.app.background:
+        bpy.app.timers.register(_warn_other_copies, first_interval=2.0)
 
 
 def unregister():
+    if bpy.app.timers.is_registered(_warn_other_copies):
+        bpy.app.timers.unregister(_warn_other_copies)
+    from ..ui import trim_preview
+    trim_preview.unregister()
+    bpy.utils.unregister_class(KEYOPS_OT_edge_trim_update_skip)
+    bpy.utils.unregister_class(KEYOPS_OT_edge_trim_live_update)
     bpy.utils.unregister_class(KEYOPS_OT_edge_trim_live)
     bpy.utils.unregister_class(KEYOPS_OT_edge_trim)

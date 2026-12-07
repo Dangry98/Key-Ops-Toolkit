@@ -199,6 +199,55 @@ def icons():
     p.arrow(arc[-2], arc[-1], ORANGE, 3.5, 7)
     p.save("ops_slide_rotate")
 
+    # Offset UV: a UV square and the same square moved over, with the way it went
+    p = Pen()
+    p.line([(6, 22), (36, 22), (36, 52), (6, 52)], DIM, 2.5, closed=True)
+    p.line([(21, 22), (21, 52)], DIM, 2)
+    p.line([(6, 37), (36, 37)], DIM, 2)
+    p.poly([(26, 10), (56, 10), (56, 40), (26, 40)], (255, 160, 40, 70))
+    p.line([(26, 10), (56, 10), (56, 40), (26, 40)], ORANGE, 3.5, closed=True)
+    p.line([(41, 10), (41, 40)], ORANGE, 2)
+    p.line([(26, 25), (56, 25)], ORANGE, 2)
+    p.arrow((12, 46), (24, 34), GREY, 3, 6)
+    p.save("ops_offset_uv")
+
+    # Triplanar UV: a cube, the texture projected onto it from three sides
+    p = Pen()
+    top = [(14, 26), (32, 17), (50, 26), (32, 35)]
+    p.poly(top, (255, 160, 40, 60))
+    p.poly([(14, 26), (32, 35), (32, 56), (14, 47)], (255, 160, 40, 35))
+    p.line(top, GREY, 3, closed=True)
+    p.line([(14, 26), (14, 47), (32, 56), (50, 47), (50, 26)], GREY, 3)
+    p.line([(32, 35), (32, 56)], GREY, 3)
+    p.arrow((32, 2), (32, 15), ORANGE, 3, 6)
+    p.arrow((2, 52), (11, 45), ORANGE, 3, 6)
+    p.arrow((62, 52), (53, 45), ORANGE, 3, 6)
+    p.save("ops_triplanar_uv")
+
+    # Sharp from UV Islands: two UV islands; the edge where they part is marked sharp
+    p = Pen()
+    left = [(6, 14), (30, 14), (30, 50), (6, 50)]
+    right = [(34, 14), (58, 14), (58, 50), (34, 50)]
+    p.poly(left, (150, 150, 150, 60))
+    p.poly(right, (150, 150, 150, 60))
+    p.line([(30, 14), (6, 14), (6, 50), (30, 50)], GREY, 3)
+    p.line([(34, 14), (58, 14), (58, 50), (34, 50)], GREY, 3)
+    p.line([(18, 14), (18, 50)], DIM, 2)
+    p.line([(46, 14), (46, 50)], DIM, 2)
+    p.line([(30, 10), (30, 54)], ORANGE, 4)
+    p.line([(34, 10), (34, 54)], ORANGE, 4)
+    p.save("ops_sharp_from_uv")
+
+    # Trim Sheet Preview: a trim sheet, its trims in rows, the one in use picked out
+    p = Pen()
+    p.poly([(8, 8), (56, 8), (56, 56), (8, 56)], (150, 150, 150, 45))
+    for y in (20, 32, 44):
+        p.line([(8, y), (56, y)], DIM, 2)
+    p.poly([(8, 32), (56, 32), (56, 44), (8, 44)], (255, 160, 40, 90))
+    p.line([(8, 32), (56, 32), (56, 44), (8, 44)], ORANGE, 3.5, closed=True)
+    p.line([(8, 8), (56, 8), (56, 56), (8, 56)], GREY, 3, closed=True)
+    p.save("ops_trim_preview")
+
 
 if __name__ == "__main__":
     icons()

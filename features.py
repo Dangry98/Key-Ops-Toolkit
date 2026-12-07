@@ -96,8 +96,9 @@ FEATURES = (
             "Draw a box, circle or ngon to boolean-cut objects. Toolbar tool.",
             "modeling-tools.html#cutter"),
     Feature("push_pull", "Push / Pull", "TOOLS",
-            "Drag faces out or in: square walls stretch, otherwise it extrudes and merges or cuts. Toolbar tool.",
-            "modeling-tools.html#push-pull"),
+            "Drag faces out or in: square walls stretch, otherwise it extrudes and merges or cuts. Toolbar tool; "
+            "Smart Extrude in the Extrude menu comes with it.",
+            "modeling-tools.html#push-pull", experimental=True),
     Feature("decal_tool", "Decal", "TOOLS",
             "Click on a surface to place a decal, drag it along the surface and move its UVs in the viewport. Toolbar tool.",
             "modeling-tools.html#decal", default_on=False, experimental=True),
@@ -264,8 +265,8 @@ def prefs():
 
 def visible_features(p=None):
     p = p or prefs()
-    show_experimental = p is not None and getattr(p, "experimental", False)
-    return [f for f in FEATURES if f.available() and (show_experimental or not f.experimental)]
+    # (experimental ones only with Experimental Features on)
+    return [f for f in FEATURES if f.available() and (not f.experimental or getattr(p, "experimental", False))]
 
 
 # ---------------------------------------------------------------- shortcuts
@@ -281,7 +282,9 @@ def is_enabled(feature_id, p=None):
     f = FEATURE_BY_ID[feature_id]
     p = p or prefs()
     if p is None:
-        return style_values("ESSENTIALS", f)[0] and f.available()
+        return style_values("ESSENTIALS", f)[0] and f.available() and not f.experimental
+    if f.experimental and not getattr(p, "experimental", False):
+        return False  # (experimental: only with Experimental Features on)
     return getattr(p, f"enable_{feature_id}") and f.available()
 
 
@@ -387,7 +390,17 @@ def on_enable_changed(feature_id):
     if on and f.keys_only and f.keys and not getattr(p, f"keys_{feature_id}"):
         with suspended():
             setattr(p, f"keys_{feature_id}", True)  # a keys-only feature is useless without them
-    switch(feature_id, on)
+    switch(feature_id, on and is_enabled(feature_id, p))
+
+
+def on_experimental_changed():
+    """Experimental Features switched: the experimental features follow (on where their own switch is on)."""
+    if is_suspended():
+        return
+    p = prefs()
+    for f in FEATURES:
+        if f.experimental:
+            switch(f.id, is_enabled(f.id, p))
 
 
 def on_keys_changed(feature_id):

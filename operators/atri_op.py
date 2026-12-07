@@ -359,6 +359,9 @@ def _show_toggles(row, wm):
     labels = sub.row(align=True)
     labels.active = wm.keyops_atri_show
     labels.prop(wm, "keyops_atri_labels", text="", icon='SMALL_CAPS')
+    scope = row.row(align=True)  # Selected / All, as icons like Blender's own header toggles
+    scope.active = wm.keyops_atri_show
+    scope.prop(wm, "keyops_atri_scope", expand=True, icon_only=True)
 
 
 def draw_custom_button(self, context):
@@ -376,8 +379,7 @@ def draw_custom_button(self, context):
     if attr is not None and attr.data_type in LAYERS:
         kind = LAYERS[attr.data_type][1]
         # the value field follows a Geometry Nodes input reading this attribute (its min, max and units)
-        _mod, sock = V.linked_socket(obj, attr.name) if kind in ("INT", "FLOAT", "VECTOR") else (None, None)
-        spec = V.socket_spec(sock)
+        spec = V.attribute_spec(obj, attr.name) if kind in ("INT", "FLOAT", "VECTOR") else None
         _follow_socket(spec)
         sub = row.row(align=True)
         sub.operator("keyops.atri_op", text="Assign").type = "Assign"

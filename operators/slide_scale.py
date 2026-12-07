@@ -59,9 +59,10 @@ class _Rails:
     line across a cylinder), and a ring on a sphere picks the edges across it. A vertex inside a selected area
     moves freely (its neighbours move too)."""
 
-    def __init__(self, obj):
+    def __init__(self, obj, preserve_uv=False):
         self.obj = obj
         self.bm = bmesh.from_edit_mesh(obj.data)
+        self.uv_layer = self.bm.loops.layers.uv.active if preserve_uv else None
         mw = obj.matrix_world
         self.m3 = mw.to_3x3()
         self.im3 = self.m3.inverted_safe()
@@ -110,6 +111,77 @@ class _Rails:
                 edges = rails
             # edges None: inside a selected area (moves freely); an empty list: nowhere to slide (stays)
             self.items.append((v, co, mw @ co, edges if border else None, corners, n_world, rails is not None))
+        self._keep_uvs()
+
+    def _keep_uvs(self):
+        """Preserve UVs: the faces around the selected vertices as they were (corner positions and UVs), so each
+        moved vertex's UVs can be looked up again in the face it slid into."""
+        self.faces0 = {}
+        if self.uv_layer is None:
+            return
+        uv = self.uv_layer
+        start = {v: co for v, co, *_rest in self.items}  # (where the selected vertices started: U may come mid-drag)
+        for v, *_rest in self.items:
+            for f in v.link_faces:
+                if f.index not in self.faces0:
+                    self.faces0[f.index] = (f, [start.get(l.vert, l.vert.co).copy() for l in f.loops],
+                                            [l[uv].uv.copy() for l in f.loops], [l.vert for l in f.loops])
+        self.loops0 = {l: l[uv].uv.copy() for v, *_rest in self.items for l in v.link_loops}
+
+    @staticmethod
+    def _face_weights(cos, p):
+        """Where p lies in a face (corner positions `cos`): (how far outside it, (i, j, k), (wi, wj, wk)), from the
+        face split into a fan of triangles, in the triangle p falls in (else the one it's nearest to). Plain
+        triangle weights: exact for a flat face, also on its edges (where polygon weights break down)."""
+        best = None
+        a = cos[0]
+        for k in range(1, len(cos) - 1):
+            b, c = cos[k], cos[k + 1]
+            n = (b - a).cross(c - a)
+            nn = n.length_squared
+            if nn < 1e-24:
+                continue
+            wa = (c - b).cross(p - b).dot(n) / nn
+            wb = (a - c).cross(p - c).dot(n) / nn
+            wc = 1.0 - wa - wb
+            miss = -min(wa, wb, wc)
+            if best is None or miss < best[0]:
+                best = (miss, (0, k, k + 1), (wa, wb, wc))
+        return best
+
+    def _correct_uvs(self):
+        """Each moved vertex's UVs from where it is now in the faces around it as they were: per face corner, among
+        the faces sharing that corner's UVs (one UV island; across a seam each side keeps its own), the face it
+        landed in (else the nearest), interpolated there. Recomputed from the start each time (no drift)."""
+        uv = self.uv_layer
+        if uv is None:
+            return
+        for v, co, *_rest in self.items:
+            p = v.co
+            moved = (p - co).length_squared > 1e-18
+            for loop in v.link_loops:
+                uv0 = self.loops0.get(loop)
+                if uv0 is None:
+                    continue
+                if not moved:
+                    loop[uv].uv = uv0
+                    continue
+                best = None
+                for f in v.link_faces:
+                    rec = self.faces0.get(f.index)
+                    if rec is None:
+                        continue
+                    _f, cos, uvs, verts = rec
+                    k = verts.index(v) if v in verts else -1
+                    if k < 0 or (uvs[k] - uv0).length_squared > 1e-12:
+                        continue  # another UV island (across a seam)
+                    hit = self._face_weights(cos, p)
+                    if hit is not None and (best is None or hit[0] < best[0]):  # (miss 0 or less: inside)
+                        best = (hit[0], hit[1], hit[2], uvs)
+                if best is None:
+                    continue
+                _miss, (i, j, k), (wi, wj, wk), uvs = best
+                loop[uv].uv = uvs[i] * wi + uvs[j] * wj + uvs[k] * wk
 
     @staticmethod
     def _in_corner(corners, slide):
@@ -169,12 +241,16 @@ class _Rails:
                 v.co = co + d_local * frac
             else:
                 v.co = co  # no edge goes that way: moving freely would leave the surface, so it stays
+        self._correct_uvs()
         self.bm.normal_update()
         bmesh.update_edit_mesh(self.obj.data, loop_triangles=True, destructive=False)
 
     def restore(self):
         for v, co, *_rest in self.items:
             v.co = co
+        if self.uv_layer is not None:
+            for loop, uv0 in self.loops0.items():
+                loop[self.uv_layer].uv = uv0
         bmesh.update_edit_mesh(self.obj.data, loop_triangles=True, destructive=False)
 
 
@@ -197,6 +273,9 @@ class KEYOPS_OT_slide_scale(bpy.types.Operator):
                         description="Never slide past the end of an edge (the next vertex)") # type: ignore
     slide_only: BoolProperty(name="Slide Only", default=False,
                              description="Vertices inside a selected area stay put instead of moving freely") # type: ignore
+    preserve_uv: BoolProperty(name="Preserve UVs", default=False,
+                              description="Keep the texture where it was on the surface: each moved vertex's UVs "
+                                          "follow it across the faces it slides over (U while scaling)") # type: ignore
 
     @classmethod
     def poll(cls, context):
@@ -210,7 +289,7 @@ class KEYOPS_OT_slide_scale(bpy.types.Operator):
         pivot = _pivot(context, objs)
         if pivot is None:
             return None
-        return pivot, [_Rails(o) for o in objs]
+        return pivot, [_Rails(o, self.preserve_uv) for o in objs]
 
     def _move_of(self, pivot):
         """The plain transform as a function of a world point (scale or rotation around the pivot)."""
@@ -267,7 +346,8 @@ class KEYOPS_OT_slide_scale(bpy.types.Operator):
         if self.axis != 'NONE':
             text += f"  along {self.axis}"
         context.area.header_text_set(text + "    LMB Confirm   RMB Cancel   R Scale/Rotate   X/Y/Z Axis   Ctrl Snap"
-                                     f"   Shift Precise   C Clamp {'on' if self.clamp else 'off'}")
+                                     f"   Shift Precise   C Clamp {'on' if self.clamp else 'off'}"
+                                     f"   U Preserve UVs {'on' if self.preserve_uv else 'off'}")
 
     def _rebuild(self, context):
         pass  # the rails don't depend on the axis any more: nothing to rebuild
@@ -322,6 +402,15 @@ class KEYOPS_OT_slide_scale(bpy.types.Operator):
                 self._rebuild(context)
             elif t == 'C':
                 self.clamp = not self.clamp
+            elif t == 'U':
+                self.preserve_uv = not self.preserve_uv
+                for r in self.rails:  # (the faces as they were are kept only when it's on)
+                    r.uv_layer = r.bm.loops.layers.uv.active if self.preserve_uv else None
+                    if self.preserve_uv and not r.faces0:
+                        r._keep_uvs()
+                    elif not self.preserve_uv and getattr(r, "loops0", None):
+                        for loop, uv0 in r.loops0.items():  # off again: back to the UVs as they were
+                            loop[r.bm.loops.layers.uv.active].uv = uv0
             elif t == 'R':
                 self.mode = 'ROTATE' if self.mode == 'SCALE' else 'SCALE'
                 self.typed = ""

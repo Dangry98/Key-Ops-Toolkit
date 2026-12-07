@@ -378,7 +378,7 @@ class ToolkitPanel(bpy.types.Operator):
         #     if context.mode == 'EDIT_MESH':
         #         layout.prop(self, "true_false")
         if self.type == "Triplanar_UV_Mapping":
-            layout.label(text="Triplanar UV", icon="AXIS_SIDE")
+            layout.label(text="Triplanar UV", icon_value=get_icon("ops_triplanar_uv"))
             layout.prop(self, "tri_size")
             layout.prop(self, "rotation_triplanar")
             row = layout.row(align=True)
@@ -1157,25 +1157,30 @@ def draw_modifier_panel(self, context, draw_header=False):
             op = row.operator("keyops.add_modifier", text=f"FFD {n}x")
             op.subdivisions = n
             op.type = "LATTICE"
-        # a Geometry Nodes trim that follows the selected edges (Edit Mode only)
-        if context.mode == 'EDIT_MESH':
+        # a Geometry Nodes trim that follows the selected edges (Edit Mode) or the sharp edges (Object Mode)
+        if context.mode in {'EDIT_MESH', 'OBJECT'}:
+            row = grid.row(align=True)  # (the preview toggle joined to its operation)
+            row.operator("keyops.edge_trim_live", text="Edge Trim Modifier", icon_value=get_icon("ops_edge_trim"))
+            if hasattr(context.window_manager, "keyops_trim_preview"):
+                row.prop(context.window_manager, "keyops_trim_preview", text="", icon_value=get_icon("ops_trim_preview"))
+        # a live trim over the selected faces (Edit Mode, face select mode only)
+        if context.mode == 'EDIT_MESH' and context.tool_settings.mesh_select_mode[2]:
             row = grid.row(align=False)
-            row.operator("keyops.edge_trim_live", text="Live Edge Trim", icon_value=get_icon("ops_edge_trim"))
-            if context.tool_settings.mesh_select_mode[2]:  # face select mode only
-                row.operator("keyops.face_trim", text="Face Trim", icon="MOD_SOLIDIFY")
+            row.operator("keyops.face_trim", text="Face Trim", icon="MOD_SOLIDIFY")
 
         # UV
         col = box.column(align=False)
         col.label(text="UV")
         column = col.column(align=False)
         row = column.split(factor=0.57, align=False)
-        row.operator("keyops.toolkit_panel", text="Offset UV", icon="AREA_JOIN").type = "offset_uv"
+        row.operator("keyops.toolkit_panel", text="Offset UV", icon_value=get_icon("ops_offset_uv")).type = "offset_uv"
         row.operator("keyops.toolkit_panel", text="Remove").type = "Remove_Offset_UV"
         row = column.split(factor=0.57, align=False)
-        row.operator("keyops.toolkit_panel", text="Triplanar UV", icon="AXIS_SIDE").type = "Triplanar_UV_Mapping"
+        row.operator("keyops.toolkit_panel", text="Triplanar UV", icon_value=get_icon("ops_triplanar_uv")).type = "Triplanar_UV_Mapping"
         row.operator("keyops.toolkit_panel", text="Remove").type = "Remove_Triplanar_UV_Mapping"
         if feature_on("uv_tools"):
-            column.operator("keyops.sharp_from_uv_islands", text="Sharp from UV Islands", icon="MOD_EDGESPLIT")
+            column.operator("keyops.sharp_from_uv_islands", text="Sharp from UV Islands",
+                            icon_value=get_icon("ops_sharp_from_uv"))
 
 class ModifierPanel(bpy.types.Panel):
     bl_description = "Modifier Operations"
@@ -1319,6 +1324,8 @@ def draw_edit_mode_panel(self, context, draw_header=False):
         if vert_mode or edge_mode:
             items["resample"] = _op("keyops.resample_edges", "Resample Edges", icon="ops_resample_edges")
             items["trim"] = _op("keyops.edge_trim", "Make Edge Trim", icon="ops_edge_trim")
+        if edge_mode:
+            items["to_curve"] = _op("keyops.edges_to_curve", "Edges to Curve", icon="curve")
         if face_mode:
             items["face_trim"] = _op("keyops.face_trim", "Make Face Trim", icon="MOD_SOLIDIFY")
         _section(box, title, list(items.values()))
@@ -1328,6 +1335,7 @@ def draw_edit_mode_panel(self, context, draw_header=False):
             _op("mesh.set_mesh_edge_flow", "Set Flow", icon="ops_set_flow"),
             _op("keyops.resample_edges", "Resample Edges", icon="ops_resample_edges"),
             _op("keyops.edge_trim", "Make Edge Trim", icon="ops_edge_trim"),
+            _op("keyops.edges_to_curve", "Edges to Curve", icon="curve") if edge_mode else None,
             _op("keyops.face_trim", "Make Face Trim", icon="MOD_SOLIDIFY") if face_mode else None,
         ])
 

@@ -88,6 +88,38 @@ def run():
                 with bpy.context.temp_override(window=win, screen=win.screen):
                     bpy.ops.screen.screenshot(filepath=os.path.join(SHOTS, name + ".png"))
             print(f"PASS {name}", flush=True)
+    # Show On: All writes every element's value (as many as fit), Selected only the selected ones' and colours only them
+    import sys as _sys
+    AO = _sys.modules[[m for m in _sys.modules if m.endswith(".operators.atri_overlay")][0]]
+    me.attributes.active = me.attributes["float_point"]
+    with bpy.context.temp_override(**ov()):  # a few vertices selected
+        bpy.ops.mesh.select_all(action='DESELECT')
+        bpy.ops.mesh.select_random(ratio=0.15, seed=3)
+    for scope in ('ALL', 'SELECTED'):
+        wm.keyops_atri_scope = scope
+        for _ in range(6):
+            for a in win.screen.areas:
+                a.tag_redraw()
+            yield
+        n_sel = int(AO._cache["data"]["sel"].sum()) if AO._cache["data"] is not None else -1
+        n_lab = len(AO._cache["labels"] or ())
+        if scope == 'ALL':
+            all_labels = n_lab
+            print(("PASS" if n_lab > n_sel else "FAIL") + f" Show On All: values of more than the selection ({n_lab} labels, {n_sel} selected)", flush=True)
+        else:
+            rgba = AO._cache["rgba"]
+            shown = int((rgba[:, 3] > 0).sum()) if rgba is not None else -1
+            ok = 0 < n_lab <= n_sel < all_labels and shown == n_sel
+            print(("PASS" if ok else "FAIL") + f" Show On Selected: only the selected elements' values and colours ({n_lab} labels, {shown} coloured, {n_sel} selected)", flush=True)
+    wm.keyops_atri_scope = 'ALL'
+    # fast: building the coloured mesh and laying out the labels for a dense mesh
+    import time as _time
+    data = AO._cache["data"]
+    t = _time.perf_counter()
+    for _ in range(5):
+        AO._build(data, 1.0, False)
+    build_ms = (_time.perf_counter() - t) / 5 * 1000
+    print(("PASS" if build_ms < 50 else "FAIL") + f" Overlay batches build fast ({build_ms:.1f} ms for {len(data['values'])} values)", flush=True)
     with bpy.context.temp_override(**ov()):  # labels of a selection only
         bpy.ops.mesh.select_all(action='SELECT')
     yield

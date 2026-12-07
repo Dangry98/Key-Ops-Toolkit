@@ -406,6 +406,9 @@ class WorkSpacePushPullTool(bpy.types.WorkSpaceTool):
 
 
 def menu_extrude(self, context):
+    from ..utils.pref_utils import feature_on
+    if not feature_on("push_pull"):
+        return  # (experimental: with Push / Pull, only when Experimental Features are on)
     if context.mode == 'EDIT_MESH' and context.tool_settings.mesh_select_mode[2]:
         col = self.layout.column()
         col.operator_context = 'INVOKE_DEFAULT'  # the Extrude menu runs operators directly; this one is a drag
