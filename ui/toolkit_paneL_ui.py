@@ -256,8 +256,8 @@ class NewToolkitPanel(bpy.types.Panel):
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = 'Toolkit'
-    if BLENDER_VERSION >= (5,2,0):
-        bl_icon_value = get_icon("K")
+    # bl_icon_value (Blender 5.2+) is set in register(): an icon id taken at import time goes stale
+    # when the add-on is disabled and enabled again without a re-import, since the icons are freed.
 
     @classmethod
     def poll(cls, context):
@@ -356,6 +356,8 @@ def register():
         options={'ENUM_FLAG'},
     )
     bpy.utils.register_class(ToggleToolkitPanelEnum)
+    if BLENDER_VERSION >= (5, 2, 0):
+        NewToolkitPanel.bl_icon_value = get_icon("K")
     bpy.utils.register_class(NewToolkitPanel)
 
 
