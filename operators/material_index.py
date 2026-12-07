@@ -298,8 +298,14 @@ def draw_remove_all_materials(self, context):
         return
     layout = self.layout
     layout.separator()
-    op = layout.operator(RemoveAllObjectMaterials.bl_idname, text="Remove All Materials", icon='X')
-    op.all_selected_objects = False
+    # Newer Blender versions ship their own "Remove All Materials" here for the
+    # active object, so offer the selected-objects variant instead of a duplicate.
+    if "material_slot_remove_all" in dir(bpy.ops.object):
+        op = layout.operator(RemoveAllObjectMaterials.bl_idname, text="Remove All Materials from Selected", icon='X')
+        op.all_selected_objects = True
+    else:
+        op = layout.operator(RemoveAllObjectMaterials.bl_idname, text="Remove All Materials", icon='X')
+        op.all_selected_objects = False
 
 def draw_remove_all_materials_from_selected(self, context):
     if not feature_on("material_index"):
