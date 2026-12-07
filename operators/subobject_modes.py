@@ -285,7 +285,7 @@ def _header_draw(self, context):
 def _header_on():
     from ..utils.pref_utils import feature_on
     try:
-        return feature_on("toolkit_panel")
+        return feature_on("toolkit_panel") or feature_on("edit_toolkit")
     except Exception:  # noqa: BLE001  prefs not ready (e.g. while registering)
         return False
 

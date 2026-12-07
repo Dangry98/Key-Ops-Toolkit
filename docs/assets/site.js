@@ -1,7 +1,7 @@
 // Key Ops: Toolkit docs: navigation, search, theme and lightbox.
 // NAV is the single source of truth for the sidebar and the search index.
 // Keep feature ids in sync with the links in addon_preferences.py.
-const VERSION = "0.3.0";
+const VERSION = "0.3.1";
 const LINKS = {
   download: "https://extensions.blender.org/add-ons/key-ops-toolkit/",
   github: "https://github.com/Dangry98/Key-Ops-Toolkit",
@@ -28,7 +28,7 @@ const NAV = [
     ["utility-pie", "Utility Pie"], ["uv-pies", "UV Pies"], ["q-menu", "Q Menu"], ["poll", "Poll"], ["sidebar-panels", "Sidebar Panels"], ["hide-ui", "Hide Blender UI"], ["operator-parameters", "Operator Parameters"], ["draw-as", "Draw As"],
   ]},
   { page: "toolkit.html", title: "Toolkit Panel", items: [
-    ["toolkit-panel", "Toolkit Panel"], ["object-toolkit", "Object Toolkit"], ["edit-toolkit", "Edit Toolkit"], ["modifier-toolkit", "Modifier Toolkit"],
+    ["toolkit-panel", "Toolkit Panel"], ["object-toolkit", "Object Toolkit"], ["edit-toolkit", "Edit Mode Toolkit"], ["modifier-toolkit", "Modifier Toolkit"],
     ["cad-decimate", "CAD Decimate"], ["auto-lod", "Auto LOD"], ["polycount-list", "Poly Count List"],
     ["quick-bake-name", "Bake Names"], ["quick-export", "Quick Export"], ["material-utils", "Material Tools"],
   ]},

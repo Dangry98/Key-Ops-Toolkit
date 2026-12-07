@@ -268,7 +268,7 @@ class KEYOPS_OT_extrude_edge_along_normals_menu(bpy.types.Operator):
 
 
 def menu_func(self, context):
-    if not feature_on("toolkit_panel"):
+    if not feature_on("edit_toolkit"):
         return
     self.layout.operator(KEYOPS_OT_extrude_edge_along_normals_menu.bl_idname,
                          text="Extrude Edge Along Normals")

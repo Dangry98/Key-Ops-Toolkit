@@ -19,7 +19,7 @@ def set_default_panels():
     if feature_on("toolkit_panel") or feature_on("quick_bake_name") or feature_on("toggle_retopology"):
         wm.toolkit_panel_mode |= {'OBJECT'}
 
-    if feature_on("toolkit_panel"):
+    if feature_on("edit_toolkit"):
         wm.toolkit_panel_mode |= {'EDIT'}
     if feature_on("modifier_toolkit"):
         wm.toolkit_panel_mode |= {'MODIFIERS'}
@@ -32,7 +32,7 @@ def get_toolkit_panel_items(scene, context):
     items = []
     if feature_on("toolkit_panel") or feature_on("quick_bake_name") or feature_on("toggle_retopology"):
         items.append(('OBJECT', "", "Object Toolkit (in Object Mode)", get_icon("mesh_cube"), 1))
-    if feature_on("toolkit_panel"):
+    if feature_on("edit_toolkit"):
         items.append(('EDIT', "", "Edit Toolkit (in Edit Mode)", get_icon("editmode"), 32))
     if feature_on("modifier_toolkit"):
         items.append(('MODIFIERS', "", "Modifier Toolkit", get_icon("modifier"), 2))
@@ -322,7 +322,7 @@ class NewToolkitPanel(bpy.types.Panel):
             if feature_on("toolkit_panel"):
                 draw_object_panel(self, context)
             draw_quick_bake_name(self, context, draw_header=True)
-        if edit and in_edit and feature_on("toolkit_panel"):
+        if edit and in_edit and feature_on("edit_toolkit"):
             draw_edit_mode_panel(self, context, draw_header=True)
         if modifiers and feature_on("modifier_toolkit"):
             draw_modifier_panel(self, context, draw_header=True)

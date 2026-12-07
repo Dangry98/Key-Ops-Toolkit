@@ -24,13 +24,13 @@ from .operators import (
 from .tools import cutter_tool, decal_tool, fast_loop_cut, merge_tool
 
 DOCS_URL = "https://dangry98.github.io/Key-Ops-Toolkit/"
-PREFS_VERSION = 2
+PREFS_VERSION = 3
 WELCOME_VERSION = 1
 
 CATEGORIES = (
     ("MODELING", "Modeling", "Mesh editing, UVs and attributes", "EDITMODE_HLT"),
     ("TOOLS", "Active Tools", "Tools that sit in the toolbar and work as the active tool", "TOOL_SETTINGS"),
-    ("TOOLKIT", "Toolkit Panel", "The N-panel Toolkit: object and modifier tools", "PREFERENCES"),
+    ("TOOLKIT", "Toolkit Panel", "The N-panel Toolkit: object, Edit Mode and modifier tools", "PREFERENCES"),
     ("INDUSTRY", "Industry Standard", "Navigation, pivot, selection, delete and retopology the way other 3D apps do them",
      "ORIENTATION_GIMBAL"),
     ("GAME_ART", "Game Art", "Export, baking, LODs and poly counts", "EXPORT"),
@@ -123,15 +123,20 @@ FEATURES = (
 
     # ---------------- Toolkit
     Feature("toolkit_panel", "Object Toolkit", "TOOLKIT",
-            "N-panel tools: combine, separate, apply, mirror, booleans and edit-mode operations.",
+            "N-panel tools in Object Mode: combine, separate, apply, mirror and booleans.",
             "toolkit.html#toolkit-panel",
             keys=(_k("Alt C", "Object Mode", "Smart combine", "Convert menu"),
                   _k("Alt X", "Object Mode", "Fast mirror"),
+                  _k("D", "Object Mode", "Mirror options", "Annotate"),
                   _k("Ctrl Numpad - + * /", "Object Mode", "Boolean difference / union / intersect / slice"),
                   _k("Alt 3", "Object Mode", "Snap to floor"),
-                  _k("Alt C", "Mesh", "Clean up"),
-                  _k("D", "Mesh", "Mirror options", "Annotate"),
                   _k("Alt M", "Object Mode", "Material menu"))),
+    Feature("edit_toolkit", "Edit Mode Toolkit", "TOOLKIT",
+            "N-panel tools in Edit Mode: clean up, mirror, extrude, edge flow, cylinders and more.",
+            "toolkit.html#edit-toolkit",
+            keys=(_k("Alt C", "Mesh", "Clean up"),
+                  _k("Alt X", "Mesh", "Fast mirror"),
+                  _k("D", "Mesh", "Mirror options", "Annotate"))),
     Feature("modifier_toolkit", "Modifier Toolkit", "TOOLKIT",
             "N-panel modifier tools: fast bevel, array and solidify, lattices and UV modifiers.",
             "toolkit.html#modifier-toolkit"),
@@ -242,6 +247,7 @@ FEATURE_KEYMAPS = {
     "fast_merge": (fast_merge.registered_fast_merge_keymaps,),
     "auto_delete": (auto_delete.registered_auto_delete_keymaps,),
     "toolkit_panel": (toolkit_panel.registered_toolkit_panel_keymaps, snap_to_floor.registered_snap_to_floor_keymaps),
+    "edit_toolkit": (toolkit_panel.registered_edit_toolkit_keymaps,),
     "modi_key": (modi_key.registered_modi_key_keymaps,),
     "material_index": (material_index.registered_material_index_keymaps,),
     "maya_navigation": (maya_navigation.registered_maya_navigation_keymaps,),
@@ -453,6 +459,13 @@ def _saved_value(p, name):
 def migrate():
     """Decide between a fresh install (Essentials, welcome) and an upgrade (keep everything)."""
     p = prefs()
+    if p.prefs_version == 2:
+        # 3 split the Edit Mode Toolkit out of the Object Toolkit: it starts the way the Object Toolkit was
+        with suspended():
+            p.enable_edit_toolkit = p.enable_toolkit_panel
+            p.keys_edit_toolkit = p.keys_toolkit_panel
+            p.prefs_version = PREFS_VERSION
+        apply_all()
     if p.prefs_version >= PREFS_VERSION:
         return
     legacy_names = [f"enable_{f.id}" for f in FEATURES] + [

@@ -35,6 +35,7 @@ def move_selected_to_new_collection(context, name):
 
 
 registered_toolkit_panel_keymaps = []
+registered_edit_toolkit_keymaps = []  # Edit Mode Toolkit shortcuts (Mesh keymap)
 
 def register_toolkit_panel_keymaps():
     global registered_toolkit_panel_keymaps
@@ -79,14 +80,14 @@ def register_toolkit_panel_keymaps():
     registered_toolkit_panel_keymaps.append((km, kmi))
 
     kmi = km.keymap_items.new('keyops.fast_mirror', 'X', 'PRESS', alt=True)
-    registered_toolkit_panel_keymaps.append((km, kmi))
+    registered_edit_toolkit_keymaps.append((km, kmi))
 
     kmi = km.keymap_items.new('keyops.fast_mirror_options', 'D', 'PRESS')
-    registered_toolkit_panel_keymaps.append((km, kmi))
+    registered_edit_toolkit_keymaps.append((km, kmi))
 
     # Alt C cleans up the mesh in Edit Mode (in Object Mode it's Smart Combine)
     kmi = km.keymap_items.new('keyops.mesh_cleanup', 'C', 'PRESS', alt=True)
-    registered_toolkit_panel_keymaps.append((km, kmi))
+    registered_edit_toolkit_keymaps.append((km, kmi))
 
 # fix attribute toggle in edit mode/objet mode
 
@@ -1538,6 +1539,7 @@ def register():
 def unregister():
     bpy.types.VIEW3D_MT_object.remove(object_menu_duplicate)
     clear_registered_keymaps(registered_toolkit_panel_keymaps)
+    clear_registered_keymaps(registered_edit_toolkit_keymaps)
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
     del bpy.types.WindowManager.live_booleans

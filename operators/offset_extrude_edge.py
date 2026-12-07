@@ -272,7 +272,7 @@ class OffsetExtrudeEdge(bpy.types.Operator):
 
 
 def draw_menu(self, context):
-    if not feature_on("toolkit_panel"):
+    if not feature_on("edit_toolkit"):
         return
     if context.mode == "EDIT_MESH":
         self.layout.operator_context = "INVOKE_DEFAULT"
