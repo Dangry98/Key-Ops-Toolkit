@@ -1,5 +1,5 @@
 """GUI test: the Decal tool places a decal where you click on a surface, slides it along other surfaces when
-dragged, and the UV cage on the active decal moves its UVs. Real window, simulated events. Run by
+dragged, the UV gizmo moves and scales its texture and the cage resizes the decal. Real window, simulated events. Run by
 scripts/test.ps1 -Gui. Set KEYOPS_DECAL_SHOT to a .png path to also save a screenshot of the 3D View."""
 import math
 import os
@@ -106,9 +106,44 @@ def cage_target():
 def after_cage(context):
     d = state["decal"]
     c = tuple(d.keyops_decal.uv_center)
-    check("dragging the cage's center moves the UVs", abs(c[0] - state["uv"][0]) > 0.1, f"{state['uv']} -> {c}")
-    check("dragging the cage leaves the decal where it is", abs(d.matrix_world.translation.z - 1.4) < 0.01)
+    # dragged to decal-local (0.25, 0): the texture's center follows the mouse there
+    a = D.uv_anchor(d.keyops_decal)
+    check("dragging the UV ring puts the texture's center under the mouse on the decal",
+          abs(a.x - 0.25) < 0.06 and abs(a.y) < 0.03, f"{state['uv']} -> {c}, center at {tuple(round(v, 3) for v in a)}")
+    check("moving the UVs leaves the decal where it is", abs(d.matrix_world.translation.z - 1.4) < 0.01)
     check("UV drag adds no decal", len(decals()) == 1)
+    state["uv_size"] = tuple(d.keyops_decal.uv_size)
+
+
+def arrow_point(outward):
+    d = state["decal"]
+    props = d.keyops_decal
+    size = (d.matrix_world.col[0].to_3d().length, d.matrix_world.col[1].to_3d().length)
+    a = D.uv_anchor(props)
+    direction, length = D.texture_axis(props, size)
+    p = Vector((a.x * size[0], a.y * size[1])) + direction * (length * 0.5 * outward)
+    return P(D.decal_frame(d) @ Vector((p.x, p.y, 0.0)))()
+
+
+def after_uv_scale(context):
+    d = state["decal"]
+    s = tuple(d.keyops_decal.uv_size)
+    check("dragging the UV arrow outward makes the texture bigger (smaller UV size)",
+          s[0] < state["uv_size"][0] * 0.95, f"{state['uv_size']} -> {s}")
+    state["size"] = tuple(d.keyops_decal.size)
+
+
+def cage_corner(f):
+    d = state["decal"]
+    return P(d.matrix_world @ Vector((0.5 * f, 0.5 * f, 0.0)))()
+
+
+def after_resize(context):
+    d = state["decal"]
+    size = tuple(d.keyops_decal.size)
+    check("dragging the cage's corner outward makes the decal bigger",
+          size[0] > state["size"][0] * 1.1 and size[1] > state["size"][1] * 1.1, f"{state['size']} -> {size}")
+    check("resizing adds no decal", len(decals()) == 1)
 
 
 def shot(context):
@@ -150,6 +185,12 @@ steps = [("wait", 1.0), ("key", 'ESC'), ("wait", 0.5), ("move", 0.5, 0.9, 0.1), 
          ("move", cage_center, 0.3), ("wait", 0.3),
          ("drag", cage_center, cage_target, 0.6), ("wait", 0.5),
          ("call", after_cage),
+         ("move", lambda: arrow_point(1.0), 0.3), ("wait", 0.3),
+         ("drag", lambda: arrow_point(1.0), lambda: arrow_point(1.6), 0.6), ("wait", 0.5),
+         ("call", after_uv_scale),
+         ("move", lambda: cage_corner(1.0), 0.3), ("wait", 0.3),
+         ("drag", lambda: cage_corner(1.0), lambda: cage_corner(1.5), 0.6), ("wait", 0.5),
+         ("call", after_resize),
          ("move", 0.95, 0.05, 0.2), ("wait", 0.5),
          ("call", shot), ("wait", 1.0), ("call", take_shot), ("wait", 0.5),
          ("call", lambda c: print("ALLDONE", flush=True))]

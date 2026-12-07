@@ -106,6 +106,43 @@ def run():
     uv = D.uv_matrix(props) @ Vector((corner_local.x, corner_local.y, 1))
     check("cage corner is the texture corner", close((uv.x, uv.y), (1, 1)), f"{tuple(uv)}")
 
+    # ---- the UV gizmo: the anchor is where the texture's center lands; rotate and scale keep it in place
+    a = D.uv_anchor(props)
+    uv = D.uv_matrix(props) @ Vector((a.x, a.y, 1))
+    check("UV anchor is the texture's center", close((uv.x, uv.y), (0.5, 0.5)), f"{tuple(uv)}")
+    D.set_uv_anchor(props, (0.1, -0.2))
+    check("moving the anchor moves the texture's center there", close(tuple(D.uv_anchor(props)), (0.1, -0.2)))
+    size_before = tuple(props.uv_size)
+    D.set_uv_rotation_keep(props, math.radians(75))
+    check("UV rotate turns around the texture's center",
+          close(tuple(D.uv_anchor(props)), (0.1, -0.2)) and abs(props.uv_rotation - math.radians(75)) < 1e-5
+          and close(tuple(props.uv_size), size_before))
+    D.set_uv_scale_keep(props, 0.5)
+    check("UV scale keeps the texture's center and the aspect",
+          close(tuple(D.uv_anchor(props)), (0.1, -0.2))
+          and close(tuple(props.uv_size), (size_before[0] * 0.5, size_before[1] * 0.5)))
+    direction, length = D.texture_axis(props, (1.0, 1.0))
+    a = D.uv_anchor(props)
+    tip = a + direction * length
+    uv0 = D.uv_matrix(props) @ Vector((a.x, a.y, 1))
+    uv1 = D.uv_matrix(props) @ Vector((tip.x, tip.y, 1))
+    check("texture axis: going its length along it is one step in U on the texture (unit decal)",
+          close((uv1.x - uv0.x, uv1.y - uv0.y), (1.0, 0.0)) and abs(direction.length - 1.0) < 1e-6,
+          f"{uv1 - uv0}")
+
+    # ---- Size: the active decal's width and height, live (several sets with no scene update between)
+    ctx.view_layer.update()
+    check("Size reads the decal's world size", close(tuple(props.size), (0.5, 0.5)), f"{tuple(props.size)}")
+    props.size = (0.8, 0.5)
+    props.size = (1.2, 0.3)
+    check("Size sets the size again before the scene updates", close(tuple(props.size), (1.2, 0.3)), f"{tuple(props.size)}")
+    ctx.view_layer.update()
+    mw = decal.matrix_world
+    check("Size changes the decal's world width and height",
+          close((mw.col[0].to_3d().length, mw.col[1].to_3d().length), (1.2, 0.3)))
+    props.size = (0.5, 0.5)
+    ctx.view_layer.update()
+
     # ---- operators
     for o in ctx.selected_objects:
         o.select_set(False)

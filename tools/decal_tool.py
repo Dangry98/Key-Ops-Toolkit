@@ -11,7 +11,9 @@ The toolbar tool (Object Mode):
   * click and drag an existing decal: it slides along whatever surface is under the mouse
   * while dragging: mouse wheel rotates around the surface normal, Ctrl + wheel scales
   * Esc or right-click while dragging: cancel
-  * the cage drawn on the active decal moves, scales and rotates its UVs in the viewport
+  * the cage drawn on the active decal scales and rotates the decal itself
+  * the UV gizmo at the texture's center (orange) moves, rotates and scales its UVs
+  * Size in the Decal panel resizes the active decal live in the viewport
 """
 import math
 import os
@@ -21,6 +23,7 @@ import bpy
 from bpy.props import BoolProperty, FloatProperty, FloatVectorProperty, IntProperty, PointerProperty
 from bpy_extras import view3d_utils
 from mathutils import Matrix, Vector
+from mathutils.geometry import intersect_line_plane
 
 ICON_DIR = os.path.join(os.path.dirname(__file__), "icons")
 TOOL_ID = "object.keyops_decal_tool"
@@ -41,6 +44,34 @@ def _update_conform(self, context):
     obj = self.id_data
     if isinstance(obj, bpy.types.Object) and self.is_decal:
         update_conform(obj, context.scene.keyops_decal.offset)
+
+
+def _size_factors(obj):
+    """World length of one unit of the decal's local X and Y scale. Read from the parent and the decal's own
+    rotation (not matrix_world, which lags behind until the scene updates), so a live drag stays exact."""
+    pp = (obj.parent.matrix_world @ obj.matrix_parent_inverse) if obj.parent else Matrix.Identity(4)
+    m = pp.to_3x3() @ obj.matrix_basis.to_3x3().normalized()
+    return m.col[0].length, m.col[1].length
+
+
+def _get_size(self):
+    obj = self.id_data
+    if not isinstance(obj, bpy.types.Object):
+        return (0.0, 0.0)
+    kx, ky = _size_factors(obj)
+    return (abs(obj.scale.x) * kx, abs(obj.scale.y) * ky)
+
+
+def _set_size(self, value):
+    obj = self.id_data
+    if not isinstance(obj, bpy.types.Object):
+        return
+    kx, ky = _size_factors(obj)
+    scale = obj.scale.copy()
+    for i, k in enumerate((kx, ky)):
+        if k > 1e-12 and value[i] > 0.0:
+            scale[i] = math.copysign(value[i] / k, scale[i] if scale[i] else 1.0)
+    obj.scale = scale
 
 
 class KeyOpsDecalProps(bpy.types.PropertyGroup):
@@ -70,6 +101,10 @@ class KeyOpsDecalProps(bpy.types.PropertyGroup):
     surface: PointerProperty(
         name="Surface", type=bpy.types.Object,
         description="The object the decal sits on") # type: ignore
+    size: FloatVectorProperty(
+        name="Size", size=2, subtype='XYZ', unit='LENGTH', min=0.0001, soft_max=10.0, precision=3,
+        get=_get_size, set=_set_size,
+        description="Width and height of the decal. Changes it live while you drag") # type: ignore
 
 
 class KeyOpsDecalSettings(bpy.types.PropertyGroup):
@@ -85,7 +120,8 @@ class KeyOpsDecalSettings(bpy.types.PropertyGroup):
     material: PointerProperty(name="Material", type=bpy.types.Material,
                               description="Material given to new decals") # type: ignore
     uv_gizmo: BoolProperty(name="UV Gizmo", default=True,
-                           description="Show a cage on the active decal to move, scale and rotate its UVs in the viewport") # type: ignore
+                           description="Show handles at the texture's center on the active decal to move, rotate "
+                                       "and scale its UVs in the viewport") # type: ignore
 
 
 def is_decal(obj):
@@ -411,26 +447,91 @@ def tool_active(context):
     return tool is not None and tool.idname == TOOL_ID
 
 
+def uv_anchor(props):
+    """Decal-local XY of the texture's center (UV 0.5, 0.5): where the UV gizmo sits."""
+    m = uv_matrix(props).to_2x2()
+    if abs(m.determinant()) < 1e-12:
+        return Vector((0.0, 0.0))
+    return m.inverted() @ (Vector((0.5, 0.5)) - Vector(props.uv_center))
+
+
+def set_uv_anchor(props, p):
+    """Move the texture so its center sits at decal-local p; size and rotation stay."""
+    m = uv_matrix(props).to_2x2()
+    props.uv_center = Vector((0.5, 0.5)) - m @ Vector((p[0], p[1]))
+
+
+def set_uv_rotation_keep(props, angle):
+    """Set the UV rotation, turning the texture around its own center (not the decal's)."""
+    p = uv_anchor(props)
+    props.uv_rotation = angle
+    set_uv_anchor(props, p)
+
+
+def set_uv_scale_keep(props, factor):
+    """Scale the UV size by factor (both axes), keeping the texture's center where it is on the decal."""
+    if factor <= 1e-9:
+        return
+    p = uv_anchor(props)
+    sx, sy = props.uv_size
+    props.uv_size = (sx * factor, sy * factor)
+    set_uv_anchor(props, p)
+
+
+def texture_axis(props, size):
+    """(direction, length): the texture's U axis on the decal, in the decal's unscaled space (world units).
+    length is how long one UV unit is along it, for a decal of world size `size` (width, height)."""
+    m = uv_matrix(props).to_2x2()
+    if abs(m.determinant()) < 1e-12:
+        return Vector((1.0, 0.0)), 1.0
+    col = m.inverted().col[0]
+    v = Vector((col[0] * size[0], col[1] * size[1]))
+    length = v.length
+    return (v / length if length > 1e-12 else Vector((1.0, 0.0))), length
+
+
+def decal_frame(obj):
+    """The decal's world matrix without its scale: location and rotation only. The space the gizmos work in."""
+    loc, rot, _scale = obj.matrix_world.decompose()
+    return Matrix.Translation(loc) @ rot.to_matrix().to_4x4()
+
+
+def _world_size(obj):
+    mw = obj.matrix_world
+    return mw.col[0].to_3d().length, mw.col[1].to_3d().length
+
+
 class KEYOPS_GGT_decal_uv(bpy.types.GizmoGroup):
+    """On the active decal, while the Decal tool is active: a cage that scales and rotates the decal, and the UV
+    gizmo (orange, at the texture's center) whose ring moves, dial rotates and arrow scales the texture."""
     bl_idname = "KEYOPS_GGT_decal_uv"
-    bl_label = "Decal UV"
+    bl_label = "Decal"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'WINDOW'
     bl_options = {'3D', 'PERSISTENT'}
 
+    UV_COLOR = (1.0, 0.55, 0.15)
+
     @classmethod
     def poll(cls, context):
         obj = context.active_object
-        return (context.mode == 'OBJECT' and is_decal(obj) and obj.visible_get()
-                and context.scene.keyops_decal.uv_gizmo and tool_active(context))
+        return context.mode == 'OBJECT' and is_decal(obj) and obj.visible_get() and tool_active(context)
+
+    def _frame(self):
+        """The decal frame the cage works in. Held still while the cage is dragged, so moving the decal
+        doesn't move the space the drag is measured in."""
+        obj = bpy.context.active_object
+        if self.frame is None or not self.cage.is_modal:
+            self.frame = decal_frame(obj)
+        return self.frame
 
     def setup(self, context):
+        self.frame = None
+
+        # ---- the cage: the decal's own outline, scales and rotates the decal
         gz = self.gizmos.new("GIZMO_GT_cage_2d")
-        # BOX_TRANSFORM draws the whole outline and a rotate handle; plain BOX only the corners
-        gz.draw_style = 'BOX_TRANSFORM'
-        gz.transform = {'TRANSLATE', 'SCALE', 'ROTATE'}
-        # move the UVs only from the center handle: a drag anywhere else on the decal slides the decal itself
-        gz.draw_options = {'XFORM_CENTER_HANDLE'}
+        gz.draw_style = 'BOX_TRANSFORM'  # the whole outline and a rotate handle
+        gz.transform = {'SCALE', 'ROTATE'}  # no move: a drag inside the decal slides the decal along the surface
         gz.dimensions = (1.0, 1.0)
         gz.color = (0.46, 1.0, 0.69)
         gz.alpha = 0.6
@@ -438,22 +539,139 @@ class KEYOPS_GGT_decal_uv(bpy.types.GizmoGroup):
         gz.alpha_highlight = 1.0
         gz.use_draw_modal = True
 
-        def get():
+        def cage_get():
             obj = bpy.context.active_object
-            return _flatten(cage_matrix(obj.keyops_decal)) if is_decal(obj) else _flatten(Matrix.Identity(4))
+            if not is_decal(obj):
+                return _flatten(Matrix.Identity(4))
+            return _flatten(self._frame().inverted_safe() @ obj.matrix_world)
 
-        def set_(values):
+        def cage_set(values):
             obj = bpy.context.active_object
             if is_decal(obj):
-                set_from_cage(obj.keyops_decal, _unflatten(values))
+                obj.matrix_world = self._frame() @ _unflatten(values)
 
-        gz.target_set_handler("matrix", get=get, set=set_)
+        gz.target_set_handler("matrix", get=cage_get, set=cage_set)
         self.cage = gz
+
+        # ---- UV gizmo: ring moves the texture
+        mv = self.gizmos.new("GIZMO_GT_move_3d")
+        mv.draw_style = 'RING_2D'
+        mv.draw_options = {'FILL_SELECT', 'ALIGN_VIEW'}
+        mv.scale_basis = 0.12
+        mv.color = self.UV_COLOR
+        mv.alpha = 0.8
+        mv.color_highlight = (1.0, 1.0, 1.0)
+        mv.alpha_highlight = 1.0
+        mv.use_draw_modal = True
+
+        # the move gizmo's offset is a world-space vector from its matrix_basis origin (not rotated with it)
+        def move_get():
+            obj = bpy.context.active_object
+            if not is_decal(obj):
+                return (0.0, 0.0, 0.0)
+            p = uv_anchor(obj.keyops_decal)
+            w, h = _world_size(obj)
+            return tuple(decal_frame(obj).to_3x3() @ Vector((p.x * w, p.y * h, 0.0)))
+
+        def move_set(value):
+            obj = bpy.context.active_object
+            if not is_decal(obj):
+                return
+            w, h = _world_size(obj)
+            if w <= 1e-12 or h <= 1e-12:
+                return
+            # the ring drags in the view plane: put the texture's center where the mouse is on the decal instead
+            frame = decal_frame(obj)
+            p = frame.translation + Vector(value)
+            rv3d = bpy.context.region_data
+            if rv3d is not None:
+                view = rv3d.view_matrix.inverted()
+                if rv3d.is_perspective:
+                    a = view.translation
+                else:
+                    a = p + view.to_3x3() @ Vector((0.0, 0.0, 1.0))
+                hit = intersect_line_plane(a, p, frame.translation, frame.col[2].to_3d())
+                if hit is not None:
+                    p = hit
+            local = frame.inverted_safe() @ p
+            set_uv_anchor(obj.keyops_decal, (local.x / w, local.y / h))
+
+        mv.target_set_handler("offset", get=move_get, set=move_set)
+        self.uv_move = mv
+
+        # ---- UV gizmo: dial rotates the texture around its center
+        dl = self.gizmos.new("GIZMO_GT_dial_3d")
+        dl.draw_options = {'ANGLE_VALUE'}
+        dl.scale_basis = 0.45
+        dl.line_width = 2.0
+        dl.color = self.UV_COLOR
+        dl.alpha = 0.6
+        dl.color_highlight = (1.0, 1.0, 1.0)
+        dl.alpha_highlight = 1.0
+        dl.use_draw_modal = True
+
+        def rot_get():
+            obj = bpy.context.active_object
+            return -obj.keyops_decal.uv_rotation if is_decal(obj) else 0.0  # the texture turns opposite the UVs
+
+        def rot_set(value):
+            obj = bpy.context.active_object
+            if is_decal(obj):
+                set_uv_rotation_keep(obj.keyops_decal, -value)
+
+        dl.target_set_handler("offset", get=rot_get, set=rot_set)
+        self.uv_dial = dl
+
+        # ---- UV gizmo: arrow along the texture's U axis scales the texture; its offset is half the texture's width
+        ar = self.gizmos.new("GIZMO_GT_arrow_3d")
+        ar.draw_style = 'BOX'
+        ar.length = 0.0
+        ar.scale_basis = 0.35
+        ar.line_width = 2.0
+        ar.color = self.UV_COLOR
+        ar.alpha = 0.8
+        ar.color_highlight = (1.0, 1.0, 1.0)
+        ar.alpha_highlight = 1.0
+        ar.use_draw_modal = True
+
+        def scale_get():
+            obj = bpy.context.active_object
+            if not is_decal(obj):
+                return 0.0
+            return texture_axis(obj.keyops_decal, _world_size(obj))[1] * 0.5
+
+        def scale_set(value):
+            obj = bpy.context.active_object
+            if not is_decal(obj):
+                return
+            half = texture_axis(obj.keyops_decal, _world_size(obj))[1] * 0.5
+            if half > 1e-12 and value > 1e-6:
+                set_uv_scale_keep(obj.keyops_decal, half / value)  # a wider texture is a smaller UV size
+
+        ar.target_set_handler("offset", get=scale_get, set=scale_set)
+        self.uv_scale = ar
 
     def draw_prepare(self, context):
         obj = context.active_object
-        if is_decal(obj):
-            self.cage.matrix_basis = obj.matrix_world @ Matrix.Translation((0.0, 0.0, GIZMO_LIFT))
+        if not is_decal(obj):
+            return
+        frame = self._frame()
+        lift = Matrix.Translation((0.0, 0.0, GIZMO_LIFT))
+        self.cage.matrix_basis = frame @ lift
+
+        props = obj.keyops_decal
+        size = _world_size(obj)
+        p = uv_anchor(props)
+        anchor = decal_frame(obj) @ lift @ Matrix.Translation((p.x * size[0], p.y * size[1], 0.0))
+        self.uv_move.matrix_basis = decal_frame(obj) @ lift
+        self.uv_dial.matrix_basis = anchor
+        direction, _length = texture_axis(props, size)
+        turn = Matrix.Rotation(math.atan2(direction.y, direction.x), 4, 'Z')
+        self.uv_scale.matrix_basis = anchor @ turn @ Matrix.Rotation(math.pi / 2, 4, 'Y')  # arrow Z = texture U
+
+        hide = not context.scene.keyops_decal.uv_gizmo
+        for gz in (self.uv_move, self.uv_dial, self.uv_scale):
+            gz.hide = hide
 
 
 # ---------------------------------------------------------------- panel
@@ -529,6 +747,8 @@ class VIEW3D_PT_keyops_decal(bpy.types.Panel):
         layout.separator()
         layout.label(text=f"Active Decal: {obj.name}")
         col = layout.column()
+        col.prop(obj.keyops_decal, "size")
+        col.separator()
         draw_uv_props(col, obj)
         col.separator()
         props = obj.keyops_decal
@@ -548,7 +768,8 @@ class WorkSpaceDecalTool(bpy.types.WorkSpaceTool):
     bl_label = "Decal"
     bl_description = ("Click on a mesh to place a decal on its surface.\n"
                       "Drag a decal to slide it along the surface (wheel rotates, Ctrl wheel scales).\n"
-                      "The cage on the active decal moves, scales and rotates its UVs")
+                      "The cage on the active decal scales and rotates it; the orange UV gizmo moves, rotates and "
+                      "scales its texture")
     bl_icon = os.path.join(ICON_DIR, "ops.object.decal_tool")
     bl_cursor = 'PAINT_CROSS'
     bl_widget = None
