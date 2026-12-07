@@ -113,7 +113,7 @@ FEATURES = (
             "Select and assign face, edge and vertex attributes in Edit Mode.",
             "extras.html#attribute-operations"),
     Feature("looptools_menu", "LoopTools Menu", "MODELING",
-            "Adds LoopTools to the Edit Mode context menu.",
+            "Brings back the LoopTools submenu in the Edit Mode context menu. Blender 5.3 has the tools built in, but no longer shows the menu.",
             "https://docs.blender.org/manual/en/latest/addons/mesh/looptools.html", min_version=(5, 3, 0)),
 
     # ---------------- Toolkit
