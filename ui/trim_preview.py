@@ -249,9 +249,9 @@ def _refresh(context, obj, mod):
 
 
 # Decoding a big trim sheet takes seconds, so the preview never waits for it: an image already in memory is shown
-# at once; one on disk is read small (at most THUMB pixels: the preview is about 230 wide) on a thread by
-# OpenImageIO (it lets go of Python while it works, so Blender stays responsive), kept for the session, and shown
-# when ready, the grid until then. Blender's own image isn't loaded at all for it.
+# at once; one on disk is read small (at most THUMB pixels: the preview is about 230 wide) by OpenImageIO
+# from a timer on the main thread (add-ons must not start threads), kept for the session, and shown when
+# ready, the grid until then. Blender's own image isn't loaded at all for it.
 THUMB = 256
 _thumbs = {}   # (path, modified time) -> GPUTexture, or None when it couldn't be read
 _jobs = {}     # (path, modified time) -> {"done": bool, "data": (w, h, floats, is_float) or None}
@@ -269,7 +269,7 @@ def _thumb_key(img):
 
 
 def _decode(path, job):
-    """(thread) The image at `path` read small, RGBA, bottom row first, as floats."""
+    """(timer, main thread) The image at `path` read small, RGBA, bottom row first, as floats."""
     try:
         import OpenImageIO as oiio
         buf = oiio.ImageBuf(path)
@@ -304,16 +304,19 @@ def _start_texture(img):
         _cache["texture"] = _thumbs[key][0] if _thumbs[key] else None
         _cache["texture_display"] = _thumbs[key][1] if _thumbs[key] else False
         return
-    if key not in _jobs:
-        import threading
-        job = _jobs[key] = {"done": False, "data": None}
-        threading.Thread(target=_decode, args=(key[0], job), daemon=True).start()
+    if key not in _jobs:  # read by _collect on the main thread, one image per tick
+        _jobs[key] = {"done": False, "data": None}
     if not bpy.app.timers.is_registered(_collect):
         bpy.app.timers.register(_collect, first_interval=0.05)
 
 
 def _collect():
-    """Turn decoded previews into textures (on the main thread), and show the one the preview waits for."""
+    """Read one waiting image per tick, turn read previews into textures, and show the one the preview
+    waits for. Everything runs on the main thread (no threads: they are not safe in Blender add-ons)."""
+    for key, job in _jobs.items():
+        if not job["done"]:
+            _decode(key[0], job)
+            break
     for key, job in list(_jobs.items()):
         if not job["done"]:
             continue
@@ -732,6 +735,8 @@ def unregister():
         if bpy.app.timers.is_registered(fn):
             bpy.app.timers.unregister(fn)
     _remove()
+    _thumbs.clear()  # GPU textures and read pixels are not kept after the add-on is disabled
+    _jobs.clear()
     del bpy.types.WindowManager.keyops_trim_preview
     for km, kmi in _keymaps:
         try:

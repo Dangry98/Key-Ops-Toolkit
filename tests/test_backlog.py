@@ -770,6 +770,7 @@ def test_attribute_view():
     wm.float_value = 0.9
     A._quiet["on"] = False
     data = V.take_snapshot(obj, positions=False)
+    A._edited["t"] = 0.0  # no user drag in progress (the earlier steps edited the field)
     A._set_field("FLOAT", V.active_value(data))
     bpy.ops.object.mode_set(mode='OBJECT')
     vals = [round(d.value, 4) for d in me.attributes["Width"].data]

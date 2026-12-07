@@ -616,6 +616,21 @@ def run():
     bpy.context.window_manager.keyops_menu_filter = "zzz-no-match"
     bpy.context.window_manager.keyops_menu_filter = ""
 
+    # ---- Alt Navigation extras (Tablet, Sculpt): Key Ops' own items only, never Blender's keymap
+    nav = sys.modules[MOD + ".operators.maya_navigation"]
+    saved = (p.enable_maya_navigation, p.maya_navigation_tablet_navigation, p.maya_navigation_sculpt_navigation)
+    p.enable_maya_navigation = True
+    p.maya_navigation_tablet_navigation = True
+    p.maya_navigation_sculpt_navigation = True
+    nav.set_enabled(True)
+    own = [kmi for _km, kmi in nav.registered_optional_keymaps]
+    in_addon = {kmi.as_pointer() for _n, kmi in addon_items()}
+    check("Alt Navigation extras add their items to Key Ops' own keymap", own and all(
+        kmi.as_pointer() in in_addon for kmi in own), f"{len(own)} items")
+    nav.set_enabled(True)
+    check("switching the extras on twice doesn't add them twice", len(nav.registered_optional_keymaps) == len(own))
+    p.enable_maya_navigation, p.maya_navigation_tablet_navigation, p.maya_navigation_sculpt_navigation = saved
+
     # ---- disable: Blender's own keymap untouched, our items gone
     addon_utils.disable(MOD, default_set=True)
     after = user_keymap_snapshot()

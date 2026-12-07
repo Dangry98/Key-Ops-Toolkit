@@ -10,7 +10,7 @@ label layout only when the view or the snapshot changes.
 import blf
 import bpy
 import gpu
-import numpy as np
+from ..utils.lazy_numpy import np
 from gpu_extras.batch import batch_for_shader
 
 from ..utils.draw_utils import point_flat_shader

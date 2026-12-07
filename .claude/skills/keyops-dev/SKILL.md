@@ -52,18 +52,30 @@ docs section.
 
 ## 3. Finish steps (every code change)
 
-1. **Live reload**: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/reload.ps1`
+1. **Always make it live in the user's Blender.** The user wants every change in their running
+   Blender right away, without asking. Exception: test-only files (`tests/`), throwaway
+   experiments and other temporary changes stay out of main. Blender loads the MAIN checkout
+   (`C:/Users/Daniel/Documents/Github/Key-Ops-Toolkit`), never `.claude/worktrees/*`. So in a
+   worktree, after each change: copy each edited file into the main checkout, but only when that
+   file has no uncommitted changes there (`git -C <main> diff --quiet HEAD -- <file>`); for a file
+   main already changed, apply the diff with `git apply --3way` or tell the user which files were
+   skipped. Never commit, stash or revert anything in main. Then reload from main (next step).
+   A Blender started by `Key-Ops-Scripts/live_session.py` auto-reloads on save (reload.ps1 then
+   says "no VS Code server", which is fine). Report which Blenders now run the change; if none
+   do, say so plainly and tell the user how to get it live (start Blender from VS Code or the
+   live session .bat).
+2. **Live reload**: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/reload.ps1`
    (add `-Script <abs .py>` to also run a check script in Blender). It finds every
    VS Code-launched Blender, pings it and reloads; one line per Blender. Exit 1 means none
    reloaded, usually because Blender was started outside VS Code: tell the user, change nothing.
    Blender runs under a debugger that pauses on any raised exception, so check scripts
    must not raise (guard with checks, not try/except) and should write results to a file.
-2. **Docs sync** when a feature, shortcut, preference or panel changed: edit its
+3. **Docs sync** when a feature, shortcut, preference or panel changed: edit its
    `<section class="feature" id="...">`, `shortcuts.html` if keys changed, NAV in
    `site.js` for new features, then
    `C:/Users/Daniel/AppData/Local/Programs/Python/Python310/python.exe docs/check_docs.py`.
    Docs text stays minimal: title, shortcut badge, one line, visual; rest in "More info".
-3. **Headless test** only when registration, prefs or keymaps changed (about a minute):
+4. **Headless test** only when registration, prefs or keymaps changed (about a minute):
    `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test.ps1` (default Blender 5.4;
    `-Version 4.2.3` for the minimum, `-Tests tests/test_registration.py` for one file, `-Full`
    for whole logs). It builds the working tree, installs it in a scratch profile (the user's

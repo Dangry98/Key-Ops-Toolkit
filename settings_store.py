@@ -187,12 +187,14 @@ def save_soon(name):
 
 
 def _flush():
-    for name in list(_pending):
-        try:
-            save_section(name)
-        except OSError as e:
-            print(f"Key Ops: could not save {name}.json: {e}")
-    _pending.clear()
+    try:
+        for name in list(_pending):
+            try:
+                save_section(name)
+            except Exception as e:  # noqa: BLE001  one bad section must not stop saving for the session
+                print(f"Key Ops: could not save {name}.json: {e}")
+    finally:
+        _pending.clear()
     return None
 
 

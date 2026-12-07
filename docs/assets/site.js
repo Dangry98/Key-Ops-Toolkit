@@ -41,7 +41,7 @@ const NAV = [
     ["looptools-menu", "LoopTools Menu"],
   ]},
   { page: "preferences.html", title: "Preferences", items: [
-    ["extensions-tab", "Extensions / Settings"], ["keymaps-tab", "Keymaps"], ["rebind-tab", "Rebind"], ["experimental", "Experimental"],
+    ["extensions-tab", "Extensions / Settings"], ["keymaps-tab", "Keymaps"], ["experimental", "Experimental"],
   ]},
   { page: "shortcuts.html", title: "Shortcut Cheat Sheet", items: [] },
 ];

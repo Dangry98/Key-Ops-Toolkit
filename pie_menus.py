@@ -1327,6 +1327,8 @@ def pies_from_data(prefs, data, merge):
     _loading = True
     changed = merge  # an import (merge) is new data; a plain load only changes something when presets are added
     try:
+        if not isinstance(data, dict) or not isinstance(data.get("pies", []), list):
+            raise ValueError("not a Key Ops menu file")  # checked before anything is cleared
         if not merge:
             prefs.pies.clear()
         by_uid = {p.uid: p for p in prefs.pies}
@@ -1339,7 +1341,8 @@ def pies_from_data(prefs, data, merge):
             _apply(pie, PIE_FIELDS[1:], entry)
             pie.items.clear()
             limit = ITEM_LIMIT.get(pie.menu_type, LIST_LIMIT)
-            for it_data in entry.get("items", [])[:limit]:
+            items = entry.get("items", [])
+            for it_data in (items if isinstance(items, list) else [])[:limit]:
                 it = pie.items.add()
                 if isinstance(it_data, dict):
                     _item_from_data(it, it_data)
@@ -1720,11 +1723,20 @@ def live_count():
 
 # ---------------------------------------------------------------- drawing a pie
 
-def _parse_props(text):
+def _parse_props_strict(text):
+    """name=value pairs as a dict; raises on text that isn't plain name=value pairs."""
     if not text.strip():
         return {}
     call = ast.parse(f"f({text})", mode="eval").body
     return {kw.arg: ast.literal_eval(kw.value) for kw in call.keywords}
+
+
+def _parse_props(text):
+    """Like _parse_props_strict, but {} for unreadable text (drawing must never fail on it)."""
+    try:
+        return _parse_props_strict(text)
+    except (SyntaxError, ValueError, TypeError, AttributeError):
+        return {}
 
 
 MENU_ICON_SUFFIX = "_menu"  # icons/<name>_menu.png: a darker copy of a coloured icon, used in menu entries
@@ -1970,33 +1982,68 @@ def draw_panel(panel, layout, context, header=False):
     return True
 
 
-_draw_code_cache = {}  # source -> compiled code, or the SyntaxError it gave
+_draw_funcs = {}       # source -> draw function, or the error it gave while loading
+_draw_pending = set()  # sources waiting to be loaded by _load_draw_code
 _draw_code_errors = set()
+
+_DRAW_WRAPPER = """import bpy
+from {package} import pie_menus as _keyops
+
+
+def _keyops_draw(layout, context, C, D, icon, values, draw_panel):
+{body}
+
+
+_keyops.set_draw_func({key!r}, _keyops_draw)
+"""
+
+
+def set_draw_func(src, func):
+    """Called by a loaded Draw Code script (see _DRAW_WRAPPER) to hand over its draw function."""
+    _draw_funcs[src] = func
+
+
+def _load_draw_code():
+    """Load waiting Draw Code: each one is wrapped in a function and run once through Blender's own
+    Text > Run Script (run_script), which hands the function back. Drawing then only calls it."""
+    for src in list(_draw_pending):
+        _draw_pending.discard(src)
+        try:
+            body = ast.unparse(ast.parse(src)) or "pass"  # read only (never run here): syntax errors and tabs
+        except SyntaxError as e:
+            _draw_funcs[src] = e
+            continue
+        body = "\n".join("    " + line for line in body.split("\n"))
+        try:
+            run_script(bpy.context, _DRAW_WRAPPER.format(package=__package__, body=body, key=src), "Draw Code")
+        except (RuntimeError, ReferenceError) as e:
+            _draw_funcs.setdefault(src, e)
+        _draw_funcs.setdefault(src, RuntimeError("it could not be loaded, see the system console"))
+    if len(_draw_funcs) > 256:
+        _draw_funcs.clear()
+    _redraw_all()
+    return None
 
 
 def draw_code(layout, context, item, owner=""):
-    """A Draw Code item: its Python runs on every redraw with the layout to draw into, like an add-on's
-    draw(). Errors are drawn in place (and printed once), so one bad line never breaks the menu."""
+    """A Draw Code item: the person's draw function runs on every redraw with the layout to draw into, like
+    an add-on's draw(). It is loaded once through Blender's Run Script (see _load_draw_code). Errors are
+    drawn in place (and printed once), so one bad line never breaks the menu."""
     src = item.script
     if not src.strip():
         return
-    code = _draw_code_cache.get(src)
-    if code is None:
-        try:
-            code = compile(src, f"<Key Ops draw code: {item.label or 'Draw Code'}>", "exec")
-        except SyntaxError as e:
-            code = e
-        if len(_draw_code_cache) > 256:
-            _draw_code_cache.clear()
-        _draw_code_cache[src] = code
-    err = code if isinstance(code, SyntaxError) else None
+    func = _draw_funcs.get(src)
+    if func is None:  # not loaded yet: drawing can't run scripts, so a timer loads it a moment later
+        _draw_pending.add(src)
+        if not bpy.app.timers.is_registered(_load_draw_code):
+            bpy.app.timers.register(_load_draw_code, first_interval=0.0)
+        layout.label(text=f"{item.label or 'Draw Code'}: loading...", icon='TIME')
+        return
+    err = func if isinstance(func, Exception) else None
     if err is None:
-        names = {"bpy": bpy, "C": context, "context": context, "D": bpy.data, "layout": layout,
-                 "icon": icon_kw, "values": values_by_name(context), "__name__": "keyops_draw_code",
-                 "draw_panel": lambda panel, into=None, header=False: draw_panel(panel, into or layout, context,
-                                                                                 header)}
         try:
-            exec(code, names)
+            func(layout, context, context, bpy.data, icon_kw, values_by_name(context),
+                 lambda panel, into=None, header=False: draw_panel(panel, into or layout, context, header))
         except Exception as e:  # noqa: BLE001  the person's own code
             err = e
     if err is not None:
@@ -3281,7 +3328,7 @@ def parse_command(text):
 def _run_step(idname, props, interactive):
     mod, op = idname.strip().split(".", 1)
     fn = getattr(getattr(bpy.ops, mod), op)
-    return fn('INVOKE_DEFAULT' if interactive else 'EXEC_DEFAULT', **_parse_props(props))
+    return fn('INVOKE_DEFAULT' if interactive else 'EXEC_DEFAULT', **_parse_props_strict(props))
 
 
 def run_script(context, code, name=""):
@@ -6453,17 +6500,6 @@ def draw_values(context, layout):
         note.label(text="Use the path in a Setting item. Tests and Draw Code: values[\"Name\"]")
 
 
-PIE_TIMEOUT_DEFAULT = 6  # Blender's default pie animation timeout
-
-
-def _get_no_lag(self):
-    return bpy.context.preferences.view.pie_animation_timeout == 0
-
-
-def _set_no_lag(self, value):
-    bpy.context.preferences.view.pie_animation_timeout = 0 if value else PIE_TIMEOUT_DEFAULT
-
-
 def draw_pie_feel(prefs, layout, pie=None):
     """The no-lag option. It's Blender's own pie animation setting, shown here so it's easy to find:
     the person changes it, Key Ops never writes Blender's preferences itself.
@@ -6472,7 +6508,7 @@ def draw_pie_feel(prefs, layout, pie=None):
         return
     box = layout.box()
     box.label(text="Pie Menu Settings")
-    box.prop(bpy.context.window_manager, "keyops_no_lag_pies")
+    box.prop(bpy.context.preferences.view, "pie_animation_timeout", text="Animation Timeout (0 = No Lag)")
     if pie is not None:  # each pie menu has its own style; a submenu opens the way its top menu does
         chain = owner_chain(prefs, pie) if pie.owner else []
         row = box.row(align=True)
@@ -6578,9 +6614,6 @@ def register():
     bpy.types.WindowManager.keyops_menu_filter_editor = EnumProperty(
         name="Works In", items=[("ANY", "Anywhere", "Menus for any editor", 'WORLD', 0)] + [(e[0], e[1], e[2], e[3], i + 1) for i, e in enumerate(EDITORS)])
     bpy.types.WindowManager.keyops_script_text = StringProperty()
-    bpy.types.WindowManager.keyops_no_lag_pies = BoolProperty(
-        name="No Lag Pies", get=_get_no_lag, set=_set_no_lag,
-        description="Open pie menus instantly, with no opening animation. Changes Blender's Pie Menu Animation Timeout")
     bpy.types.WindowManager.keyops_paste_command = StringProperty(
         name="Paste Command", description="Paste a bpy.ops command copied from Blender's Info editor", update=_paste_command)
     bpy.types.WindowManager.keyops_icon_filter = StringProperty(
@@ -6625,7 +6658,6 @@ def unregister():
     del bpy.types.WindowManager.keyops_menu_filter_editor
     del bpy.types.WindowManager.keyops_menu_filter_tag
     del bpy.types.WindowManager.keyops_script_text
-    del bpy.types.WindowManager.keyops_no_lag_pies
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
     menu_canvas.unregister()

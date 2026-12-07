@@ -1,8 +1,8 @@
 import bpy.types
 from ..utils.pref_utils import get_keyops_prefs
 from ..utils.pref_utils import clear_registered_keymaps
-from ..utils.utilities import add_shortcuts, set_shortcuts_active, remove_shortcuts
 registered_maya_navigation_keymaps = []
+registered_optional_keymaps = []  # the Tablet and Sculpt extras: Key Ops' own items, never Blender's
 
 def register_maya_navigation_keymaps():
     global registered_maya_navigation_keymaps
@@ -28,13 +28,11 @@ def register_maya_navigation_keymaps():
     kmi = km.keymap_items.new('view2d.zoom', 'RIGHTMOUSE', 'CLICK_DRAG', alt=True)
     registered_maya_navigation_keymaps.append((km, kmi))
 
-sculpt_mask = [
-    ('Sculpt', 'sculpt.brush_stroke', 'LEFTMOUSE', 'PRESS', {'alt': True}),
-    ('Sculpt', 'sculpt.brush_stroke', 'LEFTMOUSE', 'PRESS',{'ctrl': True, 'alt': True}),]
-
+# On press, so they come before Blender's own Alt click mask stroke: add-on items are checked first,
+# and the operator itself starts the mask stroke when the mouse is over the model.
 sculpt_navigation = [
-    ('Sculpt', 'keyops.maya_navigation', 'LEFTMOUSE', 'CLICK_DRAG', {'alt': True}),
-    ('Sculpt', 'keyops.maya_navigation', 'LEFTMOUSE', 'CLICK_DRAG',{'ctrl': True, 'alt': True}),]
+    ('Sculpt', 'keyops.maya_navigation', 'LEFTMOUSE', 'PRESS', {'alt': True}),
+    ('Sculpt', 'keyops.maya_navigation', 'LEFTMOUSE', 'PRESS',{'ctrl': True, 'alt': True}),]
 
 tablet_keymap_config = [
     ('3D View', 'view3d.zoom', 'LEFTMOUSE', 'CLICK_DRAG', {'ctrl': True, 'alt': True}),
@@ -48,9 +46,20 @@ tablet_keymap_config = [
     ('Image', 'image.view_pan', 'LEFTMOUSE', 'PRESS', {'alt': True}),
 ]
 
-def add_sculpt_shortcuts():
-    add_shortcuts(sculpt_navigation)
-    set_shortcuts_active(sculpt_mask, set=False)
+def _add_own_shortcuts(items):
+    """Add items to Key Ops' own keymaps (keyconfigs.addon), so turning the option off or disabling the
+    add-on removes them and Blender's keymap is never edited. Keymaps a Blender version lacks are skipped."""
+    wm = bpy.context.window_manager
+    kc = wm.keyconfigs.addon
+    if kc is None:
+        return
+    for keymap_name, idname, key, value, modifiers in items:
+        ref = wm.keyconfigs.default.keymaps.get(keymap_name)
+        if ref is None:
+            continue
+        km = kc.keymaps.new(name=keymap_name, space_type=ref.space_type, region_type=ref.region_type)
+        kmi = km.keymap_items.new(idname, key, value, **modifiers)
+        registered_optional_keymaps.append((km, kmi))
 
 
 mask_keymap = None
@@ -117,16 +126,15 @@ def register():
 def set_enabled(on):
     """The optional tablet and sculpt navigation keys follow the feature."""
     prefs = get_keyops_prefs()
-    remove_shortcuts(tablet_keymap_config)  # never add them twice
-    remove_shortcuts(sculpt_navigation)
-    set_shortcuts_active(sculpt_mask, set=True)
+    clear_registered_keymaps(registered_optional_keymaps)  # never add them twice
     if on and prefs.maya_navigation_tablet_navigation:
-        add_shortcuts(tablet_keymap_config)
+        _add_own_shortcuts(tablet_keymap_config)
     if on and prefs.maya_navigation_sculpt_navigation:
-        add_sculpt_shortcuts()
+        _add_own_shortcuts(sculpt_navigation)
 
 
 def unregister():
+    clear_registered_keymaps(registered_optional_keymaps)
     clear_registered_keymaps(registered_maya_navigation_keymaps)
     bpy.utils.unregister_class(MayaNavigation)
 

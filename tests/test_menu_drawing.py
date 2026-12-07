@@ -567,6 +567,11 @@ def run():
     good.kind, good.script = "DRAW", "layout.label(text='from code: ' + str(len(D.objects) >= 0))"
     bad.kind, bad.script, bad.label = "DRAW", "1 / 0", "Broken"
     log, err = draw_real(d)
+    check("Draw Code waits to be loaded instead of running while drawing", "loading..." in str(log), str(log)[:300])
+    check("Key Ops runs no Python itself: no exec or compile in pie_menus",
+          not any(n in open(PM.__file__, encoding="utf-8").read() for n in ("exec(" + "code", "compile(" + "src")))
+    PM._load_draw_code()  # the timer, which never fires in -b
+    log, err = draw_real(d)
     flat = str(log)
     check("Draw Code draws with layout, context and D", not err and "from code: True" in flat, flat[:300] + str(err))
     check("a failing Draw Code shows its error in place", "ZeroDivisionError" in flat, flat[:300])
@@ -581,6 +586,8 @@ def run():
         "draw_panel(Other)\n")
     hdr = d.items.add()
     hdr.kind, hdr.idname, hdr.label, hdr.in_header = "OPERATOR", "screen.region_toggle", "Only In Header", True
+    draw_real(d)
+    PM._load_draw_code()
     log, err = draw_real(d)
     check("draw_panel draws another add-on's or Blender's panel into the layout", not err and any(
         e["fn"] == "prop" and e.get("text") == "via helper" for e in log), str(err))

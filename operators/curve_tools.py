@@ -1,4 +1,5 @@
 """Curve helpers for the Q Menu: drag a curve's radius, and turn selected mesh edges into a curve."""
+import math
 import bpy
 from bpy.props import BoolProperty, FloatProperty
 from ..utils.lazy_numpy import np
@@ -51,7 +52,7 @@ class KEYOPS_OT_curve_radius(bpy.types.Operator):
         step = self.per_px * (0.1 if event.shift else 1.0)
         depth = max(0.0, self.base + (event.mouse_x - self.x0) * step)
         if event.ctrl:
-            snap = 10 ** round(__import__("math").log10(max(depth, 1e-4))) / 10.0
+            snap = 10 ** round(math.log10(max(depth, 1e-4))) / 10.0
             depth = round(depth / snap) * snap
         self.depth = depth
         self.execute(context)

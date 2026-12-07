@@ -366,7 +366,7 @@ class Scanner:
         ("BLOCKER", "prefs-tamper", r"\b(context|C|bpy\.context)\.preferences\.(view|inputs|edit|system|filepaths|themes|keymap|experimental|apps)(\[[^\]]*\])?(\.\w+(\[[^\]]*\])?)*\.\w+\s*=(?!=)",
          "writes Blender user preferences. Changing users' preferences is treated like keymap tampering - "
          "make it an explicit, reversible user action or remove it"),
-        ("REQUIRED", "prefs-tamper", r"bpy\.ops\.wm\.save_userpref|bpy\.ops\.preferences\.(reset_default_theme|theme_install)|save_preferences",
+        ("REQUIRED", "prefs-tamper", r"bpy\.ops\.wm\.save_userpref|bpy\.ops\.preferences\.(reset_default_theme|theme_install)|(?<!\w)save_preferences\b",
          "saving/resetting preferences programmatically is not the add-on's call"),
         ("WARN", "handlers", r"\bbpy\.app\.handlers\.(depsgraph_update_(pre|post)|frame_change_(pre|post))\.append",
          "depsgraph/frame handlers fire constantly; moderators reject them unless essential (performance ToS 3.7). "
@@ -446,11 +446,20 @@ class Scanner:
             in_doc = False
             for i, line in enumerate(lines, 1):
                 stripped = line.strip()
-                if stripped.startswith('"""') or stripped.startswith("'''"):
-                    if not (len(stripped) > 3 and stripped.endswith(stripped[:3]) and len(stripped) >= 6):
-                        in_doc = not in_doc
+                # Track multi-line strings by counting triple quotes: an odd count opens or closes one,
+                # wherever on the line it sits (a docstring often ends after text: `...previews."""`).
+                quotes = line.count('"""') + line.count("'''")
+                if in_doc:
+                    if quotes % 2:
+                        in_doc = False
                     continue
-                if in_doc or stripped.startswith("#"):
+                if quotes % 2:
+                    in_doc = True
+                    if stripped.startswith('"""') or stripped.startswith("'''"):
+                        continue
+                elif stripped.startswith('"""') or stripped.startswith("'''"):
+                    continue  # a one-line docstring
+                if stripped.startswith("#"):
                     continue
                 code = re.sub(r"(?<!['\"])#.*$", "", line)
                 for sev, rule, rx, msg in compiled:

@@ -134,8 +134,6 @@ class ExportCADDecimate(bpy.types.Operator):
         #             tris = len(m.loop_triangles)
         #             totall_tris += tris
 
-        if not bpy.app.background and "console_toggle" in dir(bpy.ops.wm):  # the system console only exists on Windows
-            bpy.ops.wm.console_toggle()
         output_directory = bpy.context.scene.keyops.cad_decimate_export_path
         os.makedirs(output_directory, exist_ok=True)
         bpy.ops.object.select_all(action='DESELECT')
@@ -421,8 +419,6 @@ class ImportAllCADDecimate(bpy.types.Operator):
                     imported_files.append(file_name)  
                     os.remove(input_file)
 
-        if not bpy.app.background and "console_toggle" in dir(bpy.ops.wm):  # the system console only exists on Windows
-            bpy.ops.wm.console_toggle()
         return {'FINISHED'}
 
 

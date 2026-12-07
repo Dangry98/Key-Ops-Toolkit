@@ -3,7 +3,7 @@ schema_version = "1.0.0"
 id = "Key_Ops_Toolkit"
 version = "0.3.0"
 name = "Key Ops: Toolkit"
-tagline = "Industri Standard Tools & Shortcuts to Speed Up Blender Workflow"
+tagline = "Industry Standard Tools & Shortcuts to Speed Up Blender Workflow"
 maintainer = "Dan-Gry"
 type = "add-on"
 
@@ -25,6 +25,7 @@ copyright = [
 
 [permissions]
 files = "Import/export settings and .obj files, use of temp folder"
+clipboard = "Copy object names and read copied values"
 
 [build]
 # Keep the docs site and dev files out of the extension zip
