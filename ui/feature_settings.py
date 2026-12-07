@@ -26,26 +26,31 @@ def _auto_delete(p, col):
 
 def _toggle_retopology(p, col):
     from ..utils.utilities import get_tool_icon_value
-    row = col.row(align=True)
+
+    def line(text):
+        # One label column and one value column, so every row lines up
+        split = col.split(factor=0.3)
+        split.label(text=text)
+        return split.row(align=True)
+
+    row = line("Tool")
     icon_value = get_tool_icon_value(p.toggle_retopology_custom_tool, bpy.context)
     if icon_value:
-        row.label(text="", icon_value=icon_value)
+        row.prop(p, "toggle_retopology_custom_tool", text="", icon_value=icon_value)
     else:
-        row.label(text="", icon='TOOL_SETTINGS')
-    row.prop(p, "toggle_retopology_custom_tool", text="Tool")
+        row.prop(p, "toggle_retopology_custom_tool", text="", icon='TOOL_SETTINGS')
     row.operator("keyops.search_retopology_tool", text="", icon="VIEWZOOM")
-    col.prop(p, "toggle_retopology_color_enum")
-    row = col.row(align=True)
+    line("Theme").prop(p, "toggle_retopology_color_enum", text="")
     if p.toggle_retopology_color_enum == "custom_color":
-        row.prop(p, "toggle_retopology_custom_color")
+        row = line("Color")
+        row.prop(p, "toggle_retopology_custom_color", text="")
         row.prop(p, "toggle_retopology_face_alpha")
-    row.prop(p, "toggle_retopology_edge_width", text="Edge Width")
-    row = col.row(align=True)
-    row.label(text="Snapping")
-    row.prop(p, "toggle_retopology_snapping_settings_vert", icon="SNAP_VERTEX", text="")
-    row.prop(p, "toggle_retopology_snapping_settings_face", icon="SNAP_FACE", text="")
-    row.prop(p, "toggle_retopology_snapping_settings_face_project", icon="SNAP_FACE", text="")
-    row.prop(p, "toggle_retopology_snapping_settings_face_nearest", icon="MOD_SHRINKWRAP", text="")
+    line("Edge Width").prop(p, "toggle_retopology_edge_width", text="")
+    row = line("Snapping")
+    row.prop(p, "toggle_retopology_snapping_settings_vert", icon="SNAP_VERTEX", text="Vertex", toggle=True)
+    row.prop(p, "toggle_retopology_snapping_settings_face", icon="SNAP_FACE", text="Face", toggle=True)
+    row.prop(p, "toggle_retopology_snapping_settings_face_project", icon="SNAP_FACE", text="Project", toggle=True)
+    row.prop(p, "toggle_retopology_snapping_settings_face_nearest", icon="MOD_SHRINKWRAP", text="Nearest", toggle=True)
 
 
 def _maya_pivot(p, col):
