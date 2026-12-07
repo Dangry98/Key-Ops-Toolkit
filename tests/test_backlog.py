@@ -893,7 +893,39 @@ def test_full_edge_loop():
     loop = dc.full_loop(e)
     check("full edge loop: a meridian on a UV sphere runs through both poles (a whole great circle)",
           len(loop) == 32, f"{len(loop)} edges")
+    stopped = dc.full_loop(e, through={'POLES', 'NGONS'})
+    check("full edge loop: with Triangles off it stops at the pole fans", len(stopped) == 14, f"{len(stopped)} edges")
+    ring = dc.full_ring(e)
+    check("full edge ring: a meridian edge's ring goes all the way round the sphere", len(ring) == 32, f"{len(ring)} edges")
     bpy.ops.object.mode_set(mode='OBJECT')
+
+    # a cylinder with n-gon caps: the rim is a loop through valence-3 vertices next to an n-gon
+    bm = bmesh.new()
+    bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=16, radius1=1, radius2=1, depth=2)
+    bm.normal_update()
+    rim = next(e for e in bm.edges if all(abs(v.co.z - 1) < 1e-4 for v in e.verts))
+    check("full edge loop: a cylinder's rim next to its n-gon cap", len(dc.full_loop(rim)) == 16,
+          f"{len(dc.full_loop(rim))} edges")
+    side = next(e for e in bm.edges if abs(e.verts[0].co.z - e.verts[1].co.z) > 1)
+    check("full edge loop: a cylinder's side edge stops at the caps", len(dc.full_loop(side)) == 1,
+          f"{len(dc.full_loop(side))} edges")
+    bm.free()
+
+    # a 4x4 grid; its middle row gets an extra vertex (two n-gons) and a triangulated quad next to it
+    bm = bmesh.new()
+    bmesh.ops.create_grid(bm, x_segments=4, y_segments=4, size=2)
+    bm.normal_update()
+    row = sorted((e for e in bm.edges if all(abs(v.co.y) < 1e-4 for v in e.verts)), key=lambda e: e.verts[0].co.x)
+    bmesh.ops.subdivide_edges(bm, edges=[row[1]], cuts=1)
+    quad = next(f for f in bm.faces if len(f.verts) == 4 and f.calc_center_median().y > 0
+                and f.calc_center_median().x > 0.5)
+    bmesh.ops.triangulate(bm, faces=[quad])
+    bm.normal_update()
+    start = next(e for e in bm.edges if all(abs(v.co.y) < 1e-4 for v in e.verts) and min(v.co.x for v in e.verts) < -1.5)
+    got = dc.full_loop(start)
+    check("full edge loop: runs on through an extra n-gon vertex and past a triangle", len(got) == 5, f"{len(got)} edges")
+    check("full edge loop: with N-gons off it stops at the n-gon", len(dc.full_loop(start, through={'POLES', 'TRIS'})) == 1)
+    bm.free()
 
 
 def test_macro_operator_params():

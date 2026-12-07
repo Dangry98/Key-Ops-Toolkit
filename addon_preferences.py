@@ -216,7 +216,7 @@ class KeyOpsPreferences(bpy.types.AddonPreferences):
 
     # ---------------- feature switches, generated from the registry
     for _f in F.FEATURES:
-        _default = looptools_menu_default if _f.id == "looptools_menu" else (_f.default_on and not _f.optional)
+        _default = looptools_menu_default if _f.id == "looptools_menu" else (_f.default_on and not _f.optional and not _f.experimental)
         __annotations__[f"enable_{_f.id}"] = BoolProperty(
             name=_f.name, description=_f.description, default=_default, update=_enable_update(_f.id))
         if _f.keys:

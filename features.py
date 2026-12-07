@@ -35,6 +35,8 @@ CATEGORIES = (
      "ORIENTATION_GIMBAL"),
     ("GAME_ART", "Game Art", "Export, baking, LODs and poly counts", "EXPORT"),
     ("INTERFACE", "Interface", "Menus, materials, Outliner, modifier keys and legacy shortcuts", "WINDOW"),
+    ("EXPERIMENTAL", "Experimental", "Features still being worked on: off by default and never switched on by a preset",
+     "EXPERIMENTAL"),
 )
 
 # Features that live in the toolbar: the preferences show their toolbar icon next to the name
@@ -95,16 +97,16 @@ FEATURES = (
     Feature("cutter_tool", "Cutter", "TOOLS",
             "Draw a box, circle or ngon to boolean-cut objects. Toolbar tool.",
             "modeling-tools.html#cutter"),
-    Feature("push_pull", "Push / Pull", "TOOLS",
+    Feature("push_pull", "Push / Pull", "EXPERIMENTAL",
             "Drag faces out or in: square walls stretch, otherwise it extrudes and merges or cuts. Toolbar tool.",
-            "modeling-tools.html#push-pull"),
+            "modeling-tools.html#push-pull", experimental=True),
     Feature("fast_merge", "Merge & Connect", "MODELING",
             "Merge to nearest or active vertex, and connect, with one key.",
             "extras.html#fast-merge",
             keys=(_k("1", "Mesh", "Fast merge", "Vertex select mode"),
                   _k("Shift 1", "Mesh", "Fast connect", "Extend vertex select"),
                   _k("Alt 1", "Mesh", "Merge menu")), keys_only=True),
-    Feature("auto_delete", "Direct Delete", "INDUSTRY",
+    Feature("auto_delete", "Fast Delete", "INDUSTRY",
             "Delete in Edit Mode removes what you selected, with no menu.",
             "industry-standard.html#auto-delete",
             keys=(_k("Delete", "Mesh", "Context-aware delete", "Delete menu"),
@@ -149,7 +151,7 @@ FEATURES = (
             keys=(_k("Alt LMB drag", "3D View", "Orbit", "Loop select (Edit Mode)"),
                   _k("Alt MMB drag", "3D View / 2D editors", "Pan"),
                   _k("Alt RMB drag", "3D View / 2D editors", "Zoom")), keys_only=True),
-    Feature("maya_pivot", "Edit Pivot", "INDUSTRY",
+    Feature("maya_pivot", "Maya Pivot", "INDUSTRY",
             "Hold or tap D to edit the pivot in Object and Edit Mode.",
             "industry-standard.html#maya-pivot",
             keys=(_k("D", "Object / Mesh", "Edit pivot", "Annotate"),), keys_only=True),
@@ -260,7 +262,8 @@ def prefs():
 
 def visible_features(p=None):
     p = p or prefs()
-    return [f for f in FEATURES if f.available() and not f.experimental]
+    # experimental features are listed too, under their own Experimental category
+    return [f for f in FEATURES if f.available()]
 
 
 # ---------------------------------------------------------------- shortcuts
