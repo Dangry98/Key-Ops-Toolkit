@@ -310,7 +310,7 @@ class KeyOpsPreferences(bpy.types.AddonPreferences):
             ("COMPACT_LIST", "Compact List", "Compact List", "ALIGN_LEFT", 1)],
         default="COMPACT_LIST") # type: ignore  
     material_list_show_icons: BoolProperty(name="Show Icons", default=True) # type: ignore
-    experimental: BoolProperty(name="Experimental Features", default=False, update=lambda self, ctx: F.on_experimental_changed(),
+    experimental: BoolProperty(name="Experimental", default=False, update=lambda self, ctx: F.on_experimental_changed(),
         description="Show and allow tools that are still being worked on") # type: ignore
 
     # ================================================================ drawing
@@ -354,12 +354,17 @@ class KeyOpsPreferences(bpy.types.AddonPreferences):
             col = left.column(align=True)
             col.scale_y = 1.35
             col.prop(self, "ui_category_view", expand=True)  # All and the categories, text on the left
+            # tools still being worked on: hidden and off until this is on
+            left.separator()
+            left.prop(self, "experimental", icon='EXPERIMENTAL')
             right = split.column()
         row = right.row(align=True)
         if bpy.app.version >= (4, 1, 0):
             row.prop(self, "ui_search", text="", icon='VIEWZOOM', placeholder="Search all features")
         else:
             row.prop(self, "ui_search", text="", icon='VIEWZOOM')
+        if narrow:
+            right.prop(self, "experimental", icon='EXPERIMENTAL')
         right.separator(factor=0.5)
 
         order = {c[0]: i for i, c in enumerate(F.CATEGORIES)}
@@ -395,7 +400,7 @@ class KeyOpsPreferences(bpy.types.AddonPreferences):
         sp = row.split(factor=0.45)
         name = sp.row()
         name.active = enabled
-        label = f.name
+        label = f.name + ("   (experimental)" if f.experimental else "")
         if f.id in F.TOOLBAR_TOOLS:
             # the toolbar icon, so people know what to look for in the toolbar
             name.label(text=label, icon_value=get_icon(f"tool_{f.id}"))

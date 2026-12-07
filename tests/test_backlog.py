@@ -2032,8 +2032,8 @@ def test_slide_scale_preserve_uv():
 
 
 def test_experimental_tools():
-    """Push / Pull (and Smart Extrude with it) is experimental: listed under the Experimental category, off by
-    default, and its own switch decides."""
+    """Push / Pull (and Smart Extrude with it) is experimental: off by default, hidden and off until Experimental
+    is on."""
     pkg = sys.modules[MOD]
     F = pkg.features
     PU = sys.modules[MOD + ".utils.pref_utils"]
@@ -2041,11 +2041,15 @@ def test_experimental_tools():
     p.enable_push_pull = True
     p.experimental = False
     f = F.FEATURE_BY_ID["push_pull"]
-    check("Push / Pull is experimental, in the Experimental category, off by default",
-          f.experimental and f.category == "EXPERIMENTAL" and not f.default_on)
-    check("Push / Pull is on with its own switch", PU.feature_on("push_pull") and F.is_enabled("push_pull", p))
-    check("... and its card is listed", "push_pull" in [f.id for f in F.visible_features(p)])
+    check("Push / Pull is experimental and off by default", f.experimental and not f.default_on)
     check("... and no preset switches it on", not any(F.style_values(s, f)[0] for s in ("ESSENTIALS", "BLENDER_PLUS", "INDUSTRY")))
+    check("Experimental off: Push / Pull is off (even with its own switch on) and its card is hidden",
+          not PU.feature_on("push_pull") and not F.is_enabled("push_pull", p)
+          and "push_pull" not in [f.id for f in F.visible_features(p)])
+    p.experimental = True
+    check("Experimental on: Push / Pull follows its own switch and is listed",
+          PU.feature_on("push_pull") and F.is_enabled("push_pull", p) and "push_pull" in [f.id for f in F.visible_features(p)])
+    p.experimental = False
 
 
 def test_slide_scale_lines_and_rotate():
