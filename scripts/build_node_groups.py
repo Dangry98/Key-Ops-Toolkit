@@ -605,6 +605,479 @@ def build_edge_trim(gizmos=False):
     return t
 
 
+FACE_TRIM = "Face Trim"
+FACE_TRIM_STEPS = 4  # march steps per wall row (each step crosses at most one fold)
+
+
+def build_face_trim():
+    """Face Trim: reads the source object, copies the faces marked with a boolean face attribute (lifted by
+    Offset, like a decal) and adds a wall from the copy's whole border over the faces beside it, Width long
+    measured along the surface (it wraps over edges and follows the faces, never sticking out). UVs: one strip in
+    one trim sheet row, the wall unrolled along the row, then the copied faces."""
+    old = bpy.data.node_groups.get(FACE_TRIM)
+    if old is not None:
+        bpy.data.node_groups.remove(old)
+    t = bpy.data.node_groups.new(FACE_TRIM, 'GeometryNodeTree')
+    t.use_fake_user = True
+    t.description = "A copy of marked faces of another object, lifted off it, with a wall over the faces beside them"
+    if hasattr(t, "is_modifier"):
+        t.is_modifier = True
+    socket(t, "Geometry", 'NodeSocketGeometry', out=True)
+    socket(t, "Geometry", 'NodeSocketGeometry')
+    socket(t, "Source", 'NodeSocketObject', desc="The object whose faces get the trim")
+    socket(t, "Face Attribute", 'NodeSocketString', "keyops_face_trim", desc="Boolean face attribute marking the faces")
+    socket(t, "Width", 'NodeSocketFloat', 0.05, desc="How far the wall runs from the faces' border over the faces "
+                                                     "beside them, along the surface", minv=0.0, subtype='DISTANCE')
+    socket(t, "Offset", 'NodeSocketFloat', 0.002, desc="Gap between the trim and the surface", minv=0.0,
+           subtype='DISTANCE')
+    socket(t, "Material", 'NodeSocketMaterial', desc="Material of the trim (the operator sets the source's)")
+    p_uv = t.interface.new_panel("Trim Sheet", default_closed=False)
+    socket(t, "Trim Count", 'NodeSocketInt', 8, p_uv, "How many rows the trim sheet has", minv=1, maxv=256)
+    socket(t, "Trim Index", 'NodeSocketInt', 0, p_uv, "The row the trim uses, from the bottom (0)", minv=0, maxv=255)
+    length = socket(t, "Length", 'NodeSocketMenu', None, p_uv, "How the strip runs along the row")
+    socket(t, "UV per Metre", 'NodeSocketFloat', 1.0, p_uv, "Tile per Metre: how often the texture repeats along "
+                                                            "the wall, per metre", minv=0.0)
+    socket(t, "UV Width", 'NodeSocketFloat', 1.0, p_uv, "How much of the row's height the strip uses", minv=0.0,
+           maxv=1.0, subtype='FACTOR')
+    socket(t, "Offset X", 'NodeSocketFloat', 0.0, p_uv, "Slide the UVs along the row")
+    socket(t, "Offset Y", 'NodeSocketFloat', 0.0, p_uv, "Slide the UVs across the row")
+    socket(t, "Rotate 90°", 'NodeSocketBool', False, p_uv, "Turn the UVs 90 degrees (for a sheet with columns)")
+    p_adv = t.interface.new_panel("Advanced", default_closed=True)
+    socket(t, "Extra Edge Loops", 'NodeSocketInt', 0, p_adv, "More edge loops across the wall (it always gets one "
+                                                              "on each edge it folds over)", minv=0, maxv=32)
+    socket(t, "Connect Distance", 'NodeSocketFloat', 0.0001, p_adv, "The copy and the wall join where their "
+                                                                   "points are this close", minv=0.0,
+           subtype='DISTANCE')
+
+    g = G(t)
+    gi = g.node("NodeGroupInput", -2400, 0)
+    go = g.node("NodeGroupOutput", 4000, 0)
+    I = {s.name: gi.outputs[s.identifier] for s in t.interface.items_tree
+         if s.item_type == 'SOCKET' and s.in_out == 'INPUT'}
+
+    def A(name, kind='FLOAT_VECTOR', x=0, y=0):
+        n = g.node("GeometryNodeInputNamedAttribute", x, y, data_type=kind)
+        n.inputs["Name"].default_value = name
+        return n.outputs["Attribute"]
+
+    def store(geo, name, kind, value, domain='POINT', x=0, y=0):
+        n = g.node("GeometryNodeStoreNamedAttribute", x, y, data_type=kind, domain=domain)
+        n.inputs["Name"].default_value = name
+        g.link(geo, n.inputs["Geometry"])
+        if hasattr(value, "is_output"):
+            g.link(value, n.inputs["Value"])
+        else:
+            n.inputs["Value"].default_value = value
+        return n.outputs[0]
+
+    def on(domain, value, kind='FLOAT_VECTOR', x=0, y=0):
+        """value evaluated on domain, read in the current context (the mean over the elements around it)"""
+        n = g.node("GeometryNodeFieldOnDomain", x, y, domain=domain, data_type=kind)
+        g.link(value, n.inputs[0])
+        return n.outputs[0]
+
+    def pos(x=0, y=0):
+        return g.node("GeometryNodeInputPosition", x, y).outputs[0]
+
+    def as_float(b, x=0, y=0):
+        return g.switch('FLOAT', b, 0.0, 1.0, x, y)
+
+    info = g.node("GeometryNodeObjectInfo", -2200, 200, transform_space='RELATIVE')
+    g.link(I["Source"], info.inputs["Object"])
+    src = info.outputs["Geometry"]
+    marked_attr = g.node("GeometryNodeInputNamedAttribute", -2200, -100, data_type='BOOLEAN')
+    g.link(I["Face Attribute"], marked_attr.inputs["Name"])
+    marked = marked_attr.outputs["Attribute"]
+    face_n = on('FACE', g.node("GeometryNodeInputNormal", -2200, -200).outputs[0], 'FLOAT_VECTOR', -2050, -200)
+
+    # every point's lift: Offset away from all the faces around it (a mitre: exactly Offset off each of them on
+    # a box corner), so the copy and the wall's first row sit on the same points
+    mean_n = on('FACE', face_n, 'FLOAT_VECTOR', -1900, -300)
+    lift = g.scale(mean_n, g.math('DIVIDE', I["Offset"], g.math('MAXIMUM', g.vmath('DOT_PRODUCT', mean_n, mean_n,
+                                                                                   -1800, -350), 0.1, -1700, -350),
+                                  -1600, -350), -1500, -300)
+    geo = store(src, "ft_lift", 'FLOAT_VECTOR', lift, 'POINT', -1400, 200)
+    src_l = geo  # the surface walked on, with the lift on its points (interpolated between them)
+
+    # border edges of the marked faces: one marked face and one unmarked; the unmarked face's normal and the
+    # direction lying in it, away from the edge (its normal crossed with the edge as the face runs it)
+    marked_f = as_float(marked, -1900, -500)
+    fc = g.node("GeometryNodeInputMeshEdgeNeighbors", -1900, -600).outputs["Face Count"]
+    mean_marked = on('FACE', marked_f, 'FLOAT', -1750, -500)
+    border = g.boolean('AND', g.compare('EQUAL', fc, 2.0, -1600, -600),
+                       g.compare('LESS_THAN', g.math('ABSOLUTE', g.math('SUBTRACT', mean_marked, 0.5, -1600, -500),
+                                                     None, -1500, -500), 0.1, -1400, -500), -1300, -550)
+    per = []
+    for k in (0, 1):
+        y0 = -800 - 400 * k
+        coe = g.node("GeometryNodeCornersOfEdge", -1900, y0)
+        coe.inputs["Sort Index"].default_value = k
+        foc = g.node("GeometryNodeFaceOfCorner", -1750, y0)
+        g.link(coe.outputs["Corner Index"], foc.inputs["Corner Index"])
+
+        def at_face(value, kind, yy):
+            smp = g.node("GeometryNodeSampleIndex", -1600, yy, data_type=kind, domain='FACE')
+            g.link(src, smp.inputs[0])
+            g.link(value, smp.inputs["Value"])
+            g.link(foc.outputs["Face Index"], smp.inputs["Index"])
+            return smp.outputs[0]
+        n_k = at_face(face_n, 'FLOAT_VECTOR', y0)
+        m_k = at_face(marked_f, 'FLOAT', y0 - 60)
+        ends = []
+        for j in (0, 1):
+            corner = coe.outputs["Corner Index"]
+            if j:
+                oc = g.node("GeometryNodeOffsetCornerInFace", -1750, y0 - 150)
+                g.link(corner, oc.inputs["Corner Index"])
+                oc.inputs["Offset"].default_value = 1
+                corner = oc.outputs["Corner Index"]
+            voc = g.node("GeometryNodeVertexOfCorner", -1600, y0 - 120 - 60 * j)
+            g.link(corner, voc.inputs["Corner Index"])
+            sp = g.node("GeometryNodeSampleIndex", -1450, y0 - 120 - 60 * j, data_type='FLOAT_VECTOR', domain='POINT')
+            g.link(src, sp.inputs[0])
+            g.link(pos(-1600, y0 - 250), sp.inputs["Value"])
+            g.link(voc.outputs["Vertex Index"], sp.inputs["Index"])
+            ends.append(sp.outputs[0])
+        run = g.vmath('SUBTRACT', ends[1], ends[0], -1300, y0 - 120)
+        d_k = g.vmath('NORMALIZE', g.vmath('CROSS_PRODUCT', n_k, run, -1200, y0), None, -1100, y0)
+        per.append((n_k, m_k, d_k, ends[0]))  # ends[0]: where this face runs the edge from
+    first_unmarked = g.compare('LESS_THAN', per[0][1], 0.5, -1000, -900)
+    nb = g.switch('VECTOR', first_unmarked, per[1][0], per[0][0], -900, -800)
+    db = g.switch('VECTOR', first_unmarked, per[1][2], per[0][2], -900, -900)
+    a_start = g.switch('VECTOR', first_unmarked, per[0][3], per[1][3], -900, -950)  # the marked face's run
+    border_f = as_float(border, -900, -1000)
+    # per point, over its border edges: the mean direction (its length gives the mitre where two meet at an
+    # angle on a flat surface) and the mean normal of the faces the wall starts on
+    cnt = g.math('MAXIMUM', on('EDGE', border_f, 'FLOAT', -800, -1000), 1e-6, -700, -1000)
+    d_mean = g.scale(on('EDGE', g.scale(db, border_f, -800, -900), 'FLOAT_VECTOR', -700, -900),
+                     g.math('DIVIDE', 1.0, cnt, -600, -1000), -500, -900)
+    n_mean = on('EDGE', g.scale(nb, border_f, -800, -800), 'FLOAT_VECTOR', -700, -800)
+    # two directions meeting at an angle: the corner reaches 1 / cos(half the angle) = 1 / |their mean|
+    mitre = g.math('DIVIDE', 1.0, g.math('MAXIMUM', g.vmath('LENGTH', d_mean, None, -400, -1000), 0.5,
+                                         -300, -1000), -200, -1000)
+    geo = store(geo, "ft_border", 'BOOLEAN', border, 'EDGE', -1200, 200)
+    geo = store(geo, "ft_db", 'FLOAT_VECTOR', db, 'EDGE', -1150, 250)  # per border edge: into the face beside it
+    geo = store(geo, "ft_nb", 'FLOAT_VECTOR', nb, 'EDGE', -1100, 250)
+    geo = store(geo, "ft_as", 'FLOAT_VECTOR', a_start, 'EDGE', -1050, 250)
+    geo = store(geo, "ft_dir", 'FLOAT_VECTOR', g.vmath('NORMALIZE', d_mean, None, -400, -900), 'POINT', -1000, 200)
+    geo = store(geo, "ft_nrm", 'FLOAT_VECTOR', g.vmath('NORMALIZE', n_mean, None, -400, -800), 'POINT', -800, 200)
+    geo = store(geo, "ft_m", 'FLOAT', mitre, 'POINT', -600, 200)
+    geo = store(geo, "ft_p", 'FLOAT_VECTOR', pos(-600, 100), 'POINT', -400, 200)
+
+    # the copy: the marked faces, lifted
+    sep_f = g.node("GeometryNodeSeparateGeometry", -200, 600, domain='FACE')
+    g.link(geo, sep_f.inputs["Geometry"])
+    g.link(marked, sep_f.inputs["Selection"])
+    setp_c = g.node("GeometryNodeSetPosition", 0, 600)
+    g.link(sep_f.outputs["Selection"], setp_c.inputs["Geometry"])
+    g.link(A("ft_lift", 'FLOAT_VECTOR', -200, 450), setp_c.inputs["Offset"])
+    copy = setp_c.outputs[0]
+
+    # the border as curves, with the length along them (each loop after the ones before it)
+    sep_e = g.node("GeometryNodeSeparateGeometry", -200, 200, domain='EDGE')
+    g.link(geo, sep_e.inputs["Geometry"])
+    g.link(A("ft_border", 'BOOLEAN', -400, 100), sep_e.inputs["Selection"])
+    m2c = g.node("GeometryNodeMeshToCurve", 0, 200)
+    g.link(sep_e.outputs["Selection"], m2c.inputs["Mesh"])
+    curve = m2c.outputs[0]
+    # a column of wall points about every quarter Width along each border edge (not only at its ends), so the wall
+    # follows the surface beside a long edge (a bevel along a box's side, not just its rounded corners)
+    nxt = g.node("GeometryNodeOffsetPointInCurve", 0, -300)
+    nxt.inputs["Offset"].default_value = 1
+    nxt_p = g.node("GeometryNodeSampleIndex", 100, -300, data_type='FLOAT_VECTOR', domain='POINT')
+    g.link(curve, nxt_p.inputs[0])
+    g.link(pos(0, -400), nxt_p.inputs["Value"])
+    g.link(nxt.outputs["Point Index"], nxt_p.inputs["Index"])
+    seg_len = g.vmath('DISTANCE', pos(100, -450), nxt_p.outputs[0], 200, -400)
+    spacing = g.math('MAXIMUM', g.math('MULTIPLY', I["Width"], 0.25, 100, -500), 1e-3, 200, -500)
+    cuts = g.math('MINIMUM', g.math('MAXIMUM', g.math('SUBTRACT', g.math('CEIL', g.math('DIVIDE', seg_len, spacing,
+                                                                                     300, -450), None, 400, -450),
+                                                      1.0, 500, -450), 0.0, 600, -450), 256.0, 650, -450)
+    sub = g.node("GeometryNodeSubdivideCurve", 700, 300)
+    g.link(curve, sub.inputs["Curve"])
+    g.link(g.switch('FLOAT', nxt.outputs["Is Valid Offset"], 0.0, cuts, 700, -450), sub.inputs["Cuts"])
+    curve = sub.outputs[0]
+    # does the curve run each border edge the way the marked face beside it does? (the wall then winds the
+    # other way round than when it doesn't: so it faces away from the surface, like the copy)
+    nxt2 = g.node("GeometryNodeOffsetPointInCurve", 750, -150)
+    nxt2.inputs["Offset"].default_value = 1
+    nxt2p = g.node("GeometryNodeSampleIndex", 850, -150, data_type='FLOAT_VECTOR', domain='POINT')
+    g.link(curve, nxt2p.inputs[0])
+    g.link(pos(750, -250), nxt2p.inputs["Value"])
+    g.link(nxt2.outputs["Point Index"], nxt2p.inputs["Index"])
+    here2 = pos(850, -250)
+    mid2 = g.scale(g.vmath('ADD', here2, nxt2p.outputs[0], 950, -200), 0.5, 1050, -200)
+    near_e2 = g.node("GeometryNodeSampleNearest", 1100, -150, domain='EDGE')
+    g.link(sep_e.outputs["Selection"], near_e2.inputs["Geometry"])
+    g.link(mid2, near_e2.inputs["Sample Position"])
+    as_e = g.node("GeometryNodeSampleIndex", 1200, -150, data_type='FLOAT_VECTOR', domain='EDGE')
+    g.link(sep_e.outputs["Selection"], as_e.inputs[0])
+    g.link(A("ft_as", 'FLOAT_VECTOR', 1100, -250), as_e.inputs["Value"])
+    g.link(near_e2.outputs["Index"], as_e.inputs["Index"])
+    same = g.compare('LESS_THAN', g.vmath('DISTANCE', as_e.outputs[0], here2, 1300, -150),
+                     g.vmath('DISTANCE', as_e.outputs[0], nxt2p.outputs[0], 1300, -200), 1400, -150)
+    curve = store(curve, "ft_same", 'FLOAT', as_float(same, 1400, -100), 'POINT', 1450, 300)
+    # the new points take their own edge's direction and normal (the ends keep their mitred ones)
+    border_mesh = sep_e.outputs["Selection"]
+    near_v = g.node("GeometryNodeSampleNearest", 800, -300, domain='POINT')
+    g.link(border_mesh, near_v.inputs["Geometry"])
+    near_vp = g.node("GeometryNodeSampleIndex", 900, -300, data_type='FLOAT_VECTOR', domain='POINT')
+    g.link(border_mesh, near_vp.inputs[0])
+    g.link(pos(800, -400), near_vp.inputs["Value"])
+    g.link(near_v.outputs["Index"], near_vp.inputs["Index"])
+    is_end = g.compare('LESS_THAN', g.vmath('DISTANCE', near_vp.outputs[0], pos(900, -450), 1000, -400), 1e-6,
+                       1100, -400)
+    near_e = g.node("GeometryNodeSampleNearest", 800, -550, domain='EDGE')
+    g.link(border_mesh, near_e.inputs["Geometry"])
+    for name, edge_name, yy in (("ft_dir", "ft_db", -600), ("ft_nrm", "ft_nb", -700)):
+        se = g.node("GeometryNodeSampleIndex", 1000, yy, data_type='FLOAT_VECTOR', domain='EDGE')
+        g.link(border_mesh, se.inputs[0])
+        g.link(A(edge_name, 'FLOAT_VECTOR', 900, yy), se.inputs["Value"])
+        g.link(near_e.outputs["Index"], se.inputs["Index"])
+        curve = store(curve, name, 'FLOAT_VECTOR', g.switch('VECTOR', is_end, se.outputs[0],
+                                                            A(name, 'FLOAT_VECTOR', 1000, yy - 50), 1100, yy),
+                      'POINT', 1200, 300)
+    curve = store(curve, "ft_m", 'FLOAT', g.switch('FLOAT', is_end, 1.0, A("ft_m", 'FLOAT', 1100, -800), 1150, -800),
+                  'POINT', 1250, 300)
+    slen = g.node("GeometryNodeSplineLength", 0, 0).outputs["Length"]
+    acc = g.node("GeometryNodeAccumulateField", 150, 0, data_type='FLOAT', domain='CURVE')
+    g.link(slen, acc.inputs["Value"])
+    spar = g.node("GeometryNodeSplineParameter", 150, -100).outputs["Length"]
+    curve = store(curve, "ft_l", 'FLOAT', g.math('ADD', acc.outputs["Trailing"], spar, 300, -50), 'POINT', 300, 200)
+    curve = store(curve, "ft_len", 'FLOAT', slen, 'POINT', 450, 200)
+    wall_len_stat = g.node("GeometryNodeAttributeStatistic", 600, 400, data_type='FLOAT', domain='POINT')
+    g.link(curve, wall_len_stat.inputs["Geometry"])
+    g.link(g.math('ADD', acc.outputs["Trailing"], slen, 450, 400), wall_len_stat.inputs["Attribute"])
+    wall_len = wall_len_stat.outputs["Max"]
+
+
+    def march(geo_in, x, y):
+        """Walk every point over the source's surface, FACE_TRIM_STEPS steps of ft_step along ft_dir. A step that
+        runs off a face (over a convex edge, or into a concave one) carries on over the next face: the direction is
+        turned the way the surface turns (normal to normal), for the part of the step that was left. Points
+        never leave the surface."""
+        rin = g.node("GeometryNodeRepeatInput", x, y)
+        rout = g.node("GeometryNodeRepeatOutput", x + 2200, y)
+        rin.pair_with_output(rout)
+        g.link(iterations, rin.inputs["Iterations"])
+        g.link(geo_in, rin.inputs["Geometry"])
+        p = pos(x + 100, y - 100)
+        d = A("ft_dir", 'FLOAT_VECTOR', x + 100, y - 150)
+        n = A("ft_nrm", 'FLOAT_VECTOR', x + 100, y - 200)
+        # every point of a column takes the same steps (the same path); a row stops after its own count
+        it = A("ft_it", 'FLOAT', x, y - 300)
+        h = g.switch('FLOAT', g.compare('LESS_THAN', it, A("ft_nsteps", 'FLOAT', x, y - 350), x + 50, y - 300), 0.0,
+                     A("ft_step", 'FLOAT', x, y - 250), x + 100, y - 250)
+        q = g.vmath('ADD', p, g.scale(d, h, x + 250, y - 150), x + 350, y - 120)
+
+        def nearest(value, at, xx, yy):
+            ns = g.node("GeometryNodeSampleNearestSurface", xx, yy, data_type='FLOAT_VECTOR')
+            g.link(src_l, ns.inputs["Mesh"])
+            g.link(value, ns.inputs["Value"])
+            g.link(at, ns.inputs["Sample Position"])
+            return ns.outputs["Value"]
+        eps = g.math('ADD', g.math('MULTIPLY', h, 0.1, x + 250, y - 450), 1e-7, x + 350, y - 450)
+
+        def face_normal_at(at, snapped, xx, yy):
+            """The normal of the face a point is over. On an edge or a corner the nearest face is a tie: nudge the
+            point along the surface's (interpolated, mitred) normal, inward when it ran off a convex fold, outward
+            when it ran into a concave one, so the face it is heading onto wins."""
+            m = g.vmath('NORMALIZE', nearest(A("ft_lift", 'FLOAT_VECTOR', xx - 150, yy - 100), at, xx, yy - 100),
+                        None, xx + 100, yy - 100)
+            out = g.compare('LESS_THAN', g.vmath('DOT_PRODUCT', g.vmath('SUBTRACT', at, snapped, xx, yy - 200), m,
+                                                 xx + 100, yy - 200), 0.0, xx + 200, yy - 200)
+            sign = g.switch('FLOAT', out, -1.0, 1.0, xx + 300, yy - 200)
+            nudged = g.vmath('ADD', at, g.scale(m, g.math('MULTIPLY', eps, sign, xx + 300, yy - 250), xx + 400, yy - 150),
+                             xx + 500, yy - 150)
+            return nearest(face_n, nudged, xx + 600, yy)
+        s1 = nearest(pos(x + 350, y - 300), q, x + 500, y - 100)
+        n2 = face_normal_at(q, s1, x + 300, y - 700)
+        r = g.vmath('LENGTH', g.vmath('SUBTRACT', q, s1, x + 650, y - 100), None, x + 750, y - 100)
+        # turn the direction the way the normal turns (Rodrigues, no division by sin)
+        c = g.vmath('DOT_PRODUCT', n, n2, x + 650, y - 250)
+        kx = g.vmath('CROSS_PRODUCT', n, n2, x + 650, y - 300)
+        kd = g.vmath('DOT_PRODUCT', kx, d, x + 800, y - 350)
+        turned = g.vmath('ADD', g.vmath('ADD', g.scale(d, c, x + 800, y - 200),
+                                         g.vmath('CROSS_PRODUCT', kx, d, x + 800, y - 300), x + 950, y - 250),
+                         g.scale(kx, g.math('DIVIDE', kd, g.math('MAXIMUM', g.math('ADD', c, 1.0, x + 800, y - 400),
+                                                                 1e-3, x + 900, y - 400), x + 1000, y - 400),
+                                 x + 1050, y - 350), x + 1100, y - 250)
+        flat = g.vmath('SUBTRACT', turned, g.scale(n2, g.vmath('DOT_PRODUCT', turned, n2, x + 1150, y - 350),
+                                                   x + 1250, y - 350), x + 1300, y - 250)
+        d2 = g.vmath('NORMALIZE', flat, None, x + 1400, y - 250)
+        p1 = g.vmath('ADD', s1, g.scale(d2, r, x + 1450, y - 150), x + 1550, y - 100)
+        s2 = nearest(pos(x + 1550, y - 300), p1, x + 1650, y - 100)
+        n3 = face_normal_at(p1, s2, x + 1300, y - 900)
+        geo_z = rin.outputs["Geometry"]
+        # the new values are fields of the old positions: store them, then move
+        geo_z = store(geo_z, "ft_it", 'FLOAT', g.math('ADD', it, 1.0, x + 1800, y), 'POINT', x + 1800, y + 100)
+        geo_z = store(geo_z, "ft_dir", 'FLOAT_VECTOR', d2, 'POINT', x + 1850, y + 100)
+        geo_z = store(geo_z, "ft_nrm", 'FLOAT_VECTOR', n3, 'POINT', x + 1900, y + 100)
+        setp = g.node("GeometryNodeSetPosition", x + 2000, y + 100)
+        g.link(geo_z, setp.inputs["Geometry"])
+        g.link(s2, setp.inputs["Position"])
+        g.link(setp.outputs[0], rout.inputs["Geometry"])
+        return rout.outputs["Geometry"]
+
+    # the wall: evenly spaced rows across it, close enough that a face spanning a fold (the box's edge, a
+    # bevel's segments) never dips more than about Offset toward the surface; the same distances on every column,
+    # so neighbouring columns stay lined up wherever their folds are. Extra Edge Loops adds more.
+    dense = g.math('CEIL', g.math('DIVIDE', I["Width"], g.math('MAXIMUM', g.math('MULTIPLY', I["Offset"], 1.5, -400,
+                                                                                -1500), 1e-6, -300, -1500),
+                                  -200, -1500), None, -100, -1500)
+    rows = g.math('ADD', g.math('MINIMUM', g.math('MAXIMUM', dense, 1.0, 0, -1500), 48.0, 100, -1500),
+                  I["Extra Edge Loops"], 200, -1450)
+    line = g.node("GeometryNodeCurvePrimitiveLine", 0, -1300)
+    res = g.node("GeometryNodeResampleCurve", 150, -1300)
+    g.link(line.outputs[0], res.inputs["Curve"])
+    g.link(g.math('ADD', rows, 1.0, 50, -1450), res.inputs["Count"])
+    prof = store(res.outputs[0], "ft_row", 'FLOAT', g.node("GeometryNodeInputIndex", 150, -1450).outputs[0],
+                 'POINT', 300, -1300)
+    c2m = g.node("GeometryNodeCurveToMesh", 4000, 600)
+    g.link(curve, c2m.inputs["Curve"])
+    g.link(prof, c2m.inputs["Profile Curve"])
+    wall = c2m.outputs[0]
+    X = 4200
+    reach = g.math('MULTIPLY', I["Width"], A("ft_m", 'FLOAT', X, 150), X + 100, 150)
+    dist = g.math('MULTIPLY', reach, g.math('DIVIDE', A("ft_row", 'FLOAT', X, 300), rows, X + 100, 300), X + 200, 200)
+    wall = store(wall, "ft_d", 'FLOAT', dist, 'POINT', X + 800, 600)
+    iterations = g.math('MULTIPLY', rows, FACE_TRIM_STEPS, X + 700, -350)
+    wall = store(wall, "ft_step", 'FLOAT', g.math('DIVIDE', reach, iterations, X + 800, -250), 'POINT',
+                 X + 900, 600)
+    wall = store(wall, "ft_nsteps", 'FLOAT', g.math('MULTIPLY', A("ft_row", 'FLOAT', X + 700, -400), FACE_TRIM_STEPS,
+                                                    X + 800, -400), 'POINT', X + 950, 600)
+    wall = store(wall, "ft_it", 'FLOAT', 0.0, 'POINT', X + 980, 600)
+    setp1 = g.node("GeometryNodeSetPosition", X + 1000, 600)
+    g.link(wall, setp1.inputs["Geometry"])
+    g.link(A("ft_p", 'FLOAT_VECTOR', X + 900, 500), setp1.inputs["Position"])
+    wall = march(setp1.outputs[0], X + 1200, 1200)
+    X = 7600
+    first = g.compare('LESS_THAN', A("ft_row", 'FLOAT', X, 300), 0.5, X + 100, 300)
+    # the lift interpolated over the face the point ended on: exactly Offset off each face of a box, also on a
+    # fold between two of them
+    lift_at = g.node("GeometryNodeSampleNearestSurface", X + 100, 200, data_type='FLOAT_VECTOR')
+    g.link(src_l, lift_at.inputs["Mesh"])
+    g.link(A("ft_lift", 'FLOAT_VECTOR', X, 150), lift_at.inputs["Value"])
+    g.link(pos(X, 100), lift_at.inputs["Sample Position"])
+    lift_w = g.switch('VECTOR', first, lift_at.outputs["Value"], A("ft_lift", 'FLOAT_VECTOR', X, 100), X + 200, 200)
+    setp2 = g.node("GeometryNodeSetPosition", X + 300, 600)
+    g.link(wall, setp2.inputs["Geometry"])
+    g.link(lift_w, setp2.inputs["Offset"])
+    wall = setp2.outputs[0]
+    # wall faces face away from the surface: wound against the marked face they continue from (a face's column
+    # starts at a curve point; its first corner's ft_same is that point's)
+    wrong = g.compare('LESS_THAN', on('POINT', A("ft_same", 'FLOAT', X + 300, 300), 'FLOAT', X + 400, 300), 0.5,
+                      X + 500, 300)
+    flip = g.node("GeometryNodeFlipFaces", X + 500, 600)
+    g.link(wall, flip.inputs["Mesh"])
+    g.link(wrong, flip.inputs["Selection"])
+    wall = flip.outputs[0]
+
+    # UVs: the row, then metres to UV
+    X = 8400
+    count = g.math('MAXIMUM', I["Trim Count"], 1.0, X, -600)
+    row_h = g.math('DIVIDE', 1.0, count, X + 100, -600)
+    idx = g.math('MINIMUM', g.math('MAXIMUM', I["Trim Index"], 0.0, X, -700),
+                 g.math('SUBTRACT', count, 1.0, X + 100, -700), X + 200, -700)
+    used_h = g.math('MULTIPLY', row_h, I["UV Width"], X + 200, -600)
+    v0 = g.math('ADD', g.math('MULTIPLY', idx, row_h, X + 300, -700),
+                g.math('MULTIPLY', g.math('SUBTRACT', row_h, used_h, X + 300, -650), 0.5, X + 400, -650), X + 500, -700)
+    k_wall = g.math('DIVIDE', used_h, g.math('MAXIMUM', I["Width"], 1e-6, X + 200, -800), X + 300, -800)  # UV per m
+    # the copy: flat projection on the copied faces' mean plane, the shorter side across the row
+    nstat = g.node("GeometryNodeAttributeStatistic", X, -1000, data_type='FLOAT_VECTOR', domain='FACE')
+    g.link(copy, nstat.inputs["Geometry"])
+    g.link(face_n, nstat.inputs["Attribute"])
+    N = g.vmath('NORMALIZE', nstat.outputs["Mean"], None, X + 150, -1000)
+    upright = g.compare('GREATER_THAN', g.math('ABSOLUTE', g.sep(N, X + 200, -1100)[2], None, X + 300, -1100), 0.99,
+                        X + 400, -1100)
+    ref = g.switch('VECTOR', upright, (0.0, 0.0, 1.0), (1.0, 0.0, 0.0), X + 500, -1100)
+    ax_a = g.vmath('NORMALIZE', g.vmath('CROSS_PRODUCT', N, ref, X + 600, -1000), None, X + 700, -1000)
+    ax_b = g.vmath('CROSS_PRODUCT', N, ax_a, X + 800, -1050)
+    P0 = A("ft_p", 'FLOAT_VECTOR', X + 700, -1200)
+    pa = g.vmath('DOT_PRODUCT', P0, ax_a, X + 900, -1000)
+    pb = g.vmath('DOT_PRODUCT', P0, ax_b, X + 900, -1100)
+    stats = []
+    for i, val in enumerate((pa, pb)):
+        st = g.node("GeometryNodeAttributeStatistic", X + 1000, -1000 - 150 * i, data_type='FLOAT', domain='POINT')
+        g.link(copy, st.inputs["Geometry"])
+        g.link(val, st.inputs["Attribute"])
+        stats.append(st)
+    ea, eb = stats[0].outputs["Range"], stats[1].outputs["Range"]
+    swap = g.compare('LESS_THAN', ea, eb, X + 1150, -1300)
+    along = g.switch('FLOAT', swap, g.math('SUBTRACT', pa, stats[0].outputs["Min"], X + 1150, -1000),
+                     g.math('SUBTRACT', pb, stats[1].outputs["Min"], X + 1150, -1150), X + 1300, -1000)
+    across = g.switch('FLOAT', swap, g.math('SUBTRACT', pb, stats[1].outputs["Min"], X + 1200, -1200),
+                      g.math('SUBTRACT', pa, stats[0].outputs["Min"], X + 1200, -1250), X + 1300, -1150)
+    e_across = g.math('MAXIMUM', g.math('MINIMUM', ea, eb, X + 1250, -1350), 1e-6, X + 1350, -1350)
+    e_along = g.math('MAXIMUM', ea, eb, X + 1250, -1400)
+    k_mid = g.math('DIVIDE', used_h, e_across, X + 1450, -1350)
+    u_wall_end = g.math('MULTIPLY', wall_len, k_wall, X + 400, -900)
+    total_u = g.math('ADD', u_wall_end, g.math('MULTIPLY', e_along, k_mid, X + 1550, -1400), X + 1650, -1400)
+    # Length: Keep Aspect (no stretching), Fit to Sheet (the whole strip spans U 0-1), Tile per Metre
+    ms = g.node("GeometryNodeMenuSwitch", X + 1800, -1500, data_type='FLOAT')
+    ms.enum_items[0].name = "Keep Aspect"
+    ms.enum_items[1].name = "Fit to Sheet"
+    ms.enum_items.new("Tile per Metre")
+    g.link(I["Length"], ms.inputs["Menu"])
+    ms.inputs["Keep Aspect"].default_value = 1.0
+    g.link(g.math('DIVIDE', 1.0, g.math('MAXIMUM', total_u, 1e-6, X + 1700, -1550), X + 1750, -1550),
+           ms.inputs["Fit to Sheet"])
+    g.link(g.math('DIVIDE', I["UV per Metre"], g.math('MAXIMUM', k_wall, 1e-6, X + 1700, -1600), X + 1750, -1600),
+           ms.inputs["Tile per Metre"])
+    length.default_value = "Keep Aspect"
+    u_fac = ms.outputs[0]
+
+    def finish_uv(geo_in, u, v, x, y):
+        u2 = g.math('ADD', g.math('MULTIPLY', u, u_fac, x, y), I["Offset X"], x + 100, y)
+        v2 = g.math('ADD', v, I["Offset Y"], x + 100, y - 50)
+        ru = g.switch('FLOAT', I["Rotate 90°"], u2, g.math('SUBTRACT', 1.0, v2, x + 150, y - 100), x + 200, y)
+        rv = g.switch('FLOAT', I["Rotate 90°"], v2, u2, x + 200, y - 50)
+        st = g.node("GeometryNodeStoreNamedAttribute", x + 300, y, data_type='FLOAT2', domain='CORNER')
+        st.inputs["Name"].default_value = "UVMap"
+        g.link(geo_in, st.inputs["Geometry"])
+        g.link(g.comb(ru, rv, 0.0, x + 250, y - 100), st.inputs["Value"])
+        return st.outputs[0]
+
+    # wall: U along the border (the face that closes a loop gets the loop's length on its start corners), V across
+    L = A("ft_l", 'FLOAT', X + 2000, -600)
+    Ltot = A("ft_len", 'FLOAT', X + 2000, -650)
+    face_avg = on('FACE', L, 'FLOAT', X + 2100, -700)
+    wraps = g.compare('LESS_THAN', g.math('ADD', L, g.math('MULTIPLY', Ltot, 0.5, X + 2100, -650), X + 2200, -650),
+                      face_avg, X + 2300, -650)
+    L2 = g.switch('FLOAT', wraps, L, g.math('ADD', L, Ltot, X + 2300, -700), X + 2400, -650)
+    reach_w = g.math('MAXIMUM', g.math('MULTIPLY', I["Width"], A("ft_m", 'FLOAT', X + 2300, -800), X + 2400, -800),
+                     1e-9, X + 2500, -800)
+    v_wall = g.math('ADD', v0, g.math('MULTIPLY', g.math('DIVIDE', A("ft_d", 'FLOAT', X + 2400, -850), reach_w,
+                                                         X + 2500, -850), used_h, X + 2600, -850), X + 2700, -850)
+    wall = finish_uv(wall, g.math('MULTIPLY', L2, k_wall, X + 2500, -650), v_wall, X + 2800, -650)
+    # copy: after the wall along the row
+    copy = finish_uv(copy, g.math('ADD', u_wall_end, g.math('MULTIPLY', along, k_mid, X + 1500, -1000), X + 1600,
+                                  -1000),
+                     g.math('ADD', v0, g.math('MULTIPLY', across, k_mid, X + 1500, -1150), X + 1600, -1150),
+                     X + 2800, -1000)
+
+    X = 11500
+    join = g.node("GeometryNodeJoinGeometry", X, 0)
+    g.link(wall, join.inputs[0])
+    g.link(copy, join.inputs[0])
+    merge = g.node("GeometryNodeMergeByDistance", X + 150, 0)
+    g.link(join.outputs[0], merge.inputs["Geometry"])
+    g.link(I["Connect Distance"], merge.inputs["Distance"])
+    setmat = g.node("GeometryNodeSetMaterial", X + 300, 0)
+    g.link(merge.outputs[0], setmat.inputs["Geometry"])
+    g.link(I["Material"], setmat.inputs["Material"])
+    out = setmat.outputs[0]
+    for name in ("ft_lift", "ft_border", "ft_dir", "ft_nrm", "ft_m", "ft_p", "ft_l", "ft_len", "ft_step",
+                 "ft_row", "ft_d", "ft_db", "ft_nb", "ft_as", "ft_same", "ft_it", "ft_nsteps"):
+        r = g.node("GeometryNodeRemoveAttribute", X + 450, 0)
+        g.link(out, r.inputs[0])
+        r.inputs["Name"].default_value = name
+        out = r.outputs[0]
+    go.location = (X + 700, 0)
+    g.link(out, go.inputs[0])
+    return t
+
+
 # Files per Blender version: resources/node_groups.blend is built in 4.2 and holds every group; a newer file
 # holds only the groups that use features of that version (utils/node_groups.py loads the newest file the
 # running Blender can read that has the group, so every version 4.2-5.x gets the best build it can open).
@@ -619,8 +1092,9 @@ if __name__ == "__main__":
     if not newer:
         build_triplanar()
         build_edge_trim()
+        build_face_trim()
         bpy.ops.wm.save_mainfile(compress=True)
-        print("BUILT", TRIPLANAR, EDGE_TRIM)
+        print("BUILT", TRIPLANAR, EDGE_TRIM, FACE_TRIM)
     else:
         version, name, builders = newer[-1]
         if bpy.app.version[:2] != version:

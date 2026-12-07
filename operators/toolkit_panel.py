@@ -1161,6 +1161,8 @@ def draw_modifier_panel(self, context, draw_header=False):
         if context.mode == 'EDIT_MESH':
             row = grid.row(align=False)
             row.operator("keyops.edge_trim_live", text="Live Edge Trim", icon_value=get_icon("ops_edge_trim"))
+            if context.tool_settings.mesh_select_mode[2]:  # face select mode only
+                row.operator("keyops.face_trim", text="Face Trim", icon="MOD_SOLIDIFY")
 
         # UV
         col = box.column(align=False)
@@ -1317,6 +1319,8 @@ def draw_edit_mode_panel(self, context, draw_header=False):
         if vert_mode or edge_mode:
             items["resample"] = _op("keyops.resample_edges", "Resample Edges", icon="ops_resample_edges")
             items["trim"] = _op("keyops.edge_trim", "Make Edge Trim", icon="ops_edge_trim")
+        if face_mode:
+            items["face_trim"] = _op("keyops.face_trim", "Make Face Trim", icon="MOD_SOLIDIFY")
         _section(box, title, list(items.values()))
     else:
         _section(box, "Edit Mesh", [
@@ -1324,6 +1328,7 @@ def draw_edit_mode_panel(self, context, draw_header=False):
             _op("mesh.set_mesh_edge_flow", "Set Flow", icon="ops_set_flow"),
             _op("keyops.resample_edges", "Resample Edges", icon="ops_resample_edges"),
             _op("keyops.edge_trim", "Make Edge Trim", icon="ops_edge_trim"),
+            _op("keyops.face_trim", "Make Face Trim", icon="MOD_SOLIDIFY") if face_mode else None,
         ])
 
     # UV: Preserve UVs sits on the header row, right of the label

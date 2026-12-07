@@ -24,7 +24,7 @@ from .addon_preferences import KeyOpsPreferences
 from .menu import pies
 from .operators import (
     add_mesh, add_modifier, atri_op, auto_delete, auto_lod, cad_decimate, curve_tools, decal_uv, double_click_select_island,
-    edge_trim, extract_geometry, extrude_edge_along_normals, fast_merge, fast_mirror, fast_solidify,
+    edge_trim, extract_geometry, face_trim, extrude_edge_along_normals, fast_merge, fast_mirror, fast_solidify,
     flatten, legacy_shortcuts, looptools_menu, material_index, maya_navigation, maya_pivot, mesh_cleanup,
     modi_key, offset_extrude_edge, optional_keys, origin_to_selection, outliner_options,
     parent_used_objects, poly_count_list, quick_bake_name, quick_export, realign_rotation, rebevel, resample_edges, select_similar,
@@ -80,6 +80,7 @@ def register():
     register_module(extract_geometry)
     register_module(subobject_modes)
     register_module(edge_trim)
+    register_module(face_trim)
     register_module(resample_edges)
     register_module(set_cylinder_sides)
     register_module(rebevel)
@@ -194,6 +195,7 @@ def unregister():
     unregister_module(rebevel)
     unregister_module(set_cylinder_sides)
     unregister_module(resample_edges)
+    unregister_module(face_trim)
     unregister_module(edge_trim)
     unregister_module(subobject_modes)
     unregister_module(extract_geometry)
