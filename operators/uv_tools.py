@@ -588,9 +588,11 @@ class UnwrapInPlace(bpy.types.Operator):
         #print("Restore UVMap Name Time: ", time.time() - restore_uvmap_name_time)
 
         #edit_mode_time = time.time()
-        bpy.ops.uv.average_islands_scale(scale_uv=True, shear=False)
+        # Switching the area's editor above can leave this operator's context stale, so in some
+        # Blender versions (4.2) the UV operators' poll fails here. Run them in a fitting editor then.
+        _run_uv_op(context, bpy.ops.uv.average_islands_scale, scale_uv=True, shear=False)
         if self.pack_uv_islands:
-            bpy.ops.uv.pack_islands(udim_source='ORIGINAL_AABB', margin=self.margin, shape_method='AABB', rotate_method= self.rotation_method, rotate=self.rotate)
+            _run_uv_op(context, bpy.ops.uv.pack_islands, udim_source='ORIGINAL_AABB', margin=self.margin, shape_method='AABB', rotate_method= self.rotation_method, rotate=self.rotate)
         if has_synced:
             bpy.context.scene.tool_settings.use_uv_select_sync = False
         #print("Edit Mode Time: ", time.time() - edit_mode_time)
@@ -614,6 +616,29 @@ class UnwrapInPlace(bpy.types.Operator):
         bpy.data.node_groups["Unwrap In Place Tool"].is_mode_edit = False
         #("Total Time: ", time.time() - total_time)
         return {'FINISHED'}
+
+
+
+def _run_uv_op(context, op, **kwargs):
+    """Run a UV operator; if its poll fails in this context, run it from a 3D View or Image Editor
+    of the same window. Skipped (False) when no editor there allows it."""
+    if op.poll():
+        op(**kwargs)
+        return True
+    window = context.window
+    if window is None:
+        return False
+    for area in window.screen.areas:
+        if area.type not in {'VIEW_3D', 'IMAGE_EDITOR'}:
+            continue
+        region = next((r for r in area.regions if r.type == 'WINDOW'), None)
+        if region is None:
+            continue
+        with context.temp_override(window=window, area=area, region=region):
+            if op.poll():
+                op(**kwargs)
+                return True
+    return False
 
 
 class AutoSeam(bpy.types.Operator):

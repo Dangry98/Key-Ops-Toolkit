@@ -228,7 +228,42 @@ class ModiKey(Operator):
                     bpy.ops.object.editmode_toggle()
                 else:
                     bpy.ops.object.material_slot_remove()
-                
+
+            elif self.type == 'delete_named_modi_on_all_selected':
+                # Remove every slot holding the active slot's material from the
+                # active object and all selected objects
+                if not obj.material_slots or active_index >= len(obj.material_slots):
+                    return {'CANCELLED'}
+                target_material = obj.material_slots[active_index].material
+
+                objects = [obj] + [o for o in bpy.context.selected_objects if o != obj]
+                objects = [o for o in objects if o.material_slots]
+
+                # Material slots can't be removed in Edit Mode
+                was_edit_mode = bpy.context.mode == 'EDIT_MESH'
+                if was_edit_mode:
+                    bpy.ops.object.editmode_toggle()
+
+                removed = 0
+                for o in objects:
+                    # Re-scan after each removal: indices shift, and objects
+                    # sharing mesh data lose the slot together
+                    while True:
+                        index = next((i for i, slot in enumerate(o.material_slots)
+                                      if slot.material == target_material), None)
+                        if index is None:
+                            break
+                        o.active_material_index = index
+                        with bpy.context.temp_override(object=o, active_object=o):
+                            bpy.ops.object.material_slot_remove()
+                        removed += 1
+
+                if was_edit_mode:
+                    bpy.ops.object.editmode_toggle()
+
+                name = target_material.name if target_material else "empty slot"
+                self.report({'INFO'}, f"Removed {removed} '{name}' slot(s) from {len(objects)} object(s)")
+
             elif self.type == 'move_top':
                 bpy.ops.object.material_slot_move(direction='UP')
             elif self.type == 'move_bottom':

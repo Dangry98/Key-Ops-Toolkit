@@ -51,6 +51,18 @@ def reset_scene(mode='OBJECT', boolean=False):
             m = cube.modifiers.new("B", 'BOOLEAN'); m.object = cut
             cut.select_set(False); cube.select_set(True)
             bpy.context.view_layer.objects.active = cube
+        if mode == 'CURVE':  # a bevelled curve instead of the cube (modifiers on a curve's generated mesh)
+            bpy.data.objects.remove(cube)
+            bpy.ops.curve.primitive_bezier_circle_add()
+            bpy.context.active_object.data.bevel_depth = 0.1
+        if mode == 'FACE':  # Edit Mode, the top face selected
+            bpy.ops.object.mode_set(mode='EDIT')
+            bpy.ops.mesh.select_mode(type='FACE')
+            bm = bmesh.from_edit_mesh(cube.data)
+            for f in bm.faces:
+                f.select = f.normal.z > 0.9
+            bm.select_flush_mode()
+            bmesh.update_edit_mesh(cube.data)
         if mode == 'EDIT':
             bpy.ops.object.mode_set(mode='EDIT')
             bpy.ops.mesh.select_mode(type='EDGE')
@@ -103,6 +115,10 @@ STEPS = [
     ("keyops.fast_bevel", 'EDIT', {}, "wiggle"),
     ("keyops.fast_solidify", 'OBJECT', {}, "wiggle"),
     ("keyops.fast_mirror", 'OBJECT', {}, "wiggle"),
+    ("keyops.fast_array", 'CURVE', {}, "wiggle"),
+    ("keyops.fast_bevel", 'CURVE', {}, "wiggle"),
+    ("keyops.fast_solidify", 'CURVE', {}, "wiggle"),
+    ("keyops.smart_extrude", 'FACE', {}, "wiggle"),  # the cancel after it rebuilds the edit mesh
     ("object.boolean_scroll", 'BOOL', {}, "wiggle"),
     ("mesh.extrude_edge_along_normals", 'EDIT', {}, "wiggle"),
     ("mesh.offset_extrude_edge", 'EDIT', {}, "wiggle"),
