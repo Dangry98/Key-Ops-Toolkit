@@ -356,7 +356,7 @@ class KeyOpsPreferences(bpy.types.AddonPreferences):
             col.prop(self, "ui_category_view", expand=True)  # All and the categories, text on the left
             # tools still being worked on: hidden and off until this is on
             left.separator()
-            left.prop(self, "experimental", icon='EXPERIMENTAL')
+            left.prop(self, "experimental")
             right = split.column()
         row = right.row(align=True)
         if bpy.app.version >= (4, 1, 0):
@@ -364,7 +364,7 @@ class KeyOpsPreferences(bpy.types.AddonPreferences):
         else:
             row.prop(self, "ui_search", text="", icon='VIEWZOOM')
         if narrow:
-            right.prop(self, "experimental", icon='EXPERIMENTAL')
+            right.prop(self, "experimental")
         right.separator(factor=0.5)
 
         order = {c[0]: i for i, c in enumerate(F.CATEGORIES)}
