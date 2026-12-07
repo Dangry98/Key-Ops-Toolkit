@@ -13,7 +13,7 @@ const NAV = [
     ["sections", "Sections"],
   ]},
   { page: "industry-standard.html", title: "Industry Standard", items: [
-    ["alt-navigation", "Alt Navigation"], ["select-island", "Double Click Select Island"], ["auto-delete", "Auto Delete"],
+    ["alt-navigation", "Alt Navigation"], ["select-island", "Double Click Select Island"], ["auto-delete", "Fast Delete"],
     ["maya-pivot", "Maya Pivot"], ["toggle-retopology", "Toggle Retopology"],
   ]},
   { page: "modeling-tools.html", title: "Modeling Tools", items: [

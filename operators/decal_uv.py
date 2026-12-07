@@ -1,4 +1,4 @@
-"""Decal operators (experimental Decal tool): UV fit, atlas cell, match aspect, material from an image and
+"""Decal operators (Decal tool): UV fit, atlas cell, match aspect, material from an image and
 snap to surface. The tool itself, the decal data and the viewport UV gizmo live in tools/decal_tool.py."""
 import os
 

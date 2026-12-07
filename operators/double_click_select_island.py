@@ -1,3 +1,4 @@
+import math
 import bpy
 import bpy.types
 import bmesh
@@ -253,46 +254,111 @@ def unregister():
     clear_registered_keymaps(registered_double_click_select_island_keymaps)
     bpy.utils.unregister_class(DoubleClickSelectIsland)
     bpy.utils.unregister_class(SelectEdgeLoop)
-def _straightest(v, e, faces_ok=True):
-    """The edge that carries a loop on from edge e through vertex v: on a plain grid vertex (four edges, all
-    quads) the opposite edge; at poles, triangles and n-gons the straightest one (within 50 degrees)."""
+
+
+
+# ---------------------------------------------------------------- full edge loop / ring
+
+_ALL_THROUGH = {'POLES', 'TRIS', 'NGONS'}
+
+
+def _fan(v, e):
+    """The edges around an interior manifold vertex v in fan order, starting at e; None when v is not one."""
+    if v.is_boundary or not all(x.is_manifold for x in v.link_edges):
+        return None
+    order, cur, prev_face = [e], e, None
+    for _ in range(len(v.link_edges)):
+        faces = [f for f in cur.link_faces if f is not prev_face]
+        if not faces:
+            return None
+        f = faces[0]
+        nxt = None
+        for loop in f.loops:
+            if loop.vert is v:
+                a, b = loop.edge, loop.link_loop_prev.edge
+                nxt = b if a is cur else a
+                break
+        if nxt is None:
+            return None
+        if nxt is e:
+            break
+        order.append(nxt)
+        cur, prev_face = nxt, f
+    return order if len(order) == len(v.link_edges) else None
+
+
+def _tangent(d, n):
+    """d flattened onto the plane with normal n, so the surface's curve doesn't count as a turn."""
+    if n.length > 1e-9:
+        d = d - n * d.dot(n)
+    return d.normalized() if d.length > 1e-12 else None
+
+
+def _next_loop_edge(v, e, through=_ALL_THROUGH, max_angle=0.872665):
+    """The edge that carries a loop on from edge e through vertex v, or None where the loop ends.
+
+    Plain grid vertex (four quads): the opposite edge. Border: the next border edge. Even poles whose
+    faces are all quads or all triangles (a UV sphere's pole): the edge half way round the fan. Anywhere
+    else (odd poles, triangles, n-gons): the straightest edge within max_angle, measured flat on the
+    surface, never one that turns a corner of a triangle or quad next to e."""
     others = [x for x in v.link_edges if x is not e]
     if not others:
         return None
-    if len(v.link_edges) == 4 and all(len(f.verts) == 4 for f in v.link_faces) and len(v.link_faces) == 4:
+    faces = list(v.link_faces)
+    sizes = {len(f.verts) for f in faces}
+    valence = len(v.link_edges)
+
+    if e.is_boundary:  # a border: follow the border, whatever its shape
+        border = [x for x in others if x.is_boundary]
+        return border[0] if len(border) == 1 else None
+
+    if valence == 4 and sizes == {4} and len(faces) == 4:
         opposite = [x for x in others if not set(x.link_faces) & set(e.link_faces)]
         if len(opposite) == 1:
             return opposite[0]
-    if e.is_boundary:  # a border: follow the border
-        border = [x for x in others if x.is_boundary]
-        if len(border) == 1:
-            return border[0]
-    d_in = (v.co - e.other_vert(v).co)
-    if d_in.length < 1e-12:
+
+    if 3 in sizes and 'TRIS' not in through:
         return None
-    d_in.normalize()
-    best, best_dot = None, 0.64  # cos(50 degrees)
+    if any(s > 4 for s in sizes) and 'NGONS' not in through:
+        return None
+    if sizes == {4} and valence != 4 and 'POLES' not in through:
+        return None
+
+    if valence % 2 == 0 and sizes in ({4}, {3}):
+        fan = _fan(v, e)
+        if fan:
+            return fan[valence // 2]
+
+    d_in = _tangent(v.co - e.other_vert(v).co, v.normal)
+    if d_in is None:
+        return None
+    corner = {f for f in e.link_faces if len(f.verts) <= 4}  # an edge sharing one of these turns a corner
+    best, best_dot = None, math.cos(max_angle)
     for x in others:
-        if x.is_boundary != e.is_boundary and e.is_boundary:
+        if corner & set(x.link_faces):
             continue
-        d = x.other_vert(v).co - v.co
-        if d.length < 1e-12:
+        d = _tangent(x.other_vert(v).co - v.co, v.normal)
+        if d is None:
             continue
-        dot = d_in.dot(d.normalized())
+        dot = d_in.dot(d)
         if dot > best_dot:
             best, best_dot = x, dot
     return best
 
 
-def full_loop(start):
+def _edge_state(e, delimit):
+    return (e.seam if 'SEAM' in delimit else None, (not e.smooth) if 'SHARP' in delimit else None)
+
+
+def full_loop(start, through=_ALL_THROUGH, max_angle=0.872665, delimit=frozenset()):
     """Every edge of the loop through `start`, walking both ways until it closes or nothing carries on."""
-    loop = [start]
-    seen = {start}
+    state = _edge_state(start, delimit)
+    loop, seen = [start], {start}
     for v0 in start.verts:
         e, v = start, v0
         while True:
-            nxt = _straightest(v, e)
-            if nxt is None or nxt in seen:
+            nxt = _next_loop_edge(v, e, through, max_angle)
+            if nxt is None or nxt in seen or _edge_state(nxt, delimit) != state:
                 break
             seen.add(nxt)
             loop.append(nxt)
@@ -300,12 +366,70 @@ def full_loop(start):
     return loop
 
 
+def full_ring(start, through=_ALL_THROUGH, delimit=frozenset()):
+    """Every edge of the ring through `start`: across each quad (and even-sided n-gon) to the opposite edge."""
+    state = _edge_state(start, delimit)
+    ring, seen = [start], {start}
+    for f0 in start.link_faces:
+        e, f = start, f0
+        while True:
+            n = len(f.verts)
+            if n % 2 or (n > 4 and 'NGONS' not in through):
+                break
+            loops = list(f.loops)
+            i = next(i for i, loop in enumerate(loops) if loop.edge is e)
+            opp = loops[(i + n // 2) % n].edge
+            if opp in seen or _edge_state(opp, delimit) != state:
+                break
+            seen.add(opp)
+            ring.append(opp)
+            nxt = [x for x in opp.link_faces if x is not f]
+            if len(nxt) != 1:
+                break
+            e, f = opp, nxt[0]
+    return ring
+
+
 class SelectEdgeLoop(bpy.types.Operator):
     """Double click an edge (edge select mode): select its whole loop, carrying on through poles, triangles and
     n-gons where Blender's loop select stops"""
     bl_idname = "keyops.select_edge_loop"
-    bl_label = "KeyOps: Select Edge Loop"
-    bl_options = {'INTERNAL', 'UNDO'}
+    bl_label = "Select Full Loop"
+    bl_description = "Select the whole edge loop or ring of the active edge, through poles, triangles and n-gons"
+    bl_options = {'REGISTER', 'UNDO', 'INTERNAL'}
+
+    mode: bpy.props.EnumProperty(
+        name="Mode",
+        items=[("LOOP", "Loop", "Select the edge loop"),
+               ("RING", "Ring", "Select the edge ring")],
+        default='LOOP', options={'SKIP_SAVE'}) # type: ignore
+    through: bpy.props.EnumProperty(
+        name="Through",
+        description="Where the loop carries on instead of stopping",
+        items=[("POLES", "Poles", "Carry on through vertices with more or fewer than four edges"),
+               ("TRIS", "Triangles", "Carry on past triangles"),
+               ("NGONS", "N-gons", "Carry on past n-gons")],
+        default=_ALL_THROUGH, options={'ENUM_FLAG'}) # type: ignore
+    max_angle: bpy.props.FloatProperty(
+        name="Max Turn",
+        description="Sharpest turn the loop takes where the topology doesn't say which way to go",
+        subtype='ANGLE', min=0.0, max=math.radians(89.0), default=math.radians(50.0)) # type: ignore
+    delimit: bpy.props.EnumProperty(
+        name="Delimit",
+        description="Stop where the edges change from the clicked edge",
+        items=[("SEAM", "Seam", "Stop where the UV seam starts or ends"),
+               ("SHARP", "Sharp", "Stop where the sharp marking starts or ends")],
+        default=set(), options={'ENUM_FLAG'}) # type: ignore
+    operation: bpy.props.EnumProperty(
+        name="Then",
+        description="Optional operation on the selected loop",
+        items=[("NONE", "Nothing", "Only select the loop"),
+               ("MARK_SEAM", "Mark Seam", "Mark the loop as a UV seam"),
+               ("CLEAR_SEAM", "Clear Seam", "Clear UV seams on the loop"),
+               ("MARK_SHARP", "Mark Sharp", "Mark the loop sharp"),
+               ("CLEAR_SHARP", "Clear Sharp", "Clear sharp on the loop"),
+               ("DISSOLVE", "Dissolve", "Dissolve the loop's edges")],
+        default='NONE', options={'SKIP_SAVE'}) # type: ignore
 
     @classmethod
     def poll(cls, context):
@@ -317,18 +441,46 @@ class SelectEdgeLoop(bpy.types.Operator):
             context.area is not None
         )
 
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.row().prop(self, "mode", expand=True)
+        layout.row().prop(self, "through", expand=True)
+        if self.mode == 'LOOP':
+            layout.prop(self, "max_angle")
+        layout.row().prop(self, "delimit", expand=True)
+        layout.prop(self, "operation")
+
     def execute(self, context):
-        done = False
-        for obj in [o for o in context.objects_in_mode_unique_data if o.type == 'MESH']:
-            bm = bmesh.from_edit_mesh(obj.data)
-            act = bm.select_history.active
-            if not isinstance(act, bmesh.types.BMEdge) or obj != context.edit_object:
-                continue
-            for e in full_loop(act):
-                e.select_set(True)
-            bm.select_history.add(act)
-            bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
-            done = True
-        if not done:  # nothing picked by the first click: Blender's own loop select
-            bpy.ops.mesh.loop_select("INVOKE_DEFAULT", extend=True)
+        obj = context.edit_object
+        bm = bmesh.from_edit_mesh(obj.data) if obj and obj.type == 'MESH' else None
+        act = bm.select_history.active if bm else None
+        if not isinstance(act, bmesh.types.BMEdge):
+            # nothing picked by the first click: Blender's own loop select
+            if bpy.ops.mesh.loop_select.poll():
+                bpy.ops.mesh.loop_select('INVOKE_DEFAULT', extend=True, ring=self.mode == 'RING')
+            return {'FINISHED'}
+
+        through, delimit = set(self.through), set(self.delimit)
+        if self.mode == 'RING':
+            edges = full_ring(act, through, delimit)
+        else:
+            edges = full_loop(act, through, self.max_angle, delimit)
+
+        for e in edges:
+            e.select_set(True)
+        bm.select_history.add(act)
+
+        op = self.operation
+        if op in {'MARK_SEAM', 'CLEAR_SEAM'}:
+            for e in edges:
+                e.seam = op == 'MARK_SEAM'
+        elif op in {'MARK_SHARP', 'CLEAR_SHARP'}:
+            for e in edges:
+                e.smooth = op == 'CLEAR_SHARP'
+        elif op == 'DISSOLVE':
+            bmesh.ops.dissolve_edges(bm, edges=edges, use_verts=True, use_face_split=False)
+            bm.select_flush_mode()
+
+        bmesh.update_edit_mesh(obj.data, loop_triangles=op == 'DISSOLVE', destructive=op == 'DISSOLVE')
         return {'FINISHED'}

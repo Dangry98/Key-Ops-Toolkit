@@ -1,4 +1,4 @@
-"""Decal tool (experimental): placement on surfaces, UV mapping, the UV cage math, the decal operators and the
+"""Decal tool: placement on surfaces, UV mapping, the UV cage math, the decal operators and the
 feature switch that adds the tool to the toolbar.
 
     blender -b --factory-startup --python tests/test_decal.py   (with the add-on installed as an extension)
@@ -38,13 +38,11 @@ def run():
     F = sys.modules[MOD + ".features"]
     p = sys.modules[MOD + ".utils.pref_utils"].get_keyops_prefs()
 
-    # ---- the feature is experimental: hidden until Experimental is on, off by default, no tool in the toolbar
+    # ---- the feature is not experimental: listed, off by default, no tool in the toolbar until switched on
     f = F.FEATURE_BY_ID["decal_tool"]
-    check("decal feature is experimental and off by default", f.experimental and not p.enable_decal_tool)
+    check("decal feature is not experimental and off by default", not f.experimental and not p.enable_decal_tool)
     p.experimental = False
-    check("hidden while Experimental is off", f not in F.visible_features(p))
-    p.experimental = True
-    check("listed once Experimental is on", f in F.visible_features(p))
+    check("listed with Experimental off", f in F.visible_features(p))
     check("no toolbar tool while off", not hasattr(D.WorkSpaceDecalTool, "_bl_tool"))
     p.enable_decal_tool = True
     check("toolbar tool added when switched on", hasattr(D.WorkSpaceDecalTool, "_bl_tool"))

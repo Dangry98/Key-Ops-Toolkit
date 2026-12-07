@@ -1,4 +1,4 @@
-"""Decal tool (experimental): place quad decals on mesh surfaces and slide them along the surface.
+"""Decal tool: place quad decals on mesh surfaces and slide them along the surface.
 
 A decal is a small grid mesh object (a single quad by default) lying in its local XY plane,
 from -0.5 to 0.5, facing +Z. Its size is the object's scale. Each decal keeps its UV placement in
