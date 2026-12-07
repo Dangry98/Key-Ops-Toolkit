@@ -360,8 +360,6 @@ class KeyOpsPreferences(bpy.types.AddonPreferences):
             row.prop(self, "ui_search", text="", icon='VIEWZOOM', placeholder="Search all features")
         else:
             row.prop(self, "ui_search", text="", icon='VIEWZOOM')
-        # experimental features stay hidden until this is on
-        row.prop(self, "experimental", text="", icon='EXPERIMENTAL', toggle=True)
         right.separator(factor=0.5)
 
         order = {c[0]: i for i, c in enumerate(F.CATEGORIES)}
@@ -369,10 +367,6 @@ class KeyOpsPreferences(bpy.types.AddonPreferences):
                        key=lambda f: order.get(f.category, 99))  # stable: keeps the order within a category
         if not shown:
             right.box().label(text="No features match your search.")
-        # tools still being worked on: off and hidden until this is on
-        exp = right.row()
-        exp.alignment = 'RIGHT'
-        exp.prop(self, "experimental")
         headings = len({f.category for f in shown}) > 1  # several categories: a heading above each
         names = {c[0]: c[1] for c in F.CATEGORIES}
         last = None
@@ -401,7 +395,7 @@ class KeyOpsPreferences(bpy.types.AddonPreferences):
         sp = row.split(factor=0.45)
         name = sp.row()
         name.active = enabled
-        label = f.name + ("   (experimental)" if f.experimental else "")
+        label = f.name
         if f.id in F.TOOLBAR_TOOLS:
             # the toolbar icon, so people know what to look for in the toolbar
             name.label(text=label, icon_value=get_icon(f"tool_{f.id}"))

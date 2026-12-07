@@ -2032,18 +2032,20 @@ def test_slide_scale_preserve_uv():
 
 
 def test_experimental_tools():
-    """Push / Pull (and Smart Extrude with it) are regular features: their own switch decides, not Experimental
-    Features."""
+    """Push / Pull (and Smart Extrude with it) is experimental: listed under the Experimental category, off by
+    default, and its own switch decides."""
     pkg = sys.modules[MOD]
     F = pkg.features
     PU = sys.modules[MOD + ".utils.pref_utils"]
     p = bpy.context.preferences.addons[MOD].preferences
     p.enable_push_pull = True
     p.experimental = False
-    check("Push / Pull is not experimental", not F.FEATURE_BY_ID["push_pull"].experimental)
-    check("Push / Pull is on with its own switch, Experimental Features off",
-          PU.feature_on("push_pull") and F.is_enabled("push_pull", p))
+    f = F.FEATURE_BY_ID["push_pull"]
+    check("Push / Pull is experimental, in the Experimental category, off by default",
+          f.experimental and f.category == "EXPERIMENTAL" and not f.default_on)
+    check("Push / Pull is on with its own switch", PU.feature_on("push_pull") and F.is_enabled("push_pull", p))
     check("... and its card is listed", "push_pull" in [f.id for f in F.visible_features(p)])
+    check("... and no preset switches it on", not any(F.style_values(s, f)[0] for s in ("ESSENTIALS", "BLENDER_PLUS", "INDUSTRY")))
 
 
 def test_slide_scale_lines_and_rotate():

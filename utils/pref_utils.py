@@ -20,10 +20,6 @@ def feature_on(feature_id):
     prefs = get_keyops_prefs()
     if prefs is None:
         return True
-    from .. import features as F
-    f = F.FEATURE_BY_ID.get(feature_id)
-    if f is not None and f.experimental and not getattr(prefs, "experimental", False):
-        return False  # (experimental: only with Experimental Features on)
     return getattr(prefs, f"enable_{feature_id}")
 
 def unregister_keymaps(keymaps):

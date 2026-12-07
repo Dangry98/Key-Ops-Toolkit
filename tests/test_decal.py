@@ -38,11 +38,11 @@ def run():
     F = sys.modules[MOD + ".features"]
     p = sys.modules[MOD + ".utils.pref_utils"].get_keyops_prefs()
 
-    # ---- the feature is not experimental: listed, off by default, no tool in the toolbar until switched on
+    # ---- the feature is experimental: listed under Experimental, off by default, no tool in the toolbar until on
     f = F.FEATURE_BY_ID["decal_tool"]
-    check("decal feature is not experimental and off by default", not f.experimental and not p.enable_decal_tool)
-    p.experimental = False
-    check("listed with Experimental off", f in F.visible_features(p))
+    check("decal feature is experimental, in the Experimental category and off by default",
+          f.experimental and f.category == "EXPERIMENTAL" and not p.enable_decal_tool)
+    check("listed in the feature list", f in F.visible_features(p))
     check("no toolbar tool while off", not hasattr(D.WorkSpaceDecalTool, "_bl_tool"))
     p.enable_decal_tool = True
     check("toolbar tool added when switched on", hasattr(D.WorkSpaceDecalTool, "_bl_tool"))

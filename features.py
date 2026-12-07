@@ -35,6 +35,8 @@ CATEGORIES = (
      "ORIENTATION_GIMBAL"),
     ("GAME_ART", "Game Art", "Export, baking, LODs and poly counts", "EXPORT"),
     ("INTERFACE", "Interface", "Menus, materials, Outliner, modifier keys and legacy shortcuts", "WINDOW"),
+    ("EXPERIMENTAL", "Experimental", "Features still being worked on: off by default and never switched on by a preset",
+     "EXPERIMENTAL"),
 )
 
 # Features that live in the toolbar: the preferences show their toolbar icon next to the name
@@ -96,13 +98,13 @@ FEATURES = (
     Feature("cutter_tool", "Cutter", "TOOLS",
             "Draw a box, circle or ngon to boolean-cut objects. Toolbar tool.",
             "modeling-tools.html#cutter"),
-    Feature("push_pull", "Push / Pull", "TOOLS",
+    Feature("push_pull", "Push / Pull", "EXPERIMENTAL",
             "Drag faces out or in: square walls stretch, otherwise it extrudes and merges or cuts. Toolbar tool; "
             "Smart Extrude in the Extrude menu comes with it.",
-            "modeling-tools.html#push-pull"),
-    Feature("decal_tool", "Decal", "TOOLS",
+            "modeling-tools.html#push-pull", default_on=False, experimental=True),
+    Feature("decal_tool", "Decal Tool", "EXPERIMENTAL",
             "Click on a surface to place a decal, drag it along the surface and move its UVs in the viewport. Toolbar tool.",
-            "modeling-tools.html#decal", default_on=False),
+            "modeling-tools.html#decal", default_on=False, experimental=True),
     Feature("fast_merge", "Merge & Connect", "MODELING",
             "Merge to nearest or active vertex, and connect, with one key.",
             "extras.html#fast-merge",
@@ -273,8 +275,8 @@ def prefs():
 
 def visible_features(p=None):
     p = p or prefs()
-    # (experimental ones only with Experimental Features on)
-    return [f for f in FEATURES if f.available() and (not f.experimental or getattr(p, "experimental", False))]
+    # experimental features are listed too, under their own Experimental category (off by default)
+    return [f for f in FEATURES if f.available()]
 
 
 # ---------------------------------------------------------------- shortcuts
@@ -291,8 +293,6 @@ def is_enabled(feature_id, p=None):
     p = p or prefs()
     if p is None:
         return style_values("ESSENTIALS", f)[0] and f.available() and not f.experimental
-    if f.experimental and not getattr(p, "experimental", False):
-        return False  # (experimental: only with Experimental Features on)
     return getattr(p, f"enable_{feature_id}") and f.available()
 
 

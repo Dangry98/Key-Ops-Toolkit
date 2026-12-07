@@ -19,7 +19,7 @@ const NAV = [
   { page: "modeling-tools.html", title: "Modeling Tools", items: [
     ["merge-tool", "Merge Tool"], ["fast-loop-cut", "Fast Loop Cut"], ["cutter", "Cutter"], ["fast-mirror", "Fast Mirror"],
     ["fast-bevel", "Fast Bevel"], ["fast-array", "Fast Array"], ["fast-solidify", "Fast Solidify"], ["booleans", "Booleans"],
-    ["snap-to-floor", "Snap to Floor"], ["select-similar", "Select Similar"], ["push-pull", "Push / Pull"], ["decal", "Decal"],
+    ["snap-to-floor", "Snap to Floor"], ["select-similar", "Select Similar"], ["push-pull", "Push / Pull"], ["decal", "Decal Tool"],
     ["slide-scale", "Slide Scale"], ["edge-trim", "Make Edge Trim"], ["face-trim", "Make Face Trim"], ["rebevel", "Re-Bevel"], ["x-ray-select", "X-Ray Select"],
   ]},
   { page: "pie-menus.html", title: "Pie Menus", items: [
