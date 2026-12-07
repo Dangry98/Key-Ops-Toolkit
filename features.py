@@ -65,6 +65,7 @@ class Feature:
     plus: bool = False          # keys are all free -> on in Blender+
     optional: bool = False      # opt-in extra, never switched on by a preset
     experimental: bool = False
+    deprecated: bool = False    # still works, but off by default and to be removed later
     requires: str = ""          # another feature id that must be enabled
     min_version: tuple = (4, 2, 0)
 
@@ -154,7 +155,8 @@ FEATURES = (
     Feature("toggle_retopology", "Retopology Toggle", "INDUSTRY",
             "Switches overlay, snapping and tool to a retopology setup and back.",
             "industry-standard.html#toggle-retopology",
-            keys=(_k("5", "Mesh", "Toggle retopology"),), plus=True),
+            keys=(_k("5", "Mesh", "Toggle retopology"),), plus=True,
+            default_on=False, deprecated=True),
 
     # ---------------- UV (Modeling)
     Feature("uv_tools", "UV Tools", "MODELING",

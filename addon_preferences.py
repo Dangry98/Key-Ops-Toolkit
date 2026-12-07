@@ -429,6 +429,12 @@ class KeyOpsPreferences(bpy.types.AddonPreferences):
             return
         inner = box.column()
         inner.separator()
+        if f.deprecated:
+            dep = inner.row()
+            dep.alert = True    # red
+            dep.active = False  # dimmed
+            dep.label(text="Deprecated: off by default and will be removed in a later version.")
+            inner.separator()
         if f.keys:
             head = inner.row()
             head.active = enabled
