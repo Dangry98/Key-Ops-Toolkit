@@ -1,6 +1,8 @@
 import bpy
 
 MOD_TYPE = 'SOLIDIFY'
+# Curves, surfaces and text take Solidify on their generated mesh, like in Blender's Add Modifier menu
+SOLIDIFY_OBJECT_TYPES = {'MESH', 'CURVE', 'SURFACE', 'FONT'}
 SNAPSHOT_PROPS = (
     "thickness", "offset", "use_rim_only", "use_even_offset", "use_quality_normals",
     "show_on_cage", "show_in_editmode", "show_viewport", "solidify_mode",
@@ -58,7 +60,7 @@ class KEYOPS_OT_fast_solidify(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.mode in {'OBJECT', 'EDIT_MESH'} and any(o.type == 'MESH' for o in context.selected_objects)
+        return context.mode in {'OBJECT', 'EDIT_MESH'} and any(o.type in SOLIDIFY_OBJECT_TYPES for o in context.selected_objects)
 
     # --- Modifier bookkeeping --- #
 
@@ -170,7 +172,7 @@ class KEYOPS_OT_fast_solidify(bpy.types.Operator):
         if self._region is None or self._rv3d is None:
             return {'CANCELLED'}
 
-        self._objects = [o for o in context.selected_objects if o.type == 'MESH']
+        self._objects = [o for o in context.selected_objects if o.type in SOLIDIFY_OBJECT_TYPES]
         if not self._objects:
             self.report({'WARNING'}, "Select at least one mesh object")
             return {'CANCELLED'}

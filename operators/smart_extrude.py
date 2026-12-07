@@ -286,7 +286,8 @@ class _ExtrudeBase:
         bm.faces.ensure_lookup_table()
         for i in self.sel:
             bm.faces[i].select_set(True)
-        bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=True)
+        # topology changed (cleared and rebuilt): the viewport needs fresh triangles, or it draws freed ones and crashes
+        bmesh.update_edit_mesh(obj.data, loop_triangles=True, destructive=True)
 
     def _update(self, context):
         self._restore(context)

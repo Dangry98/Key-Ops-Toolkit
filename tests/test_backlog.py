@@ -114,6 +114,32 @@ def test_curve_tools():
         res = bpy.ops.keyops.curve_radius(depth=0.25)
         check("Curve Radius: sets the bevel depth", res == {'FINISHED'} and abs(c.data.bevel_depth - 0.25) < 1e-6)
 
+    # a parented mesh: the curve gets the same parent and stays in place; a closed loop stays closed;
+    # the default radius is 1 m
+    clear_scene()
+    parent = bpy.data.objects.new("Parent", None)
+    bpy.context.scene.collection.objects.link(parent)
+    parent.location = (2, 0, 0)
+    obj = mesh_object("Loop", [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], [(0, 1), (1, 2), (2, 3), (3, 0)])
+    obj.parent = parent
+    obj.location = (0, 0, 1)
+    bpy.context.view_layer.update()
+    bpy.ops.object.mode_set(mode='EDIT')
+    bm = bmesh.from_edit_mesh(obj.data)
+    for e in bm.edges:
+        e.select = True
+    bmesh.update_edit_mesh(obj.data)
+    res = bpy.ops.keyops.edges_to_curve()
+    bpy.context.view_layer.update()
+    curves = [o for o in bpy.data.objects if o.type == 'CURVE']
+    c = curves[0] if curves else None
+    check("Edges to Curve: parented like the mesh, same place, closed loop, 1 m radius",
+          res == {'FINISHED'} and c is not None and c.parent == parent
+          and (c.matrix_world.translation - obj.matrix_world.translation).length < 1e-5
+          and len(c.data.splines) == 1 and c.data.splines[0].use_cyclic_u
+          and len(c.data.splines[0].points) == 4 and abs(c.data.bevel_depth - 1.0) < 1e-6,
+          c and (c.parent, len(c.data.splines), c.data.bevel_depth))
+
 
 def test_q_menu_migration():
     pm = sub("pie_menus")

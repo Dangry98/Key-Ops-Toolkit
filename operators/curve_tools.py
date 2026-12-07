@@ -1,7 +1,7 @@
 """Curve helpers for the Q Menu: drag a curve's radius, and turn selected mesh edges into a curve."""
-import bmesh
 import bpy
 from bpy.props import BoolProperty, FloatProperty
+from ..utils.lazy_numpy import np
 
 
 def _status(context, text):
@@ -74,6 +74,74 @@ class KEYOPS_OT_curve_radius(bpy.types.Operator):
         return {'RUNNING_MODAL'}
 
 
+def _selected_edge_chains(src):
+    """The selected edges of a mesh in Edit Mode as chains of vertex indices: (indices, cyclic).
+    Reads the mesh arrays in bulk (numpy) instead of walking every bmesh edge in Python."""
+    src.update_from_editmode()
+    me = src.data
+    n_edges = len(me.edges)
+    if n_edges == 0:
+        return [], None
+    sel = np.zeros(n_edges, dtype=bool)
+    me.edges.foreach_get("select", sel)
+    if not sel.any():
+        return [], None
+    ev = np.zeros(n_edges * 2, dtype=np.int32)
+    me.edges.foreach_get("vertices", ev)
+    pairs = ev.reshape(-1, 2)[sel]
+    co = np.zeros(len(me.vertices) * 3, dtype=np.float32)
+    me.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3)
+
+    links = {}
+    for a, b in pairs.tolist():
+        links.setdefault(a, []).append(b)
+        links.setdefault(b, []).append(a)
+    used = set()
+
+    def walk(start, nxt):
+        chain = [start]
+        prev, cur = start, nxt
+        while True:
+            used.add((prev, cur) if prev < cur else (cur, prev))
+            chain.append(cur)
+            if len(links[cur]) != 2:
+                return chain, False  # an end or a branch
+            step = next((v for v in links[cur] if ((cur, v) if cur < v else (v, cur)) not in used), None)
+            if step is None:
+                return (chain[:-1], True) if cur == start else (chain, False)
+            prev, cur = cur, step
+
+    chains = []
+    # open chains first: they start at ends and branches
+    for v, nbrs in links.items():
+        if len(nbrs) != 2:
+            for n in nbrs:
+                if ((v, n) if v < n else (n, v)) not in used:
+                    chains.append(walk(v, n))
+    # what is left are closed loops
+    for v, nbrs in links.items():
+        for n in nbrs:
+            if ((v, n) if v < n else (n, v)) not in used:
+                chains.append(walk(v, n))
+    return chains, co
+
+
+def _chains_to_curve(name, chains, co):
+    cu = bpy.data.curves.new(name, 'CURVE')
+    cu.dimensions = '3D'
+    for chain, cyclic in chains:
+        if len(chain) < 2:
+            continue
+        spline = cu.splines.new('POLY')
+        spline.points.add(len(chain) - 1)
+        pts = np.ones((len(chain), 4), dtype=np.float32)
+        pts[:, :3] = co[chain]
+        spline.points.foreach_set("co", pts.ravel())
+        spline.use_cyclic_u = cyclic
+    return cu
+
+
 class KEYOPS_OT_edges_to_curve(bpy.types.Operator):
     """Copy the selected edges into a new curve object (the mesh stays as it is), then drag its thickness"""
     bl_idname = "keyops.edges_to_curve"
@@ -82,7 +150,7 @@ class KEYOPS_OT_edges_to_curve(bpy.types.Operator):
 
     stay_in_edit: BoolProperty(name="Stay in Edit Mode", default=False,
                                description="Keep editing the mesh instead of switching to the new curve")  # type: ignore
-    depth: FloatProperty(name="Bevel Depth", default=0.0, min=0.0, soft_max=1.0, subtype='DISTANCE',
+    depth: FloatProperty(name="Bevel Depth", default=1.0, min=0.0, soft_max=10.0, subtype='DISTANCE',
                          description="Give the new curve a round profile of this radius")  # type: ignore
 
     @classmethod
@@ -93,49 +161,36 @@ class KEYOPS_OT_edges_to_curve(bpy.types.Operator):
         sources = [o for o in context.objects_in_mode_unique_data if o.type == 'MESH']
         made = []
         for src in sources:
-            bm = bmesh.from_edit_mesh(src.data)
-            edges = [e for e in bm.edges if e.select]
-            if not edges:
+            chains, co = _selected_edge_chains(src)
+            if not chains:
                 continue
-            index = {}
-            verts = []
-            for e in edges:
-                for v in e.verts:
-                    if v.index not in index:
-                        index[v.index] = len(verts)
-                        verts.append(v.co.copy())
-            me = bpy.data.meshes.new(src.name + "_curve")
-            me.from_pydata(verts, [(index[e.verts[0].index], index[e.verts[1].index]) for e in edges], [])
-            obj = bpy.data.objects.new(src.name + "_Curve", me)
-            obj.matrix_world = src.matrix_world.copy()
+            cu = _chains_to_curve(src.name + "_curve", chains, co)
+            cu.bevel_depth = self.depth
+            obj = bpy.data.objects.new(src.name + "_Curve", cu)
             for coll in src.users_collection:
                 coll.objects.link(obj)
+            # same parent as the mesh (bone parents too), and the same place in the world
+            if src.parent is not None:
+                obj.parent = src.parent
+                obj.parent_type = src.parent_type
+                if src.parent_type == 'BONE':
+                    obj.parent_bone = src.parent_bone
+                obj.matrix_parent_inverse = src.matrix_parent_inverse.copy()
+                obj.matrix_basis = src.matrix_basis.copy()
+            else:
+                obj.matrix_world = src.matrix_world.copy()
             made.append(obj)
         if not made:
             self.report({'WARNING'}, "Select some edges first")
             return {'CANCELLED'}
 
-        active = context.view_layer.objects.active
-        was_selected = [o for o in context.selected_objects]
-        bpy.ops.object.mode_set(mode='OBJECT')
-        # convert works on the real selection (Blender 4.2 ignores an overridden one)
-        for o in context.selected_objects:
-            o.select_set(False)
-        for obj in made:
-            obj.select_set(True)
-        context.view_layer.objects.active = made[0]
-        bpy.ops.object.convert(target='CURVE')
-        for obj in made:
-            if obj.type == 'CURVE':
-                obj.data.bevel_depth = self.depth
-                obj.data.dimensions = '3D'
-        if self.stay_in_edit:
+        if not self.stay_in_edit:
+            bpy.ops.object.mode_set(mode='OBJECT')
+            for o in context.selected_objects:
+                o.select_set(False)
             for obj in made:
-                obj.select_set(False)
-            for o in was_selected:
-                o.select_set(True)
-            context.view_layer.objects.active = active
-            bpy.ops.object.mode_set(mode='EDIT')
+                obj.select_set(True)
+            context.view_layer.objects.active = made[0]
         self.report({'INFO'}, f"Made {len(made)} curve{'s' if len(made) > 1 else ''}")
         return {'FINISHED'}
 
