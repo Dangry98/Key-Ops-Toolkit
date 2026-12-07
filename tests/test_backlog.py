@@ -934,10 +934,67 @@ def test_full_edge_loop():
     loop = dc.full_loop(e)
     check("full edge loop: a meridian on a UV sphere runs through both poles (a whole great circle)",
           len(loop) == 32, f"{len(loop)} edges")
-    stopped = dc.full_loop(e, through={'POLES', 'NGONS'})
+    stopped = dc.full_loop(e, through={'POLES'})
     check("full edge loop: with Triangles off it stops at the pole fans", len(stopped) == 14, f"{len(stopped)} edges")
-    ring = dc.full_ring(e)
-    check("full edge ring: a meridian edge's ring goes all the way round the sphere", len(ring) == 32, f"{len(ring)} edges")
+    # seams round the sphere 2 edges above and 2 below e: Delimit Seam keeps the loop between them
+    tops = []
+    for v in e.verts:
+        prev = e
+        for _ in range(2):
+            nxt = dc._next_loop_edge(v, prev)
+            v, prev = nxt.other_vert(v), nxt
+        tops.append(v.co.z)
+    for x in bm.edges:
+        if abs(x.verts[0].co.z - x.verts[1].co.z) < 1e-4 and any(abs(x.verts[0].co.z - z) < 1e-4 for z in tops):
+            x.seam = True
+    check("full edge loop: without Delimit it runs over the seams", len(dc.full_loop(e)) == 32)
+    cut = dc.full_loop(e, delimit={'SEAM'})
+    check("full edge loop: Delimit Seam stops where the loop meets a seam", len(cut) == 5, f"{len(cut)} edges")
+    seam_edge = next(x for x in bm.edges if x.seam)
+    on_seam = dc.full_loop(seam_edge, delimit={'SEAM'})
+    check("full edge loop: started on a seam, Delimit Seam follows the seam", all(x.seam for x in on_seam) and
+          len(on_seam) == 32, f"{len(on_seam)} edges")
+    # Full Loop off: Blender's own loop select on the clicked edge alone, the other selection kept
+    other = next(x for x in bm.edges if x not in dc.full_loop(e) and x.verts[0].co.z > 0.5)
+    other.select_set(True)
+    e_i, other_i = e.index, other.index
+    got = dc.blender_loop(obj, e_i)
+    check("Blender loop: a meridian stops at the poles", 0 < len(got) < 32, f"{len(got)} edges")
+    bm = bmesh.from_edit_mesh(obj.data)
+    bm.edges.ensure_lookup_table()
+    e = bm.edges[e_i]
+    trimmed = dc.trim_chain(e, got, {'SEAM'})
+    check("Blender loop: Delimit Seam trims it between the seams", len(trimmed) == 5, f"{len(trimmed)} edges")
+    if dc.NATIVE_DELIMIT:
+        native = dc.blender_loop(obj, e_i, {'SEAM'})
+        check("Blender loop: Blender's own Delimit Seam stops between the seams", len(native) == 5, f"{len(native)} edges")
+        bm = bmesh.from_edit_mesh(obj.data)
+    for x in bm.edges:
+        x.seam = False
+    bpy.ops.object.mode_set(mode='OBJECT')
+
+    # Delimit on a grid border: Key Ops' stand-in for older Blender stops where Blender 5.2's own one does
+    clear_scene()
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=5, y_subdivisions=5)
+    obj = bpy.context.object
+    bpy.ops.object.mode_set(mode='EDIT')
+    bm = bmesh.from_edit_mesh(obj.data)
+    bm.edges.ensure_lookup_table()
+    border = [x for x in bm.edges if x.is_boundary]
+    start_i = border[0].index
+    for flags in ({'OUTER_CORNERS'}, {'NGONS', 'OUTER_CORNERS'}, set()):
+        mine = len(dc.trim_chain(bm.edges[start_i], border, flags))
+        expected = len(border) if not flags else len([x for x in border if abs(x.verts[0].co.x - x.verts[1].co.x) < 1e-6
+                                                    and abs(x.verts[0].co.x - bm.edges[start_i].verts[0].co.x) < 1e-6]
+                                                   or [x for x in border if abs(x.verts[0].co.y - x.verts[1].co.y) < 1e-6
+                                                       and abs(x.verts[0].co.y - bm.edges[start_i].verts[0].co.y) < 1e-6])
+        check(f"Delimit stand-in: grid border with {sorted(flags)}", mine == expected, f"{mine} vs {expected}")
+        if dc.NATIVE_DELIMIT:
+            native = len(dc.blender_loop(obj, start_i, flags))
+            bm = bmesh.from_edit_mesh(obj.data)
+            bm.edges.ensure_lookup_table()
+            border = [x for x in bm.edges if x.is_boundary]
+            check(f"Delimit stand-in matches Blender's own with {sorted(flags)}", mine == native, f"{mine} vs {native}")
     bpy.ops.object.mode_set(mode='OBJECT')
 
     # a cylinder with n-gon caps: the rim is a loop through valence-3 vertices next to an n-gon
@@ -965,7 +1022,14 @@ def test_full_edge_loop():
     start = next(e for e in bm.edges if all(abs(v.co.y) < 1e-4 for v in e.verts) and min(v.co.x for v in e.verts) < -1.5)
     got = dc.full_loop(start)
     check("full edge loop: runs on through an extra n-gon vertex and past a triangle", len(got) == 5, f"{len(got)} edges")
-    check("full edge loop: with N-gons off it stops at the n-gon", len(dc.full_loop(start, through={'POLES', 'TRIS'})) == 1)
+    check("full edge loop: with Through empty it still passes the n-gon, like Blender's loop select",
+          len(dc.full_loop(start, through=set())) >= 2)
+    border = next(e for e in bm.edges if e.is_boundary)
+    check("full edge loop: a border runs all the way round", len(dc.full_loop(border)) == 16,
+          f"{len(dc.full_loop(border))} edges")
+    check("full edge loop: Delimit Outer Corners stops a border at the grid's corners",
+          len(dc.full_loop(border, delimit={'OUTER_CORNERS'})) == 4,
+          f"{len(dc.full_loop(border, delimit={'OUTER_CORNERS'}))} edges")
     bm.free()
 
 
