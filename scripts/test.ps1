@@ -113,7 +113,7 @@ if ($Gui) {
   foreach ($gt in (Get-ChildItem (Join-Path $repo "tests") -Filter "gui_*.py" | Sort-Object Name)) {
     $t = "tests/" + $gt.Name
     $log = Join-Path $work ($gt.Name + ".log")
-    $code = Invoke-Blender @("--factory-startup", "--enable-event-simulate", "--python", (Join-Path $repo $t)) $log
+    $code = Invoke-Blender @("--no-window-focus", "--factory-startup", "--enable-event-simulate", "--python", (Join-Path $repo $t)) $log
     $lines = Get-Content $log
     $pass = @($lines | Where-Object { $_ -match '^PASS ' }).Count
     $fail = @($lines | Where-Object { $_ -match '^FAIL ' }).Count
