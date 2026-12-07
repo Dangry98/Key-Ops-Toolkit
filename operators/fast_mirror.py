@@ -1146,139 +1146,132 @@ class FastMirrorGizmoGroup(bpy.types.GizmoGroup):
         gizmo.alpha = 0.9
 
     @staticmethod
-    def _solve_world_distance_for_screen_target(region, rv3d, center_world, direction_world, start_distance, target_screen_distance):
-        center_2d = view3d_utils.location_3d_to_region_2d(region, rv3d, center_world)
-        if center_2d is None:
-            return start_distance
+    def _in_front_of_view(context, rv3d, point):
+        """The point, moved forward along the view axis if it is behind (or almost at) the perspective eye.
 
-        def screen_distance(world_distance):
-            point = center_world + direction_world * world_distance
-            point_2d = view3d_utils.location_3d_to_region_2d(region, rv3d, point)
-            if point_2d is None:
-                return None
-            return (point_2d - center_2d).length
+        Keeps every projection and unprojection valid, so the blocks never land behind the camera, where they
+        used to vanish or fly across the screen when zooming in close.
+        """
+        if not rv3d.is_perspective:
+            return point
+        view_point = rv3d.view_matrix @ point
+        clip_start = getattr(context.space_data, "clip_start", 0.01)
+        min_depth = max(clip_start * 4.0, 1e-4)
+        if -view_point.z >= min_depth:
+            return point
+        view_point.z = -min_depth
+        return rv3d.view_matrix.inverted() @ view_point
 
-        low = 0.0
-        high = max(start_distance, 0.01)
+    @staticmethod
+    def _to_region_2d(region, rv3d, point):
+        """Region pixel position of a point that is in front of the view (see _in_front_of_view)."""
+        clip = rv3d.perspective_matrix @ point.to_4d()
+        w = clip.w if abs(clip.w) > 1e-12 else 1e-12
+        return Vector(((clip.x / w + 1.0) * 0.5 * region.width, (clip.y / w + 1.0) * 0.5 * region.height))
 
-        high_distance = screen_distance(high)
-        for _ in range(14):
-            if high_distance is None or high_distance >= target_screen_distance:
-                break
-            high *= 1.8
-            high_distance = screen_distance(high)
+    @staticmethod
+    def _from_region_2d(region, rv3d, coord, depth_point):
+        """World point under a region pixel, at the view depth of depth_point (exact inverse of _to_region_2d).
 
-        if high_distance is None:
-            return low
+        Not view3d_utils.region_2d_to_location_3d: in orthographic views that one is off by however far
+        depth_point is from the middle of the screen, which pushed blocks past the viewport edge.
+        """
+        persmat = rv3d.perspective_matrix
+        clip = persmat @ depth_point.to_4d()
+        w = clip.w if abs(clip.w) > 1e-12 else 1e-12
+        ndc = Vector((2.0 * coord.x / region.width - 1.0, 2.0 * coord.y / region.height - 1.0, clip.z / w, 1.0))
+        world = persmat.inverted_safe() @ ndc
+        return world.xyz / (world.w if abs(world.w) > 1e-12 else 1e-12)
 
-        for _ in range(18):
-            mid = (low + high) * 0.5
-            mid_distance = screen_distance(mid)
-            if mid_distance is None:
-                high = mid
+    @staticmethod
+    def _visible_rect(context, region):
+        """(min_x, max_x, min_y, max_y) of the viewport part not covered by overlapping headers, toolbar or
+        sidebar, shrunk by GIZMO_EDGE_PX, in region pixels."""
+        left, right, bottom, top = 0.0, float(region.width), 0.0, float(region.height)
+        area = context.area
+        for other in (area.regions if area is not None else ()):
+            if other == region or other.width <= 1 or other.height <= 1:
                 continue
-            if mid_distance < target_screen_distance:
-                low = mid
-            else:
-                high = mid
-
-        return (low + high) * 0.5
-
-    @staticmethod
-    def _max_distance_to_viewport_edge(center_2d, direction_2d, region, padding=20.0):
-        if direction_2d.length_squared <= 1e-12:
-            return None
-
-        direction = direction_2d.normalized()
-        max_distances = []
-
-        min_x, max_x = padding, max(padding, region.width - padding)
-        min_y, max_y = padding, max(padding, region.height - padding)
-
-        if direction.x > 1e-8:
-            max_distances.append((max_x - center_2d.x) / direction.x)
-        elif direction.x < -1e-8:
-            max_distances.append((min_x - center_2d.x) / direction.x)
-
-        if direction.y > 1e-8:
-            max_distances.append((max_y - center_2d.y) / direction.y)
-        elif direction.y < -1e-8:
-            max_distances.append((min_y - center_2d.y) / direction.y)
-
-        max_distances = [distance for distance in max_distances if distance > 0.0]
-        if not max_distances:
-            return None
-        return min(max_distances)
-
-    @staticmethod
-    def _smoothstep01(value):
-        value = max(0.0, min(1.0, value))
-        return value * value * value * (value * (value * 6.0 - 15.0) + 10.0)
-
-    @staticmethod
-    def _compute_object_screen_radius(region, rv3d, matrix_world, center_local, corners_local):
-        center_world = matrix_world @ center_local
-        center_2d = view3d_utils.location_3d_to_region_2d(region, rv3d, center_world)
-        if center_2d is None:
-            return None
-
-        radius = 0.0
-        any_projected = False
-        for corner_local in corners_local:
-            corner_world = matrix_world @ corner_local
-            corner_2d = view3d_utils.location_3d_to_region_2d(region, rv3d, corner_world)
-            if corner_2d is None:
+            # only regions drawn on top of the viewport (region overlap) take space away from it
+            if not (region.x <= other.x < region.x + region.width and region.y <= other.y < region.y + region.height):
                 continue
-            any_projected = True
-            radius = max(radius, (corner_2d - center_2d).length)
+            if other.type in {'HEADER', 'TOOL_HEADER'}:
+                if other.y - region.y + other.height * 0.5 > region.height * 0.5:
+                    top = min(top, float(other.y - region.y))
+                else:
+                    bottom = max(bottom, float(other.y - region.y + other.height))
+            elif other.type == 'TOOLS':
+                left = max(left, float(other.x - region.x + other.width))
+            elif other.type == 'UI':
+                right = min(right, float(other.x - region.x))
+        min_x, max_x = left + GIZMO_EDGE_PX, max(left + GIZMO_EDGE_PX, right - GIZMO_EDGE_PX)
+        min_y, max_y = bottom + GIZMO_EDGE_PX, max(bottom + GIZMO_EDGE_PX, top - GIZMO_EDGE_PX)
+        return min_x, max_x, min_y, max_y
 
-        return radius if any_projected else None
+    @staticmethod
+    def _pull_inside_viewport(center_2d, target_2d, rect):
+        """Keep a block on screen. Pulled back toward the object along its own axis when the object is on screen,
+        so it keeps pointing the right way; pushed onto the nearest edge otherwise."""
+        min_x, max_x, min_y, max_y = rect
 
-    def _compute_gizmo_position(self, context, matrix_world, center, axis_index, keep_negative, placement_extent, zoom_blend):
+        def inside(p):
+            return min_x <= p.x <= max_x and min_y <= p.y <= max_y
+
+        if inside(target_2d):
+            return target_2d
+        offset = target_2d - center_2d
+        if inside(center_2d) and offset.length_squared > 1e-12:
+            # largest fraction of the offset that stays inside the padded viewport
+            fraction = 1.0
+            for value, origin, low, high in ((offset.x, center_2d.x, min_x, max_x), (offset.y, center_2d.y, min_y, max_y)):
+                if value > 1e-9:
+                    fraction = min(fraction, (high - origin) / value)
+                elif value < -1e-9:
+                    fraction = min(fraction, (low - origin) / value)
+            return center_2d + offset * max(0.0, fraction)
+        return Vector((min(max(target_2d.x, min_x), max_x), min(max(target_2d.y, min_y), max_y)))
+
+    def _compute_gizmo_position(self, context, matrix_world, center, axis_index, keep_negative, placement_extent):
+        """World position of one block, worked out on screen so zooming never changes how it looks.
+
+        The block sits a fixed number of pixels outside the object's bounding box along the projected axis, is
+        kept inside the viewport, and is placed at the depth of the object's center. Its size comes from the
+        gizmo's own draw scale (constant pixels, like Blender's gizmos).
+        """
         region = context.region
         rv3d = context.region_data
 
         local_pos = center.copy()
         local_pos[axis_index] = center[axis_index] + ((-placement_extent) if keep_negative else placement_extent)
-
-        if region is None or rv3d is None:
-            return matrix_world @ local_pos
-
         center_world = matrix_world @ center
         face_world = matrix_world @ local_pos
 
-        # Use direct center->face direction for placement to avoid extra rotation compensation.
-        direction_world = face_world - center_world
-        if direction_world.length_squared <= 1e-12:
-            return face_world
-        direction_world.normalize()
-
-        center_2d = view3d_utils.location_3d_to_region_2d(region, rv3d, center_world)
-        face_2d = view3d_utils.location_3d_to_region_2d(region, rv3d, face_world)
-        if center_2d is None or face_2d is None:
+        if region is None or rv3d is None or region.width <= 0 or region.height <= 0:
             return face_world
 
-        # A fixed number of pixels beyond the bounding box, whatever the zoom: the blocks sit just outside
-        # the object and keep their place on screen (no blending between zoom levels, which made them jump).
-        base_screen_distance = (face_2d - center_2d).length
+        center_safe = self._in_front_of_view(context, rv3d, center_world)
+        center_2d = self._to_region_2d(region, rv3d, center_safe)
+        face_2d = self._to_region_2d(region, rv3d, self._in_front_of_view(context, rv3d, face_world))
+
+        offset_2d = face_2d - center_2d
+        base_screen_distance = offset_2d.length
+        if base_screen_distance < 1e-3:
+            # axis points straight at the view (or the object is flat along it): use the direction of a tiny step
+            direction_world = (face_world - center_world)
+            if direction_world.length_squared <= 1e-12:
+                direction_world = matrix_world.to_3x3() @ Vector([1.0 if i == axis_index else 0.0 for i in range(3)])
+                if keep_negative:
+                    direction_world.negate()
+            step = self._in_front_of_view(context, rv3d, center_safe + direction_world.normalized() * 1e-3)
+            offset_2d = self._to_region_2d(region, rv3d, step) - center_2d
+            if offset_2d.length_squared <= 1e-12:
+                offset_2d = Vector((0.0, -1.0 if keep_negative else 1.0))
+
         target_screen_distance = max(base_screen_distance + GIZMO_GAP_PX, GIZMO_MIN_PX)
+        target_2d = center_2d + offset_2d.normalized() * target_screen_distance
+        target_2d = self._pull_inside_viewport(center_2d, target_2d, self._visible_rect(context, region))
 
-        # only when that would leave the viewport, pull it in to the edge
-        max_viewport_distance = self._max_distance_to_viewport_edge(center_2d, face_2d - center_2d, region,
-                                                                    padding=GIZMO_EDGE_PX)
-        if max_viewport_distance is not None and target_screen_distance > max_viewport_distance:
-            target_screen_distance = max(max_viewport_distance, GIZMO_MIN_PX)
-
-        start_distance = max(0.0, (face_world - center_world).dot(direction_world))
-        solved_world_distance = self._solve_world_distance_for_screen_target(
-            region,
-            rv3d,
-            center_world,
-            direction_world,
-            start_distance,
-            target_screen_distance,
-        )
-        return center_world + direction_world * solved_world_distance
+        return self._from_region_2d(region, rv3d, target_2d, center_safe)
 
     def setup(self, context):
         self.arrows = []
@@ -1321,8 +1314,6 @@ class FastMirrorGizmoGroup(bpy.types.GizmoGroup):
         active_arrows.clear()
         active_arrows.extend(self.arrows)
 
-        zoom_blend = 0.0  # kept for the signature; placement is a fixed screen offset now
-
         for gizmo, axis_index, keep_negative in self.arrows:
             self._apply_axis_color(gizmo, AXES[axis_index], keep_negative)
 
@@ -1337,7 +1328,6 @@ class FastMirrorGizmoGroup(bpy.types.GizmoGroup):
                 axis_index,
                 keep_negative,
                 placement_extent,
-                zoom_blend,
             )
             gizmo.matrix_basis = Matrix.Translation(position) @ direction.to_track_quat('Z', 'Y').to_matrix().to_4x4()
             gizmo.stem_target = matrix_world @ center

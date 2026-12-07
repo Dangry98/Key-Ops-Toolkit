@@ -43,6 +43,9 @@ _running_op = None  # the FastBevel instance whose keymap is drawn in the status
 
 from ..utils.utilities import safe_icon as _valid_icon  # noqa: E402
 
+# Curves, surfaces and text take this modifier on their generated mesh, like in Blender's Add Modifier menu
+BEVEL_OBJECT_TYPES = {'MESH', 'CURVE', 'SURFACE', 'FONT'}
+
 
 def _shade_smooth(obj):
     """Hardened normals only show on smooth faces: shade a fully flat mesh smooth by angle (edges sharper than
@@ -237,7 +240,7 @@ class FastBevel(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return any(o.type == 'MESH' for o in context.selected_objects)
+        return any(o.type in BEVEL_OBJECT_TYPES for o in context.selected_objects)
 
     # ------------------------------------------------------------------ setup
 
@@ -252,7 +255,7 @@ class FastBevel(bpy.types.Operator):
         if self.edit_mode:
             self.objects = [o for o in context.objects_in_mode if o.type == 'MESH']
         else:
-            self.objects = [o for o in context.selected_objects if o.type == 'MESH']
+            self.objects = [o for o in context.selected_objects if o.type in BEVEL_OBJECT_TYPES]
         if not self.objects:
             self.report({'WARNING'}, "Select at least one mesh object")
             return {'CANCELLED'}

@@ -16,6 +16,29 @@ boolean_objects = set()
 start_active_obj_booleon_scroll = None
 boolean_index = 0
 previus_bool_visibility = {}
+# Names of the objects above. Undo during Boolean Scroll replaces every object, so the stored references
+# go stale ("StructRNA of type Object has been removed"); each modal step looks them up again by name.
+_scroll_names = (None, [], {})
+
+
+def _remember_scroll_objects():
+    global _scroll_names
+    _scroll_names = (start_active_obj_booleon_scroll.name if start_active_obj_booleon_scroll else None,
+                     [obj.name for obj in boolean_objects],
+                     {obj.name: hidden for obj, hidden in previus_bool_visibility.items()})
+
+
+def _refresh_scroll_objects():
+    """Look the scroll's objects up again by name. False when the object being scrolled is gone."""
+    global start_active_obj_booleon_scroll, boolean_objects, previus_bool_visibility
+    active_name, names, hidden = _scroll_names
+    objects = bpy.data.objects
+    start_active_obj_booleon_scroll = objects.get(active_name) if active_name else None
+    if start_active_obj_booleon_scroll is None:
+        return False
+    boolean_objects = [objects.get(name) for name in names]  # None keeps the indices of the others
+    previus_bool_visibility = {objects[name]: h for name, h in hidden.items() if name in objects}
+    return any(boolean_objects)
 
 def toggle_visibility(context, new_index, start=False, dont_hide_last=False):
     global boolean_objects, boolean_index, start_active_obj_booleon_scroll
@@ -103,6 +126,10 @@ class BooleanScroll(bpy.types.Operator):
     def modal(self, context, event):
         global start_active_obj_booleon_scroll, boolean_objects, boolean_index, previus_bool_visibility
 
+        if not _refresh_scroll_objects():
+            boolean_scroll_done(context)
+            return {'CANCELLED'}
+
         # Draw shortcuts in status bar
         context.workspace.status_text_set(
             "Scroll up/down : Next/Previous | "
@@ -144,12 +171,14 @@ class BooleanScroll(bpy.types.Operator):
             return {'CANCELLED'}
         
         elif event.type == 'H' and event.value == 'PRESS' and event.alt:
-            force_show_obj(boolean_objects, select=True)
+            force_show_obj([obj for obj in boolean_objects if obj], select=True)
             boolean_scroll_done(context)
             return {'FINISHED'}
         
         elif event.type in {'Q', 'E'} and event.value == 'PRESS':
             active_modifier = start_active_obj_booleon_scroll.modifiers.active
+            if active_modifier is None:
+                return {'RUNNING_MODAL'}
             active_index = start_active_obj_booleon_scroll.modifiers.find(active_modifier.name)
             offset = -1 if event.type == 'Q' else 1
             target_index = active_index + offset
@@ -171,6 +200,7 @@ class BooleanScroll(bpy.types.Operator):
         boolean_objects = [mod.object for mod in context.active_object.modifiers if mod.type == 'BOOLEAN' and mod.object]
         # save the current state of the boolean objects
         previus_bool_visibility = {obj: obj.hide_get() for obj in boolean_objects}
+        _remember_scroll_objects()
         
         cutters_collection = bpy.data.collections.get("Cutters")
         if cutters_collection:
@@ -190,6 +220,24 @@ class BooleanScroll(bpy.types.Operator):
 
             return {'RUNNING_MODAL'}
         return {'CANCELLED'}
+
+# The object types Blender lets each modifier go on (its own Add Modifier menu follows the same rule).
+# Curves, surfaces and text get the modifiers that work on their generated mesh; lattices only the
+# deform ones that move points.
+MESH_LIKE_TYPES = {'MESH', 'CURVE', 'SURFACE', 'FONT'}
+MODIFIER_OBJECT_TYPES = {
+    'TRIANGULATE': MESH_LIKE_TYPES,
+    'WELD': MESH_LIKE_TYPES,
+    'WEIGHTED_NORMAL': {'MESH'},
+    'LATTICE': MESH_LIKE_TYPES | {'LATTICE'},
+    'SHRINKWRAP': MESH_LIKE_TYPES | {'LATTICE'},
+}
+
+
+def objects_for_modifier(objects, modifier_type):
+    supported = MODIFIER_OBJECT_TYPES.get(modifier_type, {'MESH'})
+    return [o for o in objects if o.type in supported]
+
 
 booleon_descriptions = {
     'UNION': "Union",
@@ -509,7 +557,7 @@ class AddModifier(bpy.types.Operator):
     def execute(self, context):
         if self.type == 'TRIANGULATE':
             #sort triabgelate before mirror modifier? For better baking?
-            for obj in [o for o in context.selected_objects if o.type == 'MESH']:
+            for obj in objects_for_modifier(context.selected_objects, 'TRIANGULATE'):
                 mod = obj.modifiers.new(type='TRIANGULATE', name='Triangulate')
                 mod.quad_method = self.quad_method
                 mod.min_vertices = self.minimum_vertices
@@ -529,7 +577,7 @@ class AddModifier(bpy.types.Operator):
                 mod.show_in_editmode = True
                 
         if self.type == 'WEIGHTED_NORMAL':
-            for obj in [o for o in context.selected_objects if o.type == 'MESH']:
+            for obj in objects_for_modifier(context.selected_objects, 'WEIGHTED_NORMAL'):
                 mod = obj.modifiers.new(type='WEIGHTED_NORMAL', name='Weighted Normal')
                 mod.keep_sharp = self.keep_sharp
                 if obj.modifiers:
@@ -541,14 +589,15 @@ class AddModifier(bpy.types.Operator):
                             obj.modifiers.move(active_index, len(obj.modifiers) - 1)
 
         if self.type == 'WELD':
-            for obj in [o for o in context.selected_objects if o.type == 'MESH']:
+            for obj in objects_for_modifier(context.selected_objects, 'WELD'):
                     weld_modifier = obj.modifiers.new(name="Weld", type='WELD')
                     weld_modifier.mode = self.merge_mode
                     weld_modifier.merge_threshold = self.merge_threshold
 
         if self.type == 'SHRINKWRAP':
             #selected juts 1 mesh object
-            selected = [o for o in context.selected_objects if o.type == 'MESH']
+            # any supported object can be wrapped; the target (active object) must be a mesh
+            selected = objects_for_modifier(context.selected_objects, 'SHRINKWRAP')
             if len(selected) == 1:
                 mod = selected[0].modifiers.new(type='SHRINKWRAP', name='Shrinkwrap')
                 mod.wrap_method = self.shrink_mode

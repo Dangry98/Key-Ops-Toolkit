@@ -13,6 +13,9 @@ _running_op = None  # the FastArray instance whose keymap is drawn in the status
 
 from ..utils.utilities import safe_icon as _valid_icon  # noqa: E402
 
+# Curves, surfaces and text take this modifier on their generated mesh, like in Blender's Add Modifier menu
+ARRAY_OBJECT_TYPES = {'MESH', 'CURVE', 'SURFACE', 'FONT'}
+
 
 def _draw_status(header, context):
     layout = header.layout
@@ -60,7 +63,7 @@ class FastArray(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return any(o.type == 'MESH' for o in context.selected_objects)
+        return any(o.type in ARRAY_OBJECT_TYPES for o in context.selected_objects)
 
     # ------------------------------------------------------------------ setup
 
@@ -71,7 +74,7 @@ class FastArray(bpy.types.Operator):
             self.report({'WARNING'}, "Active space must be a 3D Viewport")
             return {'CANCELLED'}
 
-        self.objects = [o for o in context.selected_objects if o.type == 'MESH']
+        self.objects = [o for o in context.selected_objects if o.type in ARRAY_OBJECT_TYPES]
         if not self.objects:
             self.report({'WARNING'}, "Select at least one mesh object")
             return {'CANCELLED'}
