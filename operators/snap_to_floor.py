@@ -43,10 +43,9 @@ class SnapToFloor(bpy.types.Operator):
         if event.alt:
             ev.append("Alt")
 
-        if "Alt" in ev:
-            self.individual = True
-        else:
-            self.individual = False
+        # Alt+click on a button means "individual". The Alt+3 hotkey also holds
+        # Alt, so only a mouse click counts; the hotkey snaps the selection as one.
+        self.individual = "Alt" in ev and event.type in {'LEFTMOUSE', 'RIGHTMOUSE', 'MIDDLEMOUSE'}
 
         return self.execute(context)
 
