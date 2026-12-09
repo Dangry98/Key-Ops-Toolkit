@@ -58,7 +58,7 @@ def run():
     bpy.ops.mesh.primitive_plane_add(size=4, rotation=(math.radians(30), 0, 0))
     plane = bpy.context.active_object
     ctx = bpy.context
-    settings = ctx.scene.keyops_decal
+    settings = ctx.scene.keyops.decal
     settings.size = 0.5
     settings.offset = 0.01
 
@@ -184,7 +184,7 @@ def run():
     check("conform off: one quad, no modifier",
           decal.modifiers.get(D.CONFORM_MOD) is None and len(decal.data.vertices) == 4)
 
-    check("decal settings exist on new scenes", hasattr(bpy.data.scenes.new("s2"), "keyops_decal"))
+    check("decal settings exist on new scenes", hasattr(bpy.data.scenes.new("s2").keyops, "decal"))
 
     p.enable_decal_tool = False
     p.experimental = False

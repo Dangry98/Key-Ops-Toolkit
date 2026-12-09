@@ -12,6 +12,7 @@ import time
 
 import bmesh
 import bpy.types
+from ..properties import KeyOpsWindowProperties
 
 from ..utils.pref_utils import feature_on
 from . import atri_overlay as O
@@ -76,15 +77,15 @@ def _value(context, kind, assign):
     if kind == "BOOL":
         return assign
     if kind == "INT":
-        return wm.integer_value if assign else 0
+        return wm.keyops.integer_value if assign else 0
     if kind == "FLOAT":
-        return wm.float_value if assign else 0.0
+        return wm.keyops.float_value if assign else 0.0
     if kind == "COLOR":
-        return tuple(wm.float_color_value) if assign else (0.0, 0.0, 0.0, 0.0)
+        return tuple(wm.keyops.float_color_value) if assign else (0.0, 0.0, 0.0, 0.0)
     if kind == "VECTOR":
-        return tuple(wm.keyops_vector_value) if assign else (0.0, 0.0, 0.0)
+        return tuple(wm.keyops.keyops_vector_value) if assign else (0.0, 0.0, 0.0)
     if kind == "VECTOR2":
-        return tuple(wm.keyops_vector_value)[:2] if assign else (0.0, 0.0)
+        return tuple(wm.keyops.keyops_vector_value)[:2] if assign else (0.0, 0.0)
     return None
 
 
@@ -244,7 +245,7 @@ _spec_now = {"key": None}
 
 def _define_value_props(spec=None):
     """(Re)define the value fields; with spec, using a Geometry Nodes input's min, max and subtype."""
-    wm = bpy.types.WindowManager
+    wm_type = KeyOpsWindowProperties
     spec = spec or {}
     lo, hi, sub = spec.get("min"), spec.get("max"), spec.get("subtype", 'NONE')
     sock = spec.get("socket", "")
@@ -265,13 +266,13 @@ def _define_value_props(spec=None):
 
     fkw = lim({"name": spec.get("name", "Float Value"), "default": 1.0, "update": _live_update}) \
         if sock == "NodeSocketFloat" else {"name": "Float Value", "default": 1.0, "update": _live_update}
-    wm.float_value = make(bpy.props.FloatProperty, fkw, sub if sock == "NodeSocketFloat" else 'NONE')
+    wm_type.float_value = make(bpy.props.FloatProperty, fkw, sub if sock == "NodeSocketFloat" else 'NONE')
     ikw = lim({"name": spec.get("name", "Integer Value"), "default": 0, "update": _live_update}, True) \
         if sock == "NodeSocketInt" else {"name": "Integer Value", "default": 0, "update": _live_update}
-    wm.integer_value = make(bpy.props.IntProperty, ikw, sub if sock == "NodeSocketInt" else 'NONE')
+    wm_type.integer_value = make(bpy.props.IntProperty, ikw, sub if sock == "NodeSocketInt" else 'NONE')
     vkw = lim({"name": spec.get("name", "Vector Value"), "size": 3, "default": (0.0, 0.0, 0.0), "update": _live_update}) \
         if sock == "NodeSocketVector" else {"name": "Vector Value", "size": 3, "default": (0.0, 0.0, 0.0), "update": _live_update}
-    wm.keyops_vector_value = make(bpy.props.FloatVectorProperty, vkw, sub if sock == "NodeSocketVector" else 'NONE')
+    wm_type.keyops_vector_value = make(bpy.props.FloatVectorProperty, vkw, sub if sock == "NodeSocketVector" else 'NONE')
 
 
 def _spec_key(spec):
@@ -281,14 +282,14 @@ def _spec_key(spec):
 def _apply_spec(spec):
     """Timer: redefine the fields for a new Geometry Nodes input, keeping (clamped) values, without assigning."""
     wm = bpy.context.window_manager
-    keep = {p: (tuple(getattr(wm, p)) if p in ("float_color_value", "keyops_vector_value") else getattr(wm, p))
+    keep = {p: (tuple(getattr(wm.keyops, p)) if p in ("float_color_value", "keyops_vector_value") else getattr(wm.keyops, p))
             for p in ("float_value", "integer_value", "keyops_vector_value")}
     _define_value_props(spec)
     _quiet["on"] = True
     try:
         for p, v in keep.items():
             try:
-                setattr(wm, p, v)  # a property's own min / max clamp the old value
+                setattr(wm.keyops, p, v)  # a property's own min / max clamp the old value
             except (TypeError, ValueError, OverflowError):
                 pass
     finally:
@@ -329,7 +330,7 @@ def _set_field(kind, value):
     if time.monotonic() - _edited["t"] < EDIT_HOLD:
         return None
     wm = bpy.context.window_manager
-    cur = getattr(wm, VALUE_PROPS[kind])
+    cur = getattr(wm.keyops, VALUE_PROPS[kind])
     new = [float(x) for x in (value if hasattr(value, "__len__") else (value,))]
     old = list(cur) if hasattr(cur, "__len__") else [float(cur)]
     tol = 0.5 / 255 + 1e-6 if kind == "COLOR" else 1e-6
@@ -338,13 +339,13 @@ def _set_field(kind, value):
     _quiet["on"] = True
     try:
         if kind in ("INT", "FLOAT"):
-            setattr(wm, VALUE_PROPS[kind], (int if kind == "INT" else float)(value))
+            setattr(wm.keyops, VALUE_PROPS[kind], (int if kind == "INT" else float)(value))
         elif kind == "VECTOR2":
-            cur = list(wm.keyops_vector_value)
+            cur = list(wm.keyops.keyops_vector_value)
             cur[:2] = [float(x) for x in value[:2]]
-            wm.keyops_vector_value = cur
+            wm.keyops.keyops_vector_value = cur
         else:
-            setattr(wm, VALUE_PROPS[kind], [float(x) for x in value])
+            setattr(wm.keyops, VALUE_PROPS[kind], [float(x) for x in value])
     except (TypeError, ValueError, OverflowError):
         pass
     finally:
@@ -355,13 +356,13 @@ def _set_field(kind, value):
 def _show_toggles(row, wm):
     """Icon toggles: show the attribute in the viewport, and its values as text."""
     sub = row.row(align=True)
-    sub.prop(wm, "keyops_atri_show", text="", icon='HIDE_OFF')
+    sub.prop(wm.keyops, "keyops_atri_show", text="", icon='HIDE_OFF')
     labels = sub.row(align=True)
-    labels.active = wm.keyops_atri_show
-    labels.prop(wm, "keyops_atri_labels", text="", icon='SMALL_CAPS')
+    labels.active = wm.keyops.keyops_atri_show
+    labels.prop(wm.keyops, "keyops_atri_labels", text="", icon='SMALL_CAPS')
     scope = row.row(align=True)  # Selected / All, as icons like Blender's own header toggles
-    scope.active = wm.keyops_atri_show
-    scope.prop(wm, "keyops_atri_scope", expand=True, icon_only=True)
+    scope.active = wm.keyops.keyops_atri_show
+    scope.prop(wm.keyops, "keyops_atri_scope", expand=True, icon_only=True)
 
 
 def draw_custom_button(self, context):
@@ -394,7 +395,7 @@ def draw_custom_button(self, context):
         # Bevel Weight field; changing it assigns it to the selection. The viewport toggles sit beside it.
         _follow_selection(V.snapshot(context), kind)
         row = layout.row()
-        row.prop(wm, VALUE_PROPS[kind], text="Value")
+        row.prop(wm.keyops, VALUE_PROPS[kind], text="Value")
     if attr is not None:
         _show_toggles(row, wm)
 
@@ -463,7 +464,7 @@ def register():
     bpy.utils.register_class(AtriOP)
     O.register()
     bpy.types.DATA_PT_mesh_attributes.append(draw_custom_button)
-    bpy.types.WindowManager.float_color_value = bpy.props.FloatVectorProperty(size=4, subtype="COLOR", name="Float Color Value", default=(1.0, 1.0, 1.0, 1.0), min=0.0, max=1.0, update=_live_update)
+    KeyOpsWindowProperties.float_color_value = bpy.props.FloatVectorProperty(size=4, subtype="COLOR", name="Float Color Value", default=(1.0, 1.0, 1.0, 1.0), min=0.0, max=1.0, update=_live_update)
     _define_value_props()
     _spec_now["key"] = None
     V.register()
@@ -474,7 +475,7 @@ def unregister():
     O.unregister()
     bpy.utils.unregister_class(AtriOP)
     bpy.types.DATA_PT_mesh_attributes.remove(draw_custom_button)
-    del bpy.types.WindowManager.float_value
-    del bpy.types.WindowManager.float_color_value
-    del bpy.types.WindowManager.integer_value
-    del bpy.types.WindowManager.keyops_vector_value
+    del KeyOpsWindowProperties.float_value
+    del KeyOpsWindowProperties.float_color_value
+    del KeyOpsWindowProperties.integer_value
+    del KeyOpsWindowProperties.keyops_vector_value

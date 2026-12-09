@@ -388,7 +388,7 @@ class KeyOpsPreferences(bpy.types.AddonPreferences):
     def draw_card(self, context, layout, f):
         wm = context.window_manager
         enabled = getattr(self, f"enable_{f.id}")
-        is_open = getattr(wm, "keyops_open_feature", "") == f.id
+        is_open = getattr(wm.keyops, "keyops_open_feature", "") == f.id
         keys_on = bool(getattr(self, f"keys_{f.id}", False))
 
         box = layout.box()

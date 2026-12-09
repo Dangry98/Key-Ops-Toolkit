@@ -74,7 +74,7 @@ def run():
         if area.type == 'PROPERTIES':
             area.spaces.active.context = 'DATA'
     wm = bpy.context.window_manager
-    wm.keyops_atri_show = True
+    wm.keyops.keyops_atri_show = True
     yield
     for dt in TYPES:
         for dom in DOMAINS:
@@ -96,7 +96,7 @@ def run():
         bpy.ops.mesh.select_all(action='DESELECT')
         bpy.ops.mesh.select_random(ratio=0.15, seed=3)
     for scope in ('ALL', 'SELECTED'):
-        wm.keyops_atri_scope = scope
+        wm.keyops.keyops_atri_scope = scope
         for _ in range(6):
             for a in win.screen.areas:
                 a.tag_redraw()
@@ -111,7 +111,7 @@ def run():
             shown = int((rgba[:, 3] > 0).sum()) if rgba is not None else -1
             ok = 0 < n_lab <= n_sel < all_labels and shown == n_sel
             print(("PASS" if ok else "FAIL") + f" Show On Selected: only the selected elements' values and colours ({n_lab} labels, {shown} coloured, {n_sel} selected)", flush=True)
-    wm.keyops_atri_scope = 'ALL'
+    wm.keyops.keyops_atri_scope = 'ALL'
     # fast: building the coloured mesh and laying out the labels for a dense mesh
     import time as _time
     data = AO._cache["data"]
@@ -123,9 +123,9 @@ def run():
     with bpy.context.temp_override(**ov()):  # labels of a selection only
         bpy.ops.mesh.select_all(action='SELECT')
     yield
-    wm.keyops_atri_labels = False
+    wm.keyops.keyops_atri_labels = False
     yield
-    wm.keyops_atri_show = False
+    wm.keyops.keyops_atri_show = False
     yield
     print("ALLDONE", flush=True)
     bpy.ops.wm.quit_blender()

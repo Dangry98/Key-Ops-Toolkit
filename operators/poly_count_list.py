@@ -18,8 +18,12 @@ polycount_sorting_ascending = True
 polycount_sorting = 'TRIS'
 ev = []
 total_tris = 0
-latest_updateded_objects_in_depsgrapth = []
+# Counts per object: session_uid of the original object -> (tris, verts, edges, faces, ms). Keyed by session_uid,
+# which is never reused in a session (a freed object's address can be, so objects can't be the keys). Rebuilt on
+# every count with only the objects counted, so it never grows past the scene.
 list_cache = {}
+# session_uids of objects changed since the last count (the depsgraph handler adds to it, a count empties it)
+_dirty = set()
 obj_lookup_cache = {}
 
 def _get_modifier_times(ob_eval, mod): # we should not call it per modifier, but only once per object
@@ -100,8 +104,34 @@ def is_hidden(obj, view_layer=None):
         return True
 
 
+def _counts(obj, depsgraph, show_ms, old, new):
+    """(tris, verts, edges, faces, ms) of obj: from the last count unless it changed since, then counted again.
+    The entry goes into `new`, the cache for the next count."""
+    key = obj.session_uid
+    entry = new.get(key)
+    if entry is not None:  # (an object counted twice in one pass: in the list and in a collection instance)
+        return entry
+    entry = None if key in _dirty else old.get(key)
+    if entry is None:
+        tris = verts = edges = faces = 0
+        ms = 0
+        eval_obj = obj.evaluated_get(depsgraph)
+        mesh = eval_obj.to_mesh()
+        if mesh is not None:
+            tris, verts, edges, faces = len(mesh.loop_triangles), len(mesh.vertices), len(mesh.edges), len(mesh.polygons)
+            if show_ms:
+                for mod in obj.modifiers:
+                    ms += _get_modifier_times(eval_obj, mod)
+                if not ms >= 1e-4 and key in old:
+                    ms = old[key][4]  # no new timing (modifiers not re-run): keep the last one
+            eval_obj.to_mesh_clear()
+        entry = (tris, verts, edges, faces, ms)
+    new[key] = entry
+    return entry
+
+
 def get_poly_count(context, force_update_all=False):
-    global total_tris, latest_updateded_objects_in_depsgrapth, obj_lookup_cache, list_cache
+    global total_tris, obj_lookup_cache, list_cache
     
     obj_lookup_cache = {obj.name: obj for obj in bpy.data.objects}
     
@@ -152,62 +182,28 @@ def get_poly_count(context, force_update_all=False):
     allowed = {'MESH', 'CURVE', 'SURFACE', 'FONT', 'META'}  # objects with geometry to count
     filter_type = [obj for obj in filter_type if obj.type in allowed]
     
+    old, new = list_cache, {}
     for obj in filter_type:
-        tris = 0
-        verts = 0
-        edges = 0
-        faces = 0
-        if obj.name in latest_updateded_objects_in_depsgrapth or obj not in list_cache:
-            ms = 0
-            if obj.type in {'MESH', 'CURVE', 'FONT', 'SURFACE', 'META'}:
-                eval_obj = obj.evaluated_get(depsgraph)
-                mesh = eval_obj.to_mesh()
-                if mesh is not None:
-                    tris = len(mesh.loop_triangles)
-                    verts = len(mesh.vertices)
-                    edges = len(mesh.edges)
-                    faces = len(mesh.polygons)
-
-                    if show_ms:
-                        for mod in obj.modifiers:
-                            ms += _get_modifier_times(eval_obj, mod)
-                        if not ms >= 1e-4:
-                            if obj in list_cache:
-                                tris2, verts2, edges2, faces2, ms = list_cache[obj]
-                    # cached and freed whatever columns are shown (the cache used to fill only with Time on)
-                    list_cache[obj] = (tris, verts, edges, faces, ms)
-                    eval_obj.to_mesh_clear()
-        else:
-            tris, verts, edges, faces, ms = list_cache[obj]
-
+        tris, verts, edges, faces, ms = _counts(obj, depsgraph, show_ms, old, new)
         total_tris += tris
-        polycount.append((obj.name, tris, verts, edges, faces, ms))  # Store directly in polycount list, we should not receate it each time, instead the list_cache should be used everwhere!
-    # print("Time taken to get polycount: {:.4f} ms".format((time.time() - start_time) * 1000))
-
-    latest_updateded_objects_in_depsgrapth = []
+        polycount.append((obj.name, tris, verts, edges, faces, ms))
 
     if show_collection_instances:
         for obj in c.scene.objects:
             if obj.instance_type == 'COLLECTION' and obj.instance_collection:
-                collection_instance_name = obj.name
-                collection_tris, collection_verts, collection_edges, collection_faces = 0, 0, 0, 0
+                collection_tris = collection_verts = collection_edges = collection_faces = 0
+                # all_objects: the objects of its child collections too
+                for ob_col in obj.instance_collection.all_objects:
+                    if ob_col.type in allowed:
+                        tris, verts, edges, faces, _ms = _counts(ob_col, depsgraph, False, old, new)
+                        collection_tris += tris
+                        collection_verts += verts
+                        collection_edges += edges
+                        collection_faces += faces
+                polycount.append((obj.name, collection_tris, collection_verts, collection_edges, collection_faces, 0))  # (no time: same shape as the object rows)
 
-                for ob_col in obj.instance_collection.objects:
-                    if ob_col.type in {'MESH', 'CURVE', 'FONT', 'SURFACE', 'META'}:
-                        eval_obj = ob_col.evaluated_get(depsgraph)
-                        if ob_col.name not in list_cache:
-                            m = eval_obj.to_mesh()
-                            if m is not None:
-                                list_cache[ob_col.name] = (len(m.loop_triangles), len(m.vertices), len(m.edges), len(m.polygons))
-                                eval_obj.to_mesh_clear()
-                        if ob_col.name in list_cache:
-                            tris, verts, edges, faces = list_cache[ob_col.name]
-                            collection_tris += tris
-                            collection_verts += verts
-                            collection_edges += edges
-                            collection_faces += faces
-
-                polycount.append((collection_instance_name, collection_tris, collection_verts, collection_edges, collection_faces))
+    list_cache = new
+    _dirty.clear()
 
     if polycount_sorting == 'NAME':
         name_ascending = not polycount_sorting_ascending
@@ -215,26 +211,51 @@ def get_poly_count(context, force_update_all=False):
     else:
         polycount.sort(key=sortList, reverse=polycount_sorting_ascending)
 
+def _list_shown(wm):
+    """The list is on screen: a Properties editor on the Scene tab, or the Toolkit panel showing it."""
+    if 'POLYCOUNT_LIST' in wm.keyops.toolkit_panel_mode:
+        return True
+    for window in wm.windows:
+        for area in window.screen.areas:
+            if area.type == 'PROPERTIES' and area.spaces.active.context == 'SCENE':
+                return True
+    return False
+
+
 @persistent
 def get_latest_updated_objects_in_depsgraph_poly_count_list(scene, depsgraph):
-    global latest_updateded_objects_in_depsgrapth, list_cache
-    scene_tab_is_open = False
-    
-    for window in bpy.context.window_manager.windows:
-        for area in window.screen.areas:
-            if area.spaces[0].type == 'PROPERTIES' and area.spaces[0].context == 'SCENE':
-                latest_updateded_objects_in_depsgrapth = [update.id.name for update in depsgraph.updates if isinstance(update.id, bpy.types.Object)]
-                scene_tab_is_open = True
-                break
-            
-    if 'POLYCOUNT_LIST' in bpy.context.window_manager.toolkit_panel_mode:
-        latest_updateded_objects_in_depsgrapth = [update.id.name for update in depsgraph.updates if isinstance(update.id, bpy.types.Object)]
-        scene_tab_is_open = True
+    scene_tab_is_open = _list_shown(bpy.context.window_manager)
+    if scene_tab_is_open:
+        # added up until the next count (several updates can come between two redraws)
+        for update in depsgraph.updates:
+            if isinstance(update.id, bpy.types.Object):
+                _dirty.add(getattr(update.id, "original", update.id).session_uid)
 
     if not scene_tab_is_open:
         # reset list_cache, since it will need to be recomputed once the scene tab is opened again
         if list_cache:
             list_cache.clear()
+        # and stop listening until the list is drawn again (not here: Blender is going through the handler list)
+        if not bpy.app.timers.is_registered(_stop_listening):
+            bpy.app.timers.register(_stop_listening, first_interval=0.0)
+
+
+def _listen():
+    """The list is on screen: keep it current. Called from its draw, so the handler only runs while it is shown."""
+    handlers = bpy.app.handlers.depsgraph_update_post
+    handler = get_latest_updated_objects_in_depsgraph_poly_count_list
+    if handler not in handlers and feature_on("polycount_list"):
+        list_cache.clear()  # (changes made while not listening were missed)
+        handlers.append(handler)
+
+
+def _stop_listening():
+    """Timer safe."""
+    handlers = bpy.app.handlers.depsgraph_update_post
+    handler = get_latest_updated_objects_in_depsgraph_poly_count_list
+    if handler in handlers:
+        handlers.remove(handler)
+    return None
 
 class PolyCountList(bpy.types.Operator):
     bl_idname = "keyops.poly_count_list"
@@ -267,6 +288,9 @@ def register():
 
 
 def unregister():
+    if bpy.app.timers.is_registered(_stop_listening):
+        bpy.app.timers.unregister(_stop_listening)
+    _stop_listening()
     bpy.utils.unregister_class(PolyCountList)
 
     bpy.utils.unregister_class(KEYOPS_PT_poly_count_list_scene_panel)
@@ -287,13 +311,13 @@ def unregister():
 
 
 def set_enabled(on):
-    """The list keeps up with edits through a depsgraph handler, only while the feature is on."""
-    handlers = bpy.app.handlers.depsgraph_update_post
-    handler = get_latest_updated_objects_in_depsgraph_poly_count_list
-    if on and handler not in handlers:
-        handlers.append(handler)
-    elif not on and handler in handlers:
-        handlers.remove(handler)
+    """The list keeps up with edits through a depsgraph handler, only while the feature is on and the list is
+    shown (its draw adds the handler, which takes itself out once the list is closed)."""
+    if not on:
+        if bpy.app.timers.is_registered(_stop_listening):
+            bpy.app.timers.unregister(_stop_listening)
+        _stop_listening()
+        list_cache.clear()
 
 ui_updates = 0
 last_draw_time = 0
@@ -305,6 +329,7 @@ def draw_polycount_list_ui(self, context, properteries_panel=False):
 
     layout = self.layout
     global polycount_sorting_ascending, polycount_sorting, polycount, total_tris, ui_updates, last_draw_time, obj_lookup_cache, polycount, ms
+    _listen()
 
     props = context.scene.keyops.polycount_props
     filter_list_show = props.filter_list_show
@@ -780,7 +805,7 @@ class POLYCOUNT_OT_walk(bpy.types.Operator):
         if space.type == 'PROPERTIES':
             return space.context == 'SCENE'
         if space.type == 'VIEW_3D':
-            if region.type != 'UI' or 'POLYCOUNT_LIST' not in getattr(context.window_manager, "toolkit_panel_mode", set()):
+            if region.type != 'UI' or 'POLYCOUNT_LIST' not in getattr(context.window_manager.keyops, "toolkit_panel_mode", set()):
                 return False
             # the Toolkit tab (Blender may not report the tab here: then UNSUPPORTED, or nothing)
             category = getattr(region, "active_panel_category", None)

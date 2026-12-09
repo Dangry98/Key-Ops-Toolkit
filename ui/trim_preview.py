@@ -3,17 +3,20 @@ base color, else its normal map, else a grid) with a box over the part of it the
 sheet the trim uses while tweaking it in the redo panel or the modifier.
 
 Shown for the active Edge Trim modifier object, or the trim just made from the mesh being edited. Drawn with gpu in a
-POST_PIXEL handler that only exists while the preview is on; the UVs are re-read after depsgraph updates.
+POST_PIXEL handler that only exists while the preview is on. That draw handler returns at once when there is no trim
+to preview; the depsgraph handler (re-reads the UVs), the load handler and the redo-panel watcher timer are only added
+once it finds one (_listen) and the watcher takes them all out again as soon as there is none (_stop_listening).
 """
 import math
 from array import array
 
 import blf
 import bpy
+from ..properties import KeyOpsWindowProperties
 import gpu
 from gpu_extras.batch import batch_for_shader
 
-_state = {"handle": None, "target": None, "dirty": True, "busy": False, "shader": None, "huds": {},
+_state = {"handle": None, "listening": False, "target": None, "dirty": True, "busy": False, "shader": None, "huds": {},
           # where the preview is (dragged there, in the region: its sheet's bottom left; None: above the redo panel),
           # its size (dragged with the grip in its top right corner), and its frame as last drawn in each region
           # (for the drag): for this session only
@@ -101,7 +104,10 @@ def _shown_key():
 def target(context):
     """The trim to preview: the active object when it's a Edge Trim modifier, else the one just made from the mesh being
     edited (or the active object)."""
-    obj = context.active_object
+    return _target_for(context.active_object)
+
+
+def _target_for(obj):
     if live_mod(obj) is not None:
         return obj
     name = _state["target"]
@@ -439,6 +445,8 @@ def _draw():
         return
     obj = target(context)
     mod = live_mod(obj)
+    if mod is not None:
+        _listen()  # a trim to preview: follow its changes (and the redo panel) from now on
     if mod is None or not (redo_panel_shows(context) or modifier_tab_shows(context, obj, mod)):
         _state["frames"].pop(region.as_pointer(), None)  # (not shown: its spot takes no clicks)
         return
@@ -576,6 +584,10 @@ def _watch_hud():
     if _state["handle"] is None:
         _state["huds"].clear()
         return None
+    view_layer = bpy.context.view_layer
+    if _target_for(view_layer.objects.active if view_layer else None) is None:
+        _stop_listening(from_watcher=True)  # nothing to preview: the draw handler adds everything back when there is
+        return None
     wm = bpy.context.window_manager
     key = _shown_key()
     if key != _state.get("shown_key"):
@@ -673,36 +685,51 @@ def show(context, on, trim=None):
         _state["target"] = trim.name
     _state["dirty"] = True
     wm = context.window_manager
-    if wm is not None and hasattr(wm, "keyops_trim_preview") and wm.keyops_trim_preview != on:
+    if wm is not None and hasattr(wm.keyops, "keyops_trim_preview") and wm.keyops.keyops_trim_preview != on:
         _state["busy"] = True  # the toggle's update calls show() again: skip that
-        wm.keyops_trim_preview = on
+        wm.keyops.keyops_trim_preview = on
         _state["busy"] = False
     if on and _state["handle"] is None and not bpy.app.background:
+        # only the draw handler: it calls _listen() once there is a trim to preview
         _state["handle"] = bpy.types.SpaceView3D.draw_handler_add(_draw, (), 'WINDOW', 'POST_PIXEL')
-        if mark_dirty not in bpy.app.handlers.depsgraph_update_post:
-            bpy.app.handlers.depsgraph_update_post.append(mark_dirty)
-        if _on_load not in bpy.app.handlers.load_post:
-            bpy.app.handlers.load_post.append(_on_load)
-        if not bpy.app.timers.is_registered(_watch_hud):
-            bpy.app.timers.register(_watch_hud, first_interval=0.25, persistent=True)
     elif not on:
         _remove()
     _tag_views()
+
+
+def _listen():
+    """Follow the trim being previewed: its UVs (depsgraph), file loads and the redo panel's size (timer)."""
+    if _state["listening"] or _state["handle"] is None:
+        return
+    _state["listening"] = True
+    _state["dirty"] = True  # changes made while not listening were missed
+    if mark_dirty not in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.append(mark_dirty)
+    if _on_load not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(_on_load)
+    if not bpy.app.timers.is_registered(_watch_hud):
+        bpy.app.timers.register(_watch_hud, first_interval=0.25, persistent=True)
+
+
+def _stop_listening(from_watcher=False):
+    """Nothing to preview: remove the handlers and the watcher, and let go of the cached UVs and image."""
+    _state["listening"] = False
+    if mark_dirty in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.remove(mark_dirty)
+    if _on_load in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_on_load)
+    if not from_watcher and bpy.app.timers.is_registered(_watch_hud):
+        bpy.app.timers.unregister(_watch_hud)  # (the watcher itself stops by returning None)
+    _state["huds"].clear()
+    _state["frames"].clear()
+    _cache.update(key=None, fill=None, lines=None, texture=None, image=None, label="")
 
 
 def _remove():
     if _state["handle"] is not None:
         bpy.types.SpaceView3D.draw_handler_remove(_state["handle"], 'WINDOW')
         _state["handle"] = None
-    if mark_dirty in bpy.app.handlers.depsgraph_update_post:
-        bpy.app.handlers.depsgraph_update_post.remove(mark_dirty)
-    if _on_load in bpy.app.handlers.load_post:
-        bpy.app.handlers.load_post.remove(_on_load)
-    if bpy.app.timers.is_registered(_watch_hud):
-        bpy.app.timers.unregister(_watch_hud)
-    _state["huds"].clear()
-    _state["frames"].clear()
-    _cache.update(key=None, fill=None, lines=None, texture=None, image=None, label="")
+    _stop_listening()
 
 
 def _on_toggle(self, context):
@@ -713,7 +740,7 @@ def _on_toggle(self, context):
 def register():
     bpy.utils.register_class(KEYOPS_OT_trim_preview_drag)
     _add_keymap()
-    bpy.types.WindowManager.keyops_trim_preview = bpy.props.BoolProperty(
+    KeyOpsWindowProperties.keyops_trim_preview = bpy.props.BoolProperty(
         name="Trim Sheet Preview", default=True, update=_on_toggle,
         description="Show the trim sheet in the 3D View with the Edge Trim modifier's UVs on it, while the Modifiers tab "
                     "shows its Edge Trim modifier as the active one")
@@ -723,7 +750,7 @@ def register():
 
 def _start():
     wm = bpy.context.window_manager
-    if wm is not None and getattr(wm, "keyops_trim_preview", False) and not is_on():
+    if wm is not None and getattr(wm.keyops, "keyops_trim_preview", False) and not is_on():
         show(bpy.context, True)
     return None
 
@@ -737,7 +764,7 @@ def unregister():
     _remove()
     _thumbs.clear()  # GPU textures and read pixels are not kept after the add-on is disabled
     _jobs.clear()
-    del bpy.types.WindowManager.keyops_trim_preview
+    del KeyOpsWindowProperties.keyops_trim_preview
     for km, kmi in _keymaps:
         try:
             km.keymap_items.remove(kmi)

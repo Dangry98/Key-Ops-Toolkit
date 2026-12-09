@@ -9,6 +9,7 @@ label layout only when the view or the snapshot changes.
 
 import blf
 import bpy
+from ..properties import KeyOpsWindowProperties
 import gpu
 from ..utils.lazy_numpy import np
 from gpu_extras.batch import batch_for_shader
@@ -61,7 +62,7 @@ def _colors(data, opacity):
 
 def _selected_only():
     wm = bpy.context.window_manager
-    return getattr(wm, "keyops_atri_scope", 'ALL') == 'SELECTED'
+    return getattr(wm.keyops, "keyops_atri_scope", 'ALL') == 'SELECTED'
 
 
 def _build(data, opacity, selected_only=False):
@@ -119,7 +120,7 @@ def _current(context):
 def _draw_view():
     context = bpy.context
     wm = context.window_manager
-    if not getattr(wm, "keyops_atri_show", False):
+    if not getattr(wm.keyops, "keyops_atri_show", False):
         return
     obj, data = _current(context)
     if data is None:
@@ -270,7 +271,7 @@ def _text(font, x, y, s, color=(1.0, 1.0, 1.0, 1.0)):
 def _draw_pixel():
     context = bpy.context
     wm = context.window_manager
-    if not getattr(wm, "keyops_atri_show", False):
+    if not getattr(wm.keyops, "keyops_atri_show", False):
         return
     obj, data = _current(context)
     scale = context.preferences.view.ui_scale
@@ -280,7 +281,7 @@ def _draw_pixel():
     blf.enable(font, blf.SHADOW)
     blf.shadow(font, 5, 0.0, 0.0, 0.0, 0.85)
     blf.shadow_offset(font, 0, 0)
-    if data is not None and getattr(wm, "keyops_atri_labels", True):
+    if data is not None and getattr(wm.keyops, "keyops_atri_labels", True):
         text_h = blf.dimensions(font, "0")[1]
         vals = data["values"]
         widest = max((blf.dimensions(font, _short(vals[i], data["type"]))[0]
@@ -357,13 +358,13 @@ def _on_scope(self, context):
 
 
 def register():
-    bpy.types.WindowManager.keyops_atri_show = bpy.props.BoolProperty(
+    KeyOpsWindowProperties.keyops_atri_show = bpy.props.BoolProperty(
         name="Show in Viewport", default=False, update=_on_show,
         description="Color the mesh in the viewport by the active attribute and write each value next to its element")
-    bpy.types.WindowManager.keyops_atri_labels = bpy.props.BoolProperty(
+    KeyOpsWindowProperties.keyops_atri_labels = bpy.props.BoolProperty(
         name="Values", default=True, update=_on_labels,
         description="Write the values in the viewport next to their elements")
-    bpy.types.WindowManager.keyops_atri_scope = bpy.props.EnumProperty(
+    KeyOpsWindowProperties.keyops_atri_scope = bpy.props.EnumProperty(
         name="Show On", default='ALL', update=_on_scope, items=(
             ('SELECTED', "Selected", "Color and write the values of the selected elements only", 'RESTRICT_SELECT_OFF', 0),
             ('ALL', "All", "Color and write the values of every element", 'MESH_DATA', 1)))
@@ -371,6 +372,6 @@ def register():
 
 def unregister():
     set_shown(False)
-    del bpy.types.WindowManager.keyops_atri_scope
-    del bpy.types.WindowManager.keyops_atri_labels
-    del bpy.types.WindowManager.keyops_atri_show
+    del KeyOpsWindowProperties.keyops_atri_scope
+    del KeyOpsWindowProperties.keyops_atri_labels
+    del KeyOpsWindowProperties.keyops_atri_show

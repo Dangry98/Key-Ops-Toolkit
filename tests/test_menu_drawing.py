@@ -460,14 +460,14 @@ def run():
 
     # ---- 5. the icon palette: a grid of single icons (no row lights up on hover), Key Ops' icons in it
     wm = C.window_manager
-    wm.keyops_icon_category = "KEYOPS"
+    wm.keyops.keyops_icon_category = "KEYOPS"
     PM.rebuild_icon_rows(wm)
     grid = PM._grid_lists()  # Blender 5.4 has no grid lists: then each list row holds a row of icons
-    own = [n for r in wm.keyops_icon_rows for n in r.names.split()]
+    own = [n for r in wm.keyops.keyops_icon_rows for n in r.names.split()]
     check("icon palette: the Key Ops tab lists the add-on's icons, one per cell",
           own and all(n.startswith("keyops:") and "," not in n for n in own) and "keyops:union" in own
-          and (not grid or len(own) == len(wm.keyops_icon_rows)), str(own[:4]))
-    wm.keyops_icon_category = "ALL"
+          and (not grid or len(own) == len(wm.keyops.keyops_icon_rows)), str(own[:4]))
+    wm.keyops.keyops_icon_category = "ALL"
     PM.rebuild_icon_rows(wm)
     log = []
     fake = type("Panel", (), {"layout": Rec(log)})()
@@ -487,15 +487,15 @@ def run():
           str(err or lists or log[-3:]))
     log = []
     try:
-        for n in (0, len(wm.keyops_icon_rows) - 1):
-            PM.KEYOPS_UL_icon_rows.draw_item(None, C, Rec(log), wm, wm.keyops_icon_rows[n], 0, wm, "keyops_icon_row_index", n)
+        for n in (0, len(wm.keyops.keyops_icon_rows) - 1):
+            PM.KEYOPS_UL_icon_rows.draw_item(None, C, Rec(log), wm, wm.keyops.keyops_icon_rows[n], 0, wm.keyops, "keyops_icon_row_index", n)
         err = None
     except Exception as e:  # noqa: BLE001
         err = f"{type(e).__name__}: {e}"
     ops = [e for e in log if e["fn"] == "operator"]
     check("icon palette: each cell is one icon button, Key Ops' and Blender's alike",
           not err and (len(ops) == 2 if grid else
-                       len(ops) == len(wm.keyops_icon_rows[0].names.split()) + len(wm.keyops_icon_rows[-1].names.split())),
+                       len(ops) == len(wm.keyops.keyops_icon_rows[0].names.split()) + len(wm.keyops.keyops_icon_rows[-1].names.split())),
           str(err or log[:4]))
 
     # ---- 6. hovering an item in the preview: the part a click acts on, and what the click does
@@ -595,7 +595,7 @@ def run():
     p.pies.remove(len(p.pies) - 1)
 
     # ---- 11. My Properties: a choice, and real scene properties
-    vals = bpy.context.window_manager.keyops_values
+    vals = bpy.context.window_manager.keyops.keyops_values
     v = vals.add()
     v.name, v.vtype, v.choices = "Test Detail", "ENUM", "Low, Medium, High"
     v.enum_value = "MEDIUM"

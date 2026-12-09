@@ -5,6 +5,10 @@ max and units), and the geometry the viewport overlay (atri_overlay) draws the a
 Everything is read from one snapshot of the mesh, made with numpy from the mesh data (the edit mesh is written
 to it first), never per element in Python, so a million-face mesh stays usable. The snapshot is made in a timer,
 not in a draw, and again a moment after the mesh changes (a depsgraph update), not on every redraw.
+
+The depsgraph handler that notices those changes is only there while something uses the snapshot: snapshot()
+adds it, and it takes itself out once nothing has asked for the snapshot for IDLE_DETACH seconds (the panel or
+the overlay closed), dropping the cached data with it.
 """
 
 import time
@@ -18,6 +22,7 @@ READ = {'BOOLEAN': ("value", 1), 'INT': ("value", 1), 'INT8': ("value", 1), 'FLO
         'FLOAT_VECTOR': ("vector", 3), 'FLOAT2': ("vector", 2), 'INT32_2D': ("value", 2),
         'FLOAT_COLOR': ("color", 4), 'BYTE_COLOR': ("color", 4)}
 MIXED_TOLERANCE = 1e-5
+IDLE_DETACH = 2.0  # seconds without a snapshot() call before the depsgraph handler is removed
 
 _snap = {"key": None, "data": None, "dirty": True, "pending": False}
 
@@ -161,6 +166,8 @@ def _add_positions(data, me, domain, nv, ne, nf, nl):
 
 def snapshot(context, want_positions=False):
     """The cached snapshot for the active object, or None while a new one is being made."""
+    _snap["used"] = time.monotonic()
+    _attach()
     obj = context.active_object
     key = _settings_key(obj)
     data = _snap["data"]
@@ -195,9 +202,39 @@ def _refresh():
     return None
 
 
+def _attach():
+    """Listen for mesh changes. Anything cached was made without listening, so it is read again."""
+    if _on_depsgraph not in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.append(_on_depsgraph)
+        _snap["dirty"] = True
+
+
+def _detach():
+    """Nothing has used the snapshot for a while: stop listening and drop the cached mesh data. Panels and
+    overlays still on screen are redrawn, so one that is only sitting there asks for a new snapshot (and
+    listens again) right away. Timer safe."""
+    if _on_depsgraph in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.remove(_on_depsgraph)
+    if bpy.app.timers.is_registered(_refresh):
+        bpy.app.timers.unregister(_refresh)
+    _snap.update(key=None, data=None, dirty=True, pending=False)
+    _snap.pop("want_pos", None)
+    wm = bpy.context.window_manager
+    for win in (wm.windows if wm is not None else ()):
+        for area in win.screen.areas:
+            if area.type in ('PROPERTIES', 'VIEW_3D'):
+                area.tag_redraw()
+    return None
+
+
 @bpy.app.handlers.persistent
 def _on_depsgraph(scene, depsgraph):
     """The mesh changed (values, selection, shape): read it again shortly, once the change settles."""
+    if time.monotonic() - _snap.get("used", 0.0) > IDLE_DETACH:
+        # (not removed here: Blender is going through the handler list right now)
+        if not bpy.app.timers.is_registered(_detach):
+            bpy.app.timers.register(_detach, first_interval=0.0)
+        return
     obj = getattr(bpy.context, "active_object", None)  # missing while e.g. the Preferences window is active
     if obj is None or obj.type != 'MESH' or _snap["key"] is None:
         return
@@ -341,13 +378,14 @@ def kind_of(data_type):
 
 
 def register():
-    if _on_depsgraph not in bpy.app.handlers.depsgraph_update_post:
-        bpy.app.handlers.depsgraph_update_post.append(_on_depsgraph)
+    pass  # the depsgraph handler is added by snapshot(), only while the snapshot is used
 
 
 def unregister():
     if _on_depsgraph in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.remove(_on_depsgraph)
-    if bpy.app.timers.is_registered(_refresh):
-        bpy.app.timers.unregister(_refresh)
+    for fn in (_refresh, _detach):
+        if bpy.app.timers.is_registered(fn):
+            bpy.app.timers.unregister(fn)
     _snap.update(key=None, data=None, dirty=True, pending=False)
+    _snap.pop("used", None)

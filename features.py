@@ -456,28 +456,53 @@ def _saved_value(p, name):
         return None
 
 
-def migrate():
-    """Decide between a fresh install (Essentials, welcome) and an upgrade (keep everything)."""
+def migrate(background=None):
+    """Decide between a fresh install (Essentials, welcome) and an upgrade (keep everything).
+    background: whether Blender runs without a window (default bpy.app.background; tests pass False)."""
+    if background is None:
+        background = bpy.app.background
     p = prefs()
-    if p.prefs_version == 2:
-        # 3 split the Edit Mode Toolkit out of the Object Toolkit: it starts the way the Object Toolkit was
+    if 0 < p.prefs_version < PREFS_VERSION:
+        # Only development builds of 0.3 saved 1 or 2 (0.2 saved no number): nothing to convert
         with suspended():
-            p.enable_edit_toolkit = p.enable_toolkit_panel
-            p.keys_edit_toolkit = p.keys_toolkit_panel
             p.prefs_version = PREFS_VERSION
-        apply_all()
     if p.prefs_version >= PREFS_VERSION:
+        return
+    from .ui import welcome
+    record = welcome.read_seen()
+    if record.get("welcome_version"):
+        # Key Ops 0.3 or later already ran here and showed its welcome screen, but Blender's preferences
+        # weren't saved since (auto-save off). Not an update from 0.2: restore the shortcuts picked then.
+        style = record.get("style") if record.get("style") in {s[0] for s in STYLES} else "ESSENTIALS"
+        with suspended():
+            p.shortcut_style = style
+            p.welcome_version = max(p.welcome_version, int(record["welcome_version"]))
+            p.prefs_version = PREFS_VERSION
+        apply_style(style)
         return
     legacy_names = [f"enable_{f.id}" for f in FEATURES] + [
         "enable_add_objects_pie", "enable_cursor_pie", "enable_workspace_pie",
         "auto_delete_dissolv_edge", "maya_pivot_behavior", "fast_merge_merge_options",
         "add_object_pie_use_relative", "material_list_type", "experimental"]
     changed_settings = any((p.is_property_set(n) if hasattr(p, n) else _saved_value(p, n) is not None) for n in legacy_names)
+    if background and not changed_settings:
+        # Installed or updated from the command line: a new install and an untouched 0.2 look the same here
+        # (startup re-enabling and Preferences enabling can't be told apart without a window). Decide at the
+        # first start with a window, and keep nothing from this session that would sway that decision.
+        if not record.get("undecided"):
+            welcome.write_seen(undecided=True)
+        return
     # A 0.2 user who never changed a setting leaves nothing saved. But Blender re-enables an installed
     # add-on at startup without marking the preferences as changed, while enabling it in Preferences
     # (a new install) marks them changed first. So "enabled at startup" means it was installed before.
-    enabled_at_startup = not bpy.app.background and not bpy.context.preferences.is_dirty
+    enabled_at_startup = not background and not bpy.context.preferences.is_dirty
     upgrading = changed_settings or enabled_at_startup
+    # Installed from the command line and nothing but "enabled at startup" says it's an update: keep 0.2's
+    # shortcuts to be safe, but still show the welcome screen so a new user can choose (it starts on
+    # Industry and says why). Saved 0.2 settings are proof enough: then it's a plain update.
+    undecided = bool(record.get("undecided")) and not changed_settings
+    if record.get("undecided") and not undecided:
+        welcome.write_seen(undecided=None)
     with suspended():
         if upgrading:
             # Keep every feature and shortcut exactly as it was in 0.2.x
@@ -485,23 +510,29 @@ def migrate():
                 if f.keys:
                     setattr(p, f"keys_{f.id}", not f.optional)
             p.shortcut_style = "INDUSTRY"
-            p.welcome_version = WELCOME_VERSION
+            if not undecided:
+                p.welcome_version = WELCOME_VERSION
         p.prefs_version = PREFS_VERSION
     if upgrading:
         from . import pie_menus
         if pie_menus.loaded_from_disk:
             return  # pies already saved in pie_menus.json
-        pie_menus.install_presets(p, "INDUSTRY")  # the pies 0.2 had on by default
-        # 0.2 stored one switch per pie; carry over any the user changed
-        old_switches = {"add_objects": "enable_add_objects_pie", "add_modifier": "enable_add_modifier_pie",
-                        "flatten": "enable_flatten_pie", "cursor": "enable_cursor_pie",
-                        "workspace": "enable_workspace_pie", "utility": "enable_utility_pie",
-                        "uv_space": "enable_uv_pies", "uv_islands": "enable_uv_pies"}
+        pie_menus.install_presets(p, "INDUSTRY")  # Industry is the closest to 0.2's keys
+        # 0.2 had one switch per pie: use the user's saved value, else 0.2's default (Add Objects and
+        # Cursor on, the rest off). Flatten is new on 0.2's Alt 3 (Snap to Floor) and keeps the preset.
+        old_switches = {"add_objects": ("enable_add_objects_pie", True), "add_modifier": ("enable_add_modifier_pie", False),
+                        "cursor": ("enable_cursor_pie", True), "workspace": ("enable_workspace_pie", False),
+                        "utility": ("enable_utility_pie", False), "uv_space": ("enable_uv_pies", False),
+                        "uv_islands": ("enable_uv_pies", False)}
         for pie in p.pies:
-            saved = _saved_value(p, old_switches.get(pie.preset, ""))
-            if saved is not None:
-                pie["enabled"] = bool(saved)
+            name, default = old_switches.get(pie.preset, ("", None))
+            if default is None:
+                continue
+            saved = _saved_value(p, name)
+            pie["enabled"] = bool(saved) if saved is not None else default
         pie_menus.sync_keymaps()
     if not upgrading:
+        if record.get("undecided"):
+            welcome.write_seen(undecided=None)
         # Quiet until the welcome screen's choice: no shortcuts, no pies
         apply_style("ESSENTIALS")

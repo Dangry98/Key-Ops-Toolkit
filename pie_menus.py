@@ -14,6 +14,7 @@ import uuid
 
 import re
 import bpy
+from .properties import KeyOpsWindowProperties
 from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
 from bpy.types import Operator, PropertyGroup
 
@@ -809,10 +810,10 @@ def sync_custom_props():
     set in a file stay: Blender keeps them by name, and a property made again reads them back."""
     remove_custom_props()
     wm = getattr(bpy.context, "window_manager", None)
-    if wm is None or not hasattr(wm, "keyops_values"):
+    if wm is None or not hasattr(wm.keyops, "keyops_values"):
         return
     taken = set()
-    for v in wm.keyops_values:
+    for v in wm.keyops.keyops_values:
         if v.owner not in _OWNER_TYPES or not v.name.strip():
             continue
         type_name = _OWNER_TYPES[v.owner][0]
@@ -843,7 +844,7 @@ def values_by_name(context=None):
     context = context or bpy.context
     out = {}
     wm = getattr(context, "window_manager", None)
-    for v in (getattr(wm, "keyops_values", None) or ()):
+    for v in (getattr(wm.keyops, "keyops_values", None) or ()):
         if v.owner in _OWNER_TYPES:
             base = {"SCENE": getattr(context, "scene", None), "OBJECT": getattr(context, "active_object", None),
                     "WINDOW_MANAGER": wm}[v.owner]
@@ -1348,14 +1349,6 @@ def pies_from_data(prefs, data, merge):
                     _item_from_data(it, it_data)
             while len(pie.items) < ITEM_MIN.get(pie.menu_type, 0):
                 pie.items.add()
-        for pie in [p for p in prefs.pies if p.uid in _refill_uids and p.preset in PRESET_BY_ID]:
-            # rebuilt from the preset, but your key and on/off stay as they were
-            keep = {f: getattr(pie, f) for f in ("enabled", "key", "ctrl", "shift", "alt", "key_event", "key_mod")}
-            _fill(pie, PRESET_BY_ID[pie.preset])
-            for field, value in keep.items():
-                setattr(pie, field, value)
-        changed = changed or bool(_refill_uids)
-        _refill_uids.clear()
         if not merge:
             # Presets added in a newer Key Ops show up once, switched off; your own pies are untouched
             seen = set(data.get("presets_seen", FIRST_PRESETS)) | {p.preset for p in prefs.pies}
@@ -1372,176 +1365,11 @@ def pies_from_data(prefs, data, merge):
     sync_keymaps(save=changed)  # loaded as saved: nothing new to write
 
 
-def _migrate_pies_1_to_2(data):
-    """Schema 1 (first JSON version) had pies only: mark them as pies; items have no steps."""
-    for p in data.get("pies", []):
-        p.setdefault("menu_type", "PIE")
-    return data
-
-
-def _migrate_pies_2_to_3(data):
-    """Schema 3 added more menu types and per-menu options; older menus keep the defaults."""
-    for p in data.get("pies", []):
-        p.setdefault("key_event", "PRESS")
-        p.setdefault("only_mode", "ANY")
-    return data
-
-
-def _migrate_pies_3_to_4(data):
-    """Schema 4 added Python, panel and label items, and two-key shortcuts. Nothing to convert."""
-    return data
-
-
-def _migrate_pies_4_to_5(data):
-    """Schema 5 added Hold, conditions, several editors per menu, pie size, tags and adding menus to
-    Blender's own menus. All optional with defaults, so nothing to convert."""
-    return data
-
-
-def _migrate_pies_5_to_6(data):
-    """Schema 6 added how each button is drawn (icon/text, frame, size, colour), Same Row and boxes.
-    All optional with defaults, so nothing to convert."""
-    return data
-
-
-def _migrate_pies_6_to_7(data):
-    """Schema 7 dropped the Show setting (icon and text / icon only / text only): an item with an icon and no
-    label shows only its icon, an item without an icon only its text. Icon-only items lose their label,
-    text-only items their icon, so they look the same as before."""
-    for p in data.get("pies", []):
-        for it in p.get("items", []):
-            if not isinstance(it, dict):
-                continue
-            show = it.pop("display", "AUTO")
-            if show == "ICON" and it.get("icon"):
-                it["label"] = ""
-            elif show == "TEXT":
-                it["icon"] = ""
-        # boxes became groups that can sit inside each other: a box used to end at the next box or column,
-        # so close it there explicitly
-        out, open_box = [], False
-        for it in p.get("items", []):
-            kind = it.get("kind") if isinstance(it, dict) else None
-            if kind in (BOX, BREAK) and open_box:
-                out.append({"kind": BOX_END, "label": "End Group"})
-                open_box = False
-            if kind == BOX:
-                open_box = True
-            elif kind == BOX_END:
-                open_box = False
-            out.append(it)
-        if "items" in p:
-            p["items"] = out
-    return data
-
-
-def _migrate_pies_7_to_8(data):
-    """Schema 8: the Flatten preset also works in the UV Editor (Flatten straightens UVs there)."""
-    for p in data.get("pies", []):
-        if p.get("preset") == "flatten" and p.get("editor") == "Mesh":
-            p["editor"] = "Mesh, UV Editor"
-    return data
-
-
-_refill_uids = set()  # menus a migration asked to rebuild from their preset, done by pies_from_data
-
-
-def _migrate_pies_8_to_9(data):
-    """Schema 9: the Q Menu became one column with submenus. Menus made from the earlier Q Menu
-    (columns, with the Cutter Tool) are rebuilt from the new preset; their key and on/off stay."""
-    for p in data.get("pies", []):
-        if p.get("preset") == "q_menu" and p.get("uid"):
-            _refill_uids.add(str(p["uid"]))
-    return data
-
-
-def _migrate_pies_9_to_10(data):
-    """Schema 10: the Q Menu and its submenus use the N panel's icons, settings with choices open as
-    submenus. Menus made from those presets are rebuilt from them; their key and on/off stay."""
-    for p in data.get("pies", []):
-        if str(p.get("preset", "")).startswith("q_") and p.get("uid"):
-            _refill_uids.add(str(p["uid"]))
-    return data
-
-
-def _migrate_pies_10_to_11(data):
-    """Schema 11: a menu's own submenus belong to it (edited from it, not listed on their own). The Q Menu's
-    submenus, made from its preset, become its own."""
-    pies = data.get("pies", [])
-    owners = {p.get("uid"): p for p in pies}
-    for p in pies:
-        if not str(p.get("preset", "")).startswith("q_") or p.get("preset") in ("q_menu", "q_menu_columns"):
-            continue
-        parent = next((q for q in pies if q.get("preset") == "q_menu"
-                       and any(i.get("kind") == SUB and i.get("idname") == p.get("uid") for i in q.get("items", []))), None)
-        if parent is not None and parent.get("uid") in owners:
-            p["owner"] = parent["uid"]
-    return data
-
-
-def _migrate_pies_11_to_12(data):
-    """Schema 12: the Q Menu's labels drop "Fast" (Mirror, Bevel, Array, Solidify, Merge). Menus made from
-    the Q Menu presets are rebuilt from them; their key and on/off stay."""
-    return _migrate_pies_9_to_10(data)
-
-
-def _migrate_pies_12_to_13(data):
-    """Schema 13: Add Modifier works in the 3D Viewport (any mode), not in every editor. Menus made from it
-    that still work everywhere move too; a menu whose Works In was changed by hand keeps it."""
-    for p in data.get("pies", []):
-        if p.get("preset") == "add_modifier" and p.get("editor") == "Window":
-            p["editor"] = "3D View Generic"
-    return data
-
-
-def _migrate_pies_13_to_14(data):
-    """Schema 14: the Q Menu drops its Active Modifier submenu, More Modifiers and Shade Auto Smooth, shows
-    Display As as one button per choice, gains a Curve section and also opens in curve Edit Mode. Menus made
-    from the Q Menu presets are rebuilt from them (key and on/off stay); the old Active Modifier submenu goes.
-    The UV Islands pie works only in the UV Editor; Add Objects' Cylinder is Blender's own cylinder."""
-    data = _migrate_pies_9_to_10(data)
-    for p in data.get("pies", []):
-        # the Q UV Islands pie belongs to the UV Editor only (older setups could have it in more editors)
-        if p.get("preset") == "uv_islands" and p.get("editor") != "UV Editor":
-            p["editor"] = "UV Editor"
-        # Add Objects: Cylinder is Blender's own cylinder (with its own redo panel), not a copy of Mod Cylinder's
-        if p.get("preset") == "add_objects":
-            for it in p.get("items", []):
-                if isinstance(it, dict) and it.get("idname") == "keyops.add_mesh" \
-                        and it.get("props", "").replace(" ", "") == "mesh_type='CYLINDER'":
-                    it["idname"], it["props"] = "mesh.primitive_cylinder_add", ""
-        if p.get("preset") in ("q_menu", "q_menu_columns") or (
-                str(p.get("preset", "")).startswith("q_") and p.get("owner")):
-            if p.get("editor") == "Object Mode, Mesh":
-                p["editor"] = "Object Mode, Mesh, Curve"
-    data["pies"] = [p for p in data.get("pies", []) if not (isinstance(p, dict) and p.get("preset") == "q_active_modifier")]
-    return data
-
-
-def _migrate_pies_14_to_15(data):
-    """Schema 15: the Q Menu's Curve submenu goes; Edges to Curve and Radius sit at the top of the Q Menu when
-    they apply. Menus made from the Q Menu presets are rebuilt from them (key and on/off stay)."""
-    data = _migrate_pies_9_to_10(data)
-    data["pies"] = [p for p in data.get("pies", []) if not (isinstance(p, dict) and p.get("preset") == "q_curve")]
-    return data
-
-
-def _migrate_pies_15_to_16(data):
-    """Schema 16: the pie style (Blender or Marking) is per pie menu instead of one setting for all of them.
-    Every pie keeps the style the old setting gave it; Maya's marking menu presets are always Marking."""
-    prefs = get_keyops_prefs()
-    old = getattr(prefs, "pie_style", "BLENDER") if prefs is not None else "BLENDER"
-    for p in data.get("pies", []):
-        if isinstance(p, dict) and "pie_style" not in p:
-            p["pie_style"] = "MARKING" if p.get("preset") in MAYA_PRESETS else old
-    return data
-
-
-PIE_MIGRATIONS = {1: _migrate_pies_1_to_2, 2: _migrate_pies_2_to_3, 3: _migrate_pies_3_to_4, 4: _migrate_pies_4_to_5,
-                  5: _migrate_pies_5_to_6, 6: _migrate_pies_6_to_7, 7: _migrate_pies_7_to_8, 8: _migrate_pies_8_to_9,
-                  9: _migrate_pies_9_to_10, 10: _migrate_pies_10_to_11, 11: _migrate_pies_11_to_12,
-                  12: _migrate_pies_12_to_13, 13: _migrate_pies_13_to_14, 14: _migrate_pies_14_to_15,
-                  15: _migrate_pies_15_to_16}
+# 0.3 is the first Key Ops that saves menus, in schema 16 (the numbers before it were development builds, whose files
+# are kept as a copy and not read). A later change to the saved layout bumps PIE_SCHEMA and adds a migration here
+# from the schema before it, e.g. 16: _migrate_pies_16_to_17.
+PIE_OLDEST = 16
+PIE_MIGRATIONS = {}
 
 
 def load_from_disk():
@@ -2332,7 +2160,7 @@ _stack_state = {}  # menu id -> (next index, time of last press)
 def _resolve(context, path):
     path = path.strip()
     if path.startswith("values:"):  # one of your own values: values:Size
-        v = context.window_manager.keyops_values.get(path[len("values:"):].strip())
+        v = context.window_manager.keyops.keyops_values.get(path[len("values:"):].strip())
         if v is None:
             raise KeyError(path)
         return v, v.field
@@ -2452,18 +2280,42 @@ _CMP = {ast.Eq: lambda a, b: a == b, ast.NotEq: lambda a, b: a != b, ast.Lt: lam
         ast.Is: lambda a, b: a is b, ast.IsNot: lambda a, b: a is not b}
 
 
+def _sel_count(context):
+    return len(getattr(context, "selected_objects", None) or ())
+
+
+# The names a test can use. Each is looked up only when a test uses it, so a menu full of tests stays cheap to draw
+_TEST_NAMES = {
+    "C": lambda c: c, "context": lambda c: c,
+    "obj": lambda c: getattr(c, "active_object", None),
+    "space": lambda c: getattr(c, "space_data", None),
+    "scene": lambda c: getattr(c, "scene", None),
+    "tool": lambda c: getattr(getattr(c, "scene", None), "tool_settings", None),
+    "mode": lambda c: c.mode,
+    # mods: the active object's modifier types, e.g. 'BOOLEAN' in mods
+    "mods": lambda c: tuple(m.type for m in getattr(getattr(c, "active_object", None), "modifiers", ())),
+    # sel: how many objects are selected, e.g. sel > 1
+    "sel": _sel_count,
+    # values: My Properties by name, e.g. values["Detail"] == 'HIGH'
+    "values": lambda c: values_by_name(c),
+    "True": lambda c: True, "False": lambda c: False, "None": lambda c: None,
+}
+
+
+class _TestNames(dict):
+    """The names a test reads, worked out the first time a test uses each one."""
+
+    def __init__(self, context):
+        super().__init__()
+        self.context = context
+
+    def __missing__(self, key):
+        value = self[key] = _TEST_NAMES[key](self.context)
+        return value
+
+
 def _test_names(context):
-    obj = getattr(context, "active_object", None)
-    return {"C": context, "context": context, "obj": obj,
-            "space": getattr(context, "space_data", None), "scene": getattr(context, "scene", None),
-            "tool": getattr(getattr(context, "scene", None), "tool_settings", None), "mode": context.mode,
-            # mods: the active object's modifier types, e.g. 'BOOLEAN' in mods
-            "mods": tuple(m.type for m in getattr(obj, "modifiers", ())),
-            # sel: how many objects are selected, e.g. sel > 1
-            "sel": len(getattr(context, "selected_objects", None) or ()),
-            # values: My Properties by name, e.g. values["Detail"] == 'HIGH'
-            "values": values_by_name(context),
-            "True": True, "False": False, "None": None}
+    return _TestNames(context)
 
 
 def _test_value(node, names):
@@ -2498,7 +2350,7 @@ def _test_value(node, names):
             return base.get(key)
         return None if base is None else base[key]
     if isinstance(node, ast.Name):
-        if node.id not in names:
+        if node.id not in _TEST_NAMES:
             raise NameError(f"'{node.id}' is not known here (use C, obj, space, scene, tool, mode, mods, sel or values)")
         return names[node.id]
     if isinstance(node, ast.Attribute):
@@ -2512,7 +2364,15 @@ def _test_value(node, names):
 def safe_test(code, context):
     """Show When / Show If: a test on settings, e.g. space.shading.type == 'SOLID' or obj and obj.type == 'MESH'.
     Read with a small reader of its own, never run as Python."""
-    return bool(_test_value(ast.parse(code, mode="eval"), _test_names(context)))
+    tree = _parsed_tests.get(code)
+    if tree is None:
+        if len(_parsed_tests) > 1024:  # tests typed and changed over a long session: start again
+            _parsed_tests.clear()
+        tree = _parsed_tests[code] = ast.parse(code, mode="eval")  # a syntax error raises every time: not kept
+    return bool(_test_value(tree, _test_names(context)))
+
+
+_parsed_tests = {}  # test text -> its parsed form; read once, not on every redraw
 
 
 def _tested(context, key, code, name):
@@ -2586,7 +2446,7 @@ class _PreviewContext:
 def preview_hidden(item, owner=""):
     """True when the preview's Preview In mode hides this item (its Poll is false there)."""
     wm = bpy.context.window_manager
-    mode = getattr(wm, "keyops_preview_mode", 'EDITING')
+    mode = getattr(wm.keyops, "keyops_preview_mode", 'EDITING')
     if mode == 'EDITING' or not getattr(item, "show_if", "").strip():
         return False
     ctx = bpy.context if mode == 'CURRENT' else _PreviewContext(bpy.context, mode)
@@ -2604,7 +2464,7 @@ class KEYOPS_PT_menu_preview_mode(bpy.types.Panel):
         layout = self.layout
         layout.label(text="Preview the menu as it shows in")
         col = layout.column(align=True)
-        col.prop(context.window_manager, "keyops_preview_mode", expand=True)
+        col.prop(context.window_manager.keyops, "keyops_preview_mode", expand=True)
         note = layout.column(align=True)
         note.active = False
         note.label(text="Items whose Poll is false there")
@@ -3382,7 +3242,7 @@ class KEYOPS_OT_script_edit(Operator):
         name = f"Key Ops - {_active_pie(prefs).name} - {item.label or 'Python'}"
         text = bpy.data.texts.get(name) or bpy.data.texts.new(name)
         text.from_string(item.script or "import bpy\n\n")
-        context.window_manager.keyops_script_text = name
+        context.window_manager.keyops.keyops_script_text = name
         try:
             bpy.ops.wm.window_new()
         except RuntimeError:  # no window to open one from: the text is ready in any Text Editor
@@ -3404,7 +3264,7 @@ class KEYOPS_OT_script_save(Operator):
     def execute(self, context):
         prefs = get_keyops_prefs()
         item = _active_item(prefs, prefs.pie_slot)
-        text = bpy.data.texts.get(context.window_manager.keyops_script_text)
+        text = bpy.data.texts.get(context.window_manager.keyops.keyops_script_text)
         if item is None or text is None:
             self.report({'WARNING'}, "Open the script in the Text Editor first")
             return {'CANCELLED'}
@@ -4375,7 +4235,7 @@ class KEYOPS_OT_value_add(Operator):
     bl_options = {'INTERNAL'}
 
     def execute(self, context):
-        vals = context.window_manager.keyops_values
+        vals = context.window_manager.keyops.keyops_values
         v = vals.add()
         n = 1
         while f"Property {n}" in vals:
@@ -4394,7 +4254,7 @@ class KEYOPS_OT_value_remove(Operator):
     index: IntProperty() # type: ignore
 
     def execute(self, context):
-        vals = context.window_manager.keyops_values
+        vals = context.window_manager.keyops.keyops_values
         if 0 <= self.index < len(vals):
             vals.remove(self.index)
             _values_changed()
@@ -4896,10 +4756,10 @@ class KEYOPS_OT_settings_export(Operator, ExportHelper):
         self.filepath = "key_ops_pie_menus.json" if self.scope == "PIES" else "key_ops_settings.json"
         self.include_settings = self.scope == "ALL"
         wm = context.window_manager
-        wm.keyops_export_menus.clear()
+        wm.keyops.keyops_export_menus.clear()
         prefs = get_keyops_prefs()
         for i, p in enumerate(prefs.pies):
-            e = wm.keyops_export_menus.add()
+            e = wm.keyops.keyops_export_menus.add()
             e.name, e.uid = p.name, p.uid
             e.use = True
         return super().invoke(context, event)
@@ -4911,7 +4771,7 @@ class KEYOPS_OT_settings_export(Operator, ExportHelper):
         layout.prop(self, "include_menus")
         col = layout.box().column(align=True)
         col.enabled = self.include_menus
-        for e in context.window_manager.keyops_export_menus:
+        for e in context.window_manager.keyops.keyops_export_menus:
             col.prop(e, "use", text=e.name)
 
     def execute(self, context):
@@ -4921,7 +4781,7 @@ class KEYOPS_OT_settings_export(Operator, ExportHelper):
         if self.include_settings:
             names.append("preferences")
         if self.include_menus:
-            chosen = {e.uid for e in context.window_manager.keyops_export_menus if e.use} or \
+            chosen = {e.uid for e in context.window_manager.keyops.keyops_export_menus if e.use} or \
                      {p.uid for p in get_keyops_prefs().pies}
             names.append("pie_menus")
             options["pie_menus"] = lambda d: dict(d, pies=[p for p in d["pies"] if p["uid"] in chosen])
@@ -4979,28 +4839,28 @@ def all_tags():
 
 
 def _filter_tag(wm):
-    return wm.keyops_menu_filter_tag.strip().lower() or "ANY"
+    return wm.keyops.keyops_menu_filter_tag.strip().lower() or "ANY"
 
 
 def _filter_active(wm):
-    return bool(wm.keyops_menu_filter_types) or wm.keyops_menu_filter_state != "ALL" \
-        or wm.keyops_menu_filter_editor != "ANY" or _filter_tag(wm) != "ANY"
+    return bool(wm.keyops.keyops_menu_filter_types) or wm.keyops.keyops_menu_filter_state != "ALL" \
+        or wm.keyops.keyops_menu_filter_editor != "ANY" or _filter_tag(wm) != "ANY"
 
 
 def _menu_matches(wm, pie):
-    flt = wm.keyops_menu_filter.strip().lower()
+    flt = wm.keyops.keyops_menu_filter.strip().lower()
     if flt and flt not in pie.name.lower() and flt not in key_text(pie).lower() and flt not in pie.tags.lower():
         return False
     tag = _filter_tag(wm)
     if tag != "ANY" and tag not in pie_tags(pie):
         return False
-    if wm.keyops_menu_filter_types and pie.menu_type not in wm.keyops_menu_filter_types:
+    if wm.keyops.keyops_menu_filter_types and pie.menu_type not in wm.keyops.keyops_menu_filter_types:
         return False
-    if wm.keyops_menu_filter_state == "ON" and not pie.enabled:
+    if wm.keyops.keyops_menu_filter_state == "ON" and not pie.enabled:
         return False
-    if wm.keyops_menu_filter_state == "OFF" and pie.enabled:
+    if wm.keyops.keyops_menu_filter_state == "OFF" and pie.enabled:
         return False
-    return wm.keyops_menu_filter_editor == "ANY" or wm.keyops_menu_filter_editor in editor_names(pie)
+    return wm.keyops.keyops_menu_filter_editor == "ANY" or wm.keyops.keyops_menu_filter_editor in editor_names(pie)
 
 
 class KEYOPS_OT_pie_filter_clear(Operator):
@@ -5011,10 +4871,10 @@ class KEYOPS_OT_pie_filter_clear(Operator):
 
     def execute(self, context):
         wm = context.window_manager
-        wm.keyops_menu_filter_types = set()
-        wm.keyops_menu_filter_state = "ALL"
-        wm.keyops_menu_filter_editor = "ANY"
-        wm.keyops_menu_filter_tag = ""
+        wm.keyops.keyops_menu_filter_types = set()
+        wm.keyops.keyops_menu_filter_state = "ALL"
+        wm.keyops.keyops_menu_filter_editor = "ANY"
+        wm.keyops.keyops_menu_filter_tag = ""
         return {'FINISHED'}
 
 
@@ -5034,11 +4894,11 @@ class KEYOPS_OT_pie_filter_popup(Operator):
         wm = context.window_manager
         layout = self.layout
         layout.label(text="Type")
-        layout.column(align=True).prop(wm, "keyops_menu_filter_types", expand=True)
+        layout.column(align=True).prop(wm.keyops, "keyops_menu_filter_types", expand=True)
         layout.label(text="Show")
-        layout.row(align=True).prop(wm, "keyops_menu_filter_state", expand=True)
+        layout.row(align=True).prop(wm.keyops, "keyops_menu_filter_state", expand=True)
         layout.label(text="Works In")
-        layout.prop(wm, "keyops_menu_filter_editor", text="")
+        layout.prop(wm.keyops, "keyops_menu_filter_editor", text="")
         if _filter_active(wm):
             layout.separator()
             layout.operator("keyops.pie_filter_clear", icon='X')
@@ -5360,24 +5220,24 @@ class KEYOPS_PT_icon_palette(bpy.types.Panel):
         search = layout.row()
         search.scale_y = 1.2
         if bpy.app.version >= (4, 1, 0):
-            search.prop(wm, "keyops_icon_filter", text="", icon='VIEWZOOM', placeholder="Search icons")
+            search.prop(wm.keyops, "keyops_icon_filter", text="", icon='VIEWZOOM', placeholder="Search icons")
         else:
-            search.prop(wm, "keyops_icon_filter", text="", icon='VIEWZOOM')
-        words = [w for w in wm.keyops_icon_filter.strip().split() if w]
+            search.prop(wm.keyops, "keyops_icon_filter", text="", icon='VIEWZOOM')
+        words = [w for w in wm.keyops.keyops_icon_filter.strip().split() if w]
 
         tabs = layout.row(align=True)
         tabs.scale_y = 1.1
-        tabs.prop(wm, "keyops_icon_category", expand=True)  # a property: switching redraws the palette in place
+        tabs.prop(wm.keyops, "keyops_icon_category", expand=True)  # a property: switching redraws the palette in place
         layout.separator(factor=0.6)
-        # wm.keyops_icon_rows is filled by the search bar and tabs (rebuild_icon_rows), never while drawing
+        # wm.keyops.keyops_icon_rows is filled by the search bar and tabs (rebuild_icon_rows), never while drawing
         # a list, so the palette has a scroll bar and scrolls with the mouse wheel. With grid lists each
         # cell holds one icon (hovering lights up only that icon); without them (Blender 5.4+) each list
         # row holds a whole row of icons
         if _grid_lists():
-            layout.template_list("KEYOPS_UL_icon_rows", "", wm, "keyops_icon_rows", wm, "keyops_icon_row_index",
+            layout.template_list("KEYOPS_UL_icon_rows", "", wm.keyops, "keyops_icon_rows", wm.keyops, "keyops_icon_row_index",
                                  type='GRID', columns=ICON_COLUMNS, rows=ICON_ROWS, maxrows=ICON_ROWS)
         else:
-            layout.template_list("KEYOPS_UL_icon_rows", "", wm, "keyops_icon_rows", wm, "keyops_icon_row_index",
+            layout.template_list("KEYOPS_UL_icon_rows", "", wm.keyops, "keyops_icon_rows", wm.keyops, "keyops_icon_row_index",
                                  rows=ICON_ROWS, maxrows=ICON_ROWS)
         foot = layout.row()
         foot.active = False
@@ -5412,7 +5272,7 @@ def _grid_lists():
 
 
 def rows_key(wm):
-    return (wm.keyops_icon_category, wm.keyops_icon_filter.strip().upper())
+    return (wm.keyops.keyops_icon_category, wm.keyops.keyops_icon_filter.strip().upper())
 
 
 def rebuild_icon_rows(wm):
@@ -5428,11 +5288,11 @@ def rebuild_icon_rows(wm):
     else:
         cats = icon_categories()
         matches = (own if cat == "ALL" else []) + [n for n in _ICON_LIST if cat == "ALL" or cats.get(n) == cat]
-    wm.keyops_icon_rows.clear()
+    wm.keyops.keyops_icon_rows.clear()
     step = 1 if _grid_lists() else ROW_ICON_COLUMNS  # without grid lists, one list row holds a row of icons
     for i in range(0, len(matches), step):
-        wm.keyops_icon_rows.add().names = " ".join(matches[i:i + step])
-    wm.keyops_icon_row_index = -1
+        wm.keyops.keyops_icon_rows.add().names = " ".join(matches[i:i + step])
+    wm.keyops.keyops_icon_row_index = -1
     _icon_rows_state.update(key=key, count=len(matches))
 
 
@@ -5475,7 +5335,7 @@ class KEYOPS_OT_pie_icon_picker(Operator):
             return {'CANCELLED'}
         get_keyops_prefs().pie_slot = self.slot
         _palette_target["panel"] = False
-        context.window_manager.keyops_icon_filter = ""  # each time a fresh search (rebuilds the list)
+        context.window_manager.keyops.keyops_icon_filter = ""  # each time a fresh search (rebuilds the list)
         rebuild_icon_rows(context.window_manager)
         # kept open, so the search and category tabs work in place; it closes when the mouse leaves
         bpy.ops.wm.call_panel(name="KEYOPS_PT_icon_palette", keep_open=True)
@@ -5519,7 +5379,7 @@ class KEYOPS_OT_panel_icon_picker(Operator):
         if _active_pie(get_keyops_prefs()) is None:
             return {'CANCELLED'}
         _palette_target["panel"] = True
-        context.window_manager.keyops_icon_filter = ""  # each time a fresh search (rebuilds the list)
+        context.window_manager.keyops.keyops_icon_filter = ""  # each time a fresh search (rebuilds the list)
         rebuild_icon_rows(context.window_manager)
         bpy.ops.wm.call_panel(name="KEYOPS_PT_icon_palette", keep_open=True)
         return {'FINISHED'}
@@ -5995,7 +5855,7 @@ def draw_pies_tab(prefs, context, layout):
         side = outer.column()
     wm = context.window_manager
     srow = side.row(align=True)
-    srow.prop(wm, "keyops_menu_filter", text="", icon='VIEWZOOM')
+    srow.prop(wm.keyops, "keyops_menu_filter", text="", icon='VIEWZOOM')
     srow.operator("keyops.pie_filter_popup", text="", icon='FILTER', depress=_filter_active(wm))
     lrow = side.row(align=False)
     # Blender's own list: click a row to edit that menu, double-click its name to rename, scroll, resize
@@ -6041,7 +5901,7 @@ def draw_pies_tab(prefs, context, layout):
     pv = where.row(align=True)
     pv.ui_units_x = BAR_FIELD_UNITS
     wm = context.window_manager
-    pmode = next(m for m in PREVIEW_MODES if m[0] == wm.keyops_preview_mode)
+    pmode = next(m for m in PREVIEW_MODES if m[0] == wm.keyops.keyops_preview_mode)
     pv.popover("KEYOPS_PT_menu_preview_mode", text=pmode[1], icon=pmode[3])
     if pie.menu_type == "PANEL":
         _bar_label(where, "Tab")
@@ -6388,7 +6248,7 @@ def draw_item_advanced(context, col, pie, item, slot, looks):
             _prop_hint(_field(col, "Options"), item, "props", "", "",
                        "rows=6 for a List, scale=3.5 for an Icon Picker")
         if k in (MACRO, N):  # a pasted command adds a macro step, or turns an empty slot into it
-            _prop_hint(col, context_wm(), "keyops_paste_command", "", 'PASTEDOWN',
+            _prop_hint(col, context_wm().keyops, "keyops_paste_command", "", 'PASTEDOWN',
                        "Paste a command from Blender's Info editor")
     if pie.menu_type == "PANEL" and k not in LAYOUT_KINDS:
         col.prop(item, "in_header")
@@ -6478,7 +6338,7 @@ def draw_values(context, layout):
              icon='DOWNARROW_HLT' if prefs.pie_show_values else 'RIGHTARROW')
     if not prefs.pie_show_values:
         return
-    vals = context.window_manager.keyops_values
+    vals = context.window_manager.keyops.keyops_values
     for i, v in enumerate(vals):
         col = box.column(align=True)
         r = col.row(align=True)
@@ -6593,35 +6453,35 @@ def register():
     menu = _button_context_menu()
     if menu is not None:
         menu.append(_button_context_draw)
-    bpy.types.WindowManager.keyops_export_menus = CollectionProperty(type=KeyOpsExportChoice)
-    bpy.types.WindowManager.keyops_values = CollectionProperty(type=KeyOpsValue)
-    bpy.types.WindowManager.keyops_preview_mode = EnumProperty(
+    KeyOpsWindowProperties.keyops_export_menus = CollectionProperty(type=KeyOpsExportChoice)
+    KeyOpsWindowProperties.keyops_values = CollectionProperty(type=KeyOpsValue)
+    KeyOpsWindowProperties.keyops_preview_mode = EnumProperty(
         name="Preview In", items=PREVIEW_MODES, default='EDITING', options={'SKIP_SAVE'},
         description="Show the preview as the menu looks in this mode: items whose Poll is false there are hidden",
         update=_redraw_all_areas)
-    bpy.types.WindowManager.keyops_menu_filter = StringProperty(
+    KeyOpsWindowProperties.keyops_menu_filter = StringProperty(
         name="Find Menu", description="Search menus by name or key", options={'TEXTEDIT_UPDATE'})
-    bpy.types.WindowManager.keyops_menu_filter_types = EnumProperty(
+    KeyOpsWindowProperties.keyops_menu_filter_types = EnumProperty(
         name="Type", options={'ENUM_FLAG'}, description="Show only these menu types. None picked shows all",
         items=_menu_type_filter_items)
-    bpy.types.WindowManager.keyops_menu_filter_state = EnumProperty(name="Show", items=[
+    KeyOpsWindowProperties.keyops_menu_filter_state = EnumProperty(name="Show", items=[
         ("ALL", "All", "Enabled and disabled menus"),
         ("ON", "Enabled", "Only menus whose checkbox in the list is ticked"),
         ("OFF", "Disabled", "Only menus whose checkbox in the list is not ticked")])
-    bpy.types.WindowManager.keyops_menu_filter_tag = StringProperty(
+    KeyOpsWindowProperties.keyops_menu_filter_tag = StringProperty(
         name="Tag", description="Show only menus with this tag",
         search=lambda self, context, text: [t for t in all_tags() if text.strip().lower() in t])
-    bpy.types.WindowManager.keyops_menu_filter_editor = EnumProperty(
+    KeyOpsWindowProperties.keyops_menu_filter_editor = EnumProperty(
         name="Works In", items=[("ANY", "Anywhere", "Menus for any editor", 'WORLD', 0)] + [(e[0], e[1], e[2], e[3], i + 1) for i, e in enumerate(EDITORS)])
-    bpy.types.WindowManager.keyops_script_text = StringProperty()
-    bpy.types.WindowManager.keyops_paste_command = StringProperty(
+    KeyOpsWindowProperties.keyops_script_text = StringProperty()
+    KeyOpsWindowProperties.keyops_paste_command = StringProperty(
         name="Paste Command", description="Paste a bpy.ops command copied from Blender's Info editor", update=_paste_command)
-    bpy.types.WindowManager.keyops_icon_filter = StringProperty(
+    KeyOpsWindowProperties.keyops_icon_filter = StringProperty(
         name="Search Icons", description="Type part of an icon's name, e.g. cube or snap", options={'TEXTEDIT_UPDATE'},
         update=_icon_rows_update)
-    bpy.types.WindowManager.keyops_icon_rows = CollectionProperty(type=KeyOpsIconRow)
-    bpy.types.WindowManager.keyops_icon_row_index = IntProperty(default=-1, update=_icon_row_index_update)
-    bpy.types.WindowManager.keyops_icon_category = EnumProperty(
+    KeyOpsWindowProperties.keyops_icon_rows = CollectionProperty(type=KeyOpsIconRow)
+    KeyOpsWindowProperties.keyops_icon_row_index = IntProperty(default=-1, update=_icon_row_index_update)
+    KeyOpsWindowProperties.keyops_icon_category = EnumProperty(
         name="Category", items=[(c[0], c[1], f"{c[1]} icons") for c in ICON_CATEGORIES] + [("OTHER", "Other", "Everything else")],
         update=_icon_rows_update)
     sync_keymaps()
@@ -6643,21 +6503,21 @@ def unregister():
     from . import settings_store
     settings_store.flush_now()  # don't lose a change made just before disabling
     _remove_pie_keymaps()
-    del bpy.types.WindowManager.keyops_icon_category
-    del bpy.types.WindowManager.keyops_icon_filter
-    del bpy.types.WindowManager.keyops_icon_rows
-    del bpy.types.WindowManager.keyops_icon_row_index
-    del bpy.types.WindowManager.keyops_paste_command
-    del bpy.types.WindowManager.keyops_export_menus
+    del KeyOpsWindowProperties.keyops_icon_category
+    del KeyOpsWindowProperties.keyops_icon_filter
+    del KeyOpsWindowProperties.keyops_icon_rows
+    del KeyOpsWindowProperties.keyops_icon_row_index
+    del KeyOpsWindowProperties.keyops_paste_command
+    del KeyOpsWindowProperties.keyops_export_menus
     remove_custom_props()
-    del bpy.types.WindowManager.keyops_values
-    del bpy.types.WindowManager.keyops_preview_mode
-    del bpy.types.WindowManager.keyops_menu_filter
-    del bpy.types.WindowManager.keyops_menu_filter_types
-    del bpy.types.WindowManager.keyops_menu_filter_state
-    del bpy.types.WindowManager.keyops_menu_filter_editor
-    del bpy.types.WindowManager.keyops_menu_filter_tag
-    del bpy.types.WindowManager.keyops_script_text
+    del KeyOpsWindowProperties.keyops_values
+    del KeyOpsWindowProperties.keyops_preview_mode
+    del KeyOpsWindowProperties.keyops_menu_filter
+    del KeyOpsWindowProperties.keyops_menu_filter_types
+    del KeyOpsWindowProperties.keyops_menu_filter_state
+    del KeyOpsWindowProperties.keyops_menu_filter_editor
+    del KeyOpsWindowProperties.keyops_menu_filter_tag
+    del KeyOpsWindowProperties.keyops_script_text
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
     menu_canvas.unregister()
@@ -6667,7 +6527,7 @@ def unregister():
 
 def values_to_data(prefs):
     out = []
-    for v in bpy.context.window_manager.keyops_values:
+    for v in bpy.context.window_manager.keyops.keyops_values:
         out.append({"name": v.name, "type": v.vtype, "value": getattr(v, v.field), "owner": v.owner,
                     "choices": v.choices})
     return {"values": out}
@@ -6677,7 +6537,7 @@ def values_from_data(prefs, data, merge):
     global _loading
     _loading = True
     try:
-        vals = bpy.context.window_manager.keyops_values
+        vals = bpy.context.window_manager.keyops.keyops_values
         if not merge:
             vals.clear()
         for entry in data.get("values", []):
@@ -6703,7 +6563,7 @@ def values_from_data(prefs, data, merge):
 def _register_section():
     from . import settings_store
     settings_store.register_section("pie_menus", pies_to_data, pies_from_data, own_file=True,
-                                    schema=PIE_SCHEMA, migrations=PIE_MIGRATIONS)
+                                    schema=PIE_SCHEMA, migrations=PIE_MIGRATIONS, oldest=PIE_OLDEST)
     settings_store.register_section("values", values_to_data, values_from_data, own_file=True, schema=1)
 
 
