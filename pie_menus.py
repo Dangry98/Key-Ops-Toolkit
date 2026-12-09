@@ -547,6 +547,16 @@ _ICONS = set(bpy.types.UILayout.bl_rna.functions["prop"].parameters["icon"].enum
 _KEY_NAMES = {i.identifier: i.name for i in bpy.types.KeyMapItem.bl_rna.properties["type"].enum_items}
 _KEY_NAMES.update({f"BUTTON{n}MOUSE": f"Mouse {n}" for n in range(4, 8)})
 _MODIFIER_KEYS = {"LEFT_CTRL", "RIGHT_CTRL", "LEFT_SHIFT", "RIGHT_SHIFT", "LEFT_ALT", "RIGHT_ALT", "OSKEY"}
+# Keys offered for "While Holding". Blender only remembers a held key for ordinary keyboard keys:
+# mouse buttons, Ctrl/Shift/Alt (their own checkboxes) and window events never count as held.
+HOLD_KEYS = ({"NONE", "SPACE", "TAB", "LEFT_ARROW", "RIGHT_ARROW", "UP_ARROW", "DOWN_ARROW",
+              "ACCENT_GRAVE", "MINUS", "EQUAL", "LEFT_BRACKET", "RIGHT_BRACKET", "SEMI_COLON", "QUOTE",
+              "COMMA", "PERIOD", "SLASH", "BACK_SLASH",
+              "NUMPAD_PERIOD", "NUMPAD_SLASH", "NUMPAD_ASTERIX", "NUMPAD_MINUS", "NUMPAD_PLUS"}
+             | {chr(c) for c in range(ord("A"), ord("Z") + 1)}
+             | {"ZERO", "ONE", "TWO", "THREE", "FOUR", "FIVE", "SIX", "SEVEN", "EIGHT", "NINE"}
+             | {f"NUMPAD_{n}" for n in range(10)}
+             | {f"F{n}" for n in range(1, 13)})
 
 
 _loading = False  # True while pies are read from disk, so reading doesn't trigger a save
@@ -1066,9 +1076,11 @@ class KeyOpsPie(PropertyGroup):
                                        for i, m in enumerate(ONLY_MODES[1:])]) # type: ignore
     key_event: EnumProperty(name="Key Event", items=KEY_EVENTS, update=_sync_update) # type: ignore
     key_mod: EnumProperty(name="While Holding", update=_sync_update,
-                          description="Optional: a second key that must be held, for two-key shortcuts",
+                          description="Optional: a keyboard key that must be held, for two-key shortcuts. "
+                                      "Pressing it still does what that key does in Blender",
                           items=[(i.identifier, "Nothing" if i.identifier == "NONE" else _KEY_NAMES.get(i.identifier, i.name), "")
-                                 for i in bpy.types.KeyMapItem.bl_rna.properties["key_modifier"].enum_items]) # type: ignore
+                                 for i in bpy.types.KeyMapItem.bl_rna.properties["key_modifier"].enum_items
+                                 if i.identifier in HOLD_KEYS]) # type: ignore
     columns: IntProperty(name="Columns", default=2, min=1, max=6, update=_changed) # type: ignore
     tab: StringProperty(name="Tab", default="Toolkit", update=_panels_changed,
                         description="Sidebar panels: the sidebar (N) tab the panel is in. A new name makes a new tab") # type: ignore
@@ -1134,11 +1146,12 @@ class KeyOpsPie(PropertyGroup):
     items: CollectionProperty(type=KeyOpsPieItem) # type: ignore
 
 
-def key_text(pie):
+def key_text(pie, hold=True):
+    """The menu's shortcut as text, e.g. "Ctrl W + Left Mouse". hold=False leaves out the held key."""
     if pie.key in ("", "NONE"):
         return "No key"
     mods = [m for m, on in (("Ctrl", pie.ctrl), ("Shift", pie.shift), ("Alt", pie.alt)) if on]
-    if getattr(pie, "key_mod", "NONE") not in ("NONE", ""):
+    if hold and getattr(pie, "key_mod", "NONE") not in ("NONE", ""):
         mods.append(_KEY_NAMES.get(pie.key_mod, pie.key_mod) + " +")
     return " ".join(mods + [_KEY_NAMES.get(pie.key, pie.key)])
 
@@ -4863,6 +4876,59 @@ class KEYOPS_OT_pie_set_key(Operator):
                 area.tag_redraw()
 
 
+class KEYOPS_OT_pie_set_hold_key(Operator):
+    bl_idname = "keyops.pie_set_hold_key"
+    bl_label = "Set Hold Key"
+    bl_description = ("Click, then press a keyboard key that must be held before the menu's key, for two-key "
+                      "shortcuts like W + Left Mouse. The held key still does what it does in Blender. "
+                      "Esc cancels, Backspace clears")
+    bl_options = {'INTERNAL'}
+
+    capturing = -1
+    index: IntProperty(default=-1, options={'SKIP_SAVE'}) # type: ignore
+    clear: BoolProperty(default=False, options={'SKIP_SAVE'}) # type: ignore
+
+    @classmethod
+    def description(cls, context, props):
+        return "Remove the held key, so the menu's key works alone" if props.clear else cls.bl_description
+
+    def invoke(self, context, event):
+        prefs = get_keyops_prefs()
+        if not 0 <= self.index < len(prefs.pies):
+            return {'CANCELLED'}
+        if self.clear:
+            return self.execute(context)
+        KEYOPS_OT_pie_set_hold_key.capturing = self.index
+        context.window_manager.modal_handler_add(self)
+        KEYOPS_OT_pie_set_key._redraw(context)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        prefs = get_keyops_prefs()  # run directly (not clicked), it can only clear the held key
+        if not self.clear or not 0 <= self.index < len(prefs.pies):
+            return {'CANCELLED'}
+        prefs.pies[self.index].key_mod = "NONE"
+        return {'FINISHED'}
+
+    def modal(self, context, event):
+        if event.value != 'PRESS' or event.type in _MODIFIER_KEYS or "MOUSEMOVE" in event.type or event.type.startswith("TIMER"):
+            return {'RUNNING_MODAL'}
+        prefs = get_keyops_prefs()
+        index = KEYOPS_OT_pie_set_hold_key.capturing
+        KEYOPS_OT_pie_set_hold_key.capturing = -1
+        if 0 <= index < len(prefs.pies):
+            pie = prefs.pies[index]
+            if event.type == 'BACK_SPACE':
+                pie.key_mod = "NONE"
+            elif event.type in HOLD_KEYS:
+                pie.key_mod = event.type
+            elif event.type != 'ESC' and "MOUSE" not in event.type:
+                self.report({'WARNING'}, f"{_KEY_NAMES.get(event.type, event.type)} can't be held: use a letter, "
+                                         "number, F key, Space, Tab, arrow or punctuation key")
+        KEYOPS_OT_pie_set_key._redraw(context)
+        return {'FINISHED'}
+
+
 from bpy_extras.io_utils import ExportHelper, ImportHelper  # noqa: E402
 
 
@@ -6430,6 +6496,34 @@ def _prop_with_help(layout, owner, prop, text, icon, docs_page, hint=""):
     row.operator("wm.url_open", text="", icon='QUESTION').url = DOCS_URL + docs_page
 
 
+def _draw_shortcut_row(prefs, layout, pie):
+    """'Shortcut  [W] + [Left Mouse]': the key to hold first (optional) and the menu's own key, each set by
+    clicking it and pressing a key. Lines up with the property-split rows above it."""
+    index = next((i for i, p in enumerate(prefs.pies) if p.uid == pie.uid), -1)
+    sp = layout.split(factor=0.4)
+    name = sp.row()
+    name.alignment = 'RIGHT'
+    name.label(text="Shortcut")
+    row = sp.row(align=True)
+    hold = row.row(align=True)
+    holding = KEYOPS_OT_pie_set_hold_key.capturing == index
+    has_hold = pie.key_mod not in ("", "NONE")
+    hold.alert = holding
+    hold.active = holding or has_hold
+    hold.operator("keyops.pie_set_hold_key", depress=holding,
+                  text="Press a key..." if holding else (_KEY_NAMES.get(pie.key_mod, pie.key_mod) if has_hold else "Hold...")
+                  ).index = index
+    if has_hold and not holding:
+        clear = hold.operator("keyops.pie_set_hold_key", text="", icon='X')
+        clear.index, clear.clear = index, True
+    row.label(text="", icon='ADD')
+    main = row.row(align=True)
+    capturing = KEYOPS_OT_pie_set_key.capturing == index
+    main.alert = capturing or (pie.enabled and bool(key_conflicts(pie)[0]))
+    main.operator("keyops.pie_set_key", depress=capturing,
+                  text="Press a key..." if capturing else key_text(pie, hold=False)).index = index
+
+
 def draw_menu_settings(prefs, layout, pie):
     """The menu's own settings, folded away."""
     pbox = layout.box()
@@ -6444,7 +6538,7 @@ def draw_menu_settings(prefs, layout, pie):
     if pie.menu_type not in {"PANEL", "STICKY", "MODAL"}:
         c.prop(pie, "key_event", text="Opens On")
     if pie.menu_type != "PANEL":
-        c.prop(pie, "key_mod", text="While Holding")
+        _draw_shortcut_row(prefs, c, pie)
     if pie.menu_type in {"DIALOG", "PANEL"}:
         c.prop(pie, "columns")
     if pie.menu_type == "DIALOG":
@@ -6569,7 +6663,7 @@ classes = (KEYOPS_OT_panel_parent_pick, KEYOPS_MT_pie_submenu, KEYOPS_OT_submenu
            KEYOPS_OT_item_ungroup, KEYOPS_MT_item_wrap,
            KEYOPS_OT_menu_item_move, KEYOPS_OT_slot_make_macro, KEYOPS_OT_macro_step_add, KEYOPS_OT_macro_step_remove,
            KEYOPS_OT_macro_step_move, KEYOPS_OT_operator_params, KEYOPS_PT_menu_preview_mode, KEYOPS_OT_operator_params_reset, KEYOPS_OT_macro_step_params, KEYOPS_OT_pie_new_popup, KEYOPS_OT_pie_move, KEYOPS_OT_component_mode, KEYOPS_OT_slot_swap, KEYOPS_OT_slot_copy, KEYOPS_OT_slot_paste, KEYOPS_OT_pie_filter_popup, KEYOPS_OT_pie_filter_clear, KEYOPS_OT_pie_select, KEYOPS_OT_pie_add, KEYOPS_OT_pie_remove,
-           KEYOPS_OT_pie_reset, KEYOPS_OT_pie_set_key, KEYOPS_OT_pie_preset_popup, KEYOPS_OT_pie_slot_search,
+           KEYOPS_OT_pie_reset, KEYOPS_OT_pie_set_key, KEYOPS_OT_pie_set_hold_key, KEYOPS_OT_pie_preset_popup, KEYOPS_OT_pie_slot_search,
            KEYOPS_OT_pie_slot_select, KEYOPS_PT_icon_palette, KeyOpsIconRow, KEYOPS_UL_icon_rows, KEYOPS_UL_menus, KEYOPS_MT_menu_list_specials, KEYOPS_OT_pie_icon_picker, KEYOPS_OT_panel_icon_picker, KEYOPS_OT_pie_set_icon, KEYOPS_OT_pie_icon_search,
            KEYOPS_OT_settings_export, KEYOPS_OT_settings_import)
 
