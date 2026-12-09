@@ -149,6 +149,11 @@ def register():
 
 
 def unregister():
+    # (the selection options' update can start the timer without the feature switch: stop it whatever started it)
+    if bpy.app.timers.is_registered(selection_option_handler):
+        bpy.app.timers.unregister(selection_option_handler)
+    if register_handler in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(register_handler)
     if BLENDER_VERSION < (5, 2, 0):
         bpy.types.OUTLINER_PT_filter.remove(draw_options_in_outliner)
         bpy.utils.unregister_class(OutlinerClick)

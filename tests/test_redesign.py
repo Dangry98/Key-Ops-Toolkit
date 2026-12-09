@@ -60,6 +60,18 @@ def run():
     F = pkg.features
     PM = pkg.pie_menus
     p = bpy.context.preferences.addons[MOD].preferences
+    W = sys.modules[MOD + ".ui.welcome"]
+
+    # ---- installed from the command line: a new install and an untouched 0.2 look the same without a
+    # window, so the choice waits for the first start with one
+    check("command-line install leaves the first-run choice open", p.prefs_version == 0
+          and W.read_seen().get("undecided") is True, f"{p.prefs_version} {W.read_seen()}")
+    check("...and binds no shortcuts meanwhile", F.live_shortcut_count() == 0, str(F.live_shortcut_count()))
+    # first start with a window, enabled in Preferences (which marks them changed): a new install
+    bpy.context.preferences.is_dirty = True
+    F.migrate(background=False)
+    check("first start with a window decides: new install", p.prefs_version == F.PREFS_VERSION
+          and p.shortcut_style == "ESSENTIALS" and "undecided" not in W.read_seen(), str(W.read_seen()))
 
     # ---- fresh install (before the welcome screen)
     check("fresh install binds zero shortcuts", F.live_shortcut_count() == 0, str(F.live_shortcut_count()))
@@ -70,7 +82,6 @@ def run():
     check("toolkit N-panel registered (original design)", hasattr(bpy.types, "KEYOPS_PT_new_toolkit_panel"))
     tabs = [i.identifier for i in p.bl_rna.properties["ui_tab"].enum_items]
     check("tabs: Features, Pie Menus, Shortcuts last", tabs == ["FEATURES", "PIES", "SHORTCUTS"], str(tabs))
-    W = sys.modules[MOD + ".ui.welcome"]
     BR = sys.modules[MOD + ".ui.branding"]
     if os.path.isfile(W._seen_path()):
         os.remove(W._seen_path())  # a fresh install has no record of screens shown
@@ -93,10 +104,6 @@ def run():
     pie_keys = {(km.name, kmi.type, kmi.shift, kmi.alt) for km, kmi in PM._pie_keymaps}
     check("Blender+ enables Add Objects pie on Shift Alt A", ("3D View Generic", "A", True, True) in pie_keys, str(pie_keys))
     check("viewport pies also win in Object Mode", ("Object Mode", "A", True, True) in pie_keys)
-    mig = PM._migrate_pies_12_to_13({"pies": [{"preset": "add_modifier", "editor": "Window"},
-                                              {"preset": "add_modifier", "editor": "Sculpt"}]})["pies"]
-    check("old Add Modifier menus move from every editor to the 3D Viewport, hand-picked places stay",
-          mig[0]["editor"] == "3D View Generic" and mig[1]["editor"] == "Sculpt", str(mig))
     check("Blender+ does not take Shift S", not any(k[1] == "S" and k[2] for k in pie_keys))
     names = {(km, kmi.type) for km, kmi in active_addon_items()}
     check("Blender+ does NOT take Delete", ("Mesh", "DEL") not in names)
@@ -157,8 +164,8 @@ def run():
     cats = {c for c in PM.icon_categories().values()}
     check("icon palette has category tabs", {"OBJECTS", "MODIFIERS", "EDITING", "VIEW", "KEYS"} <= cats and "ARROWS" not in cats, str(sorted(cats)))
     check("Modifier icons land in the Modifiers tab", PM.icon_categories().get("MOD_ARRAY") == "MODIFIERS" and PM.icon_categories().get("MESH_CUBE") == "OBJECTS")
-    bpy.context.window_manager.keyops_icon_category = "MODIFIERS"
-    check("the category tabs switch the palette category", bpy.context.window_manager.keyops_icon_category == "MODIFIERS")
+    bpy.context.window_manager.keyops.keyops_icon_category = "MODIFIERS"
+    check("the category tabs switch the palette category", bpy.context.window_manager.keyops.keyops_icon_category == "MODIFIERS")
     check("operator search list includes Blender operators", any(i[0] == "O:mesh.primitive_monkey_add" for i in PM._all_operator_items()))
     PM.apply_action(it, "EMPTY")
     check("search: Empty clears a slot", it.kind == "NONE" and it.idname == "")
@@ -224,25 +231,48 @@ def run():
         res = str(e)
     check("importing a wrong file is refused with a clear message", "not a Key Ops settings file" in str(res), str(res))
 
-    # ---- file versioning: old files migrate (with a backup), newer files are never overwritten
+    # ---- file versioning: files from development builds are kept aside, newer files are never overwritten
     import glob
-    v1 = {"format": "keyops-settings", "version": 1, "section": "pie_menus",
+    v1 = {"format": "keyops-settings", "version": 1, "section": "pie_menus", "schema": 1,
           "data": {"pies": [{"uid": "old1", "name": "Old Pie", "enabled": True, "editor": "3D View Generic",
-                             "key": "J", "ctrl": True, "future_field": "keep me",
-                             "items": [{"kind": "OPERATOR", "label": "Cube", "idname": "mesh.primitive_cube_add",
-                                        "props": "", "icon": "MESH_CUBE"}]}]}}
+                             "key": "J", "ctrl": True, "items": []}]}}
     json.dump(v1, open(pie_file, "w"))
-    for f in glob.glob(os.path.join(user_dir, "pie_menus.backup-*")):
+    for f in glob.glob(os.path.join(user_dir, "pie_menus.*-schema*")):
         os.remove(f)
+    got = PM.load_from_disk()
+    check("a file from a development build (older than 0.3's schema) isn't read", not got
+          and "Old Pie" not in [x.name for x in p.pies])
+    check("...and is kept as a copy", len(glob.glob(os.path.join(user_dir, "pie_menus.devbuild-schema1-*"))) == 1)
+    # a current file with a field this version doesn't know (written by a newer minor build): read, field kept
+    cur = {"format": "keyops-settings", "version": 2, "section": "pie_menus", "schema": PM.PIE_SCHEMA,
+           "data": {"pies": [{"uid": "cur1", "name": "Current Pie", "enabled": True, "editor": "3D View Generic",
+                              "key": "J", "ctrl": True, "future_field": "keep me", "menu_type": "PIE",
+                              "items": [{"kind": "OPERATOR", "label": "Cube", "idname": "mesh.primitive_cube_add",
+                                         "props": "", "icon": "MESH_CUBE"}]}],
+                    "presets_seen": list(PM.FIRST_PRESETS)}}
+    json.dump(cur, open(pie_file, "w"))
     PM.load_from_disk()
     names = [x.name for x in p.pies]
-    check("an old (schema 1) file loads and migrates", "Old Pie" in names and p.pies[0].menu_type == "PIE", str(names))
-    check("a backup is kept before migrating", len(glob.glob(os.path.join(user_dir, "pie_menus.backup-schema1-*"))) == 1)
+    check("a 0.3 file loads", "Current Pie" in names, str(names))
     check("presets added since that file appear once, switched off",
           any(x.preset == "view" and not x.enabled for x in p.pies) and sum(x.preset == "view" for x in p.pies) == 1)
+    PM._changed()
+    S.flush_now()
     resaved = json.load(open(pie_file))
-    check("the file is rewritten in the current schema", resaved["schema"] == PM.PIE_SCHEMA)
+    check("the file is saved in the current schema", resaved["schema"] == PM.PIE_SCHEMA)
     check("unknown fields from other versions are kept", resaved["data"]["pies"][0].get("future_field") == "keep me")
+    bad_import = os.path.join(user_dir, "devbuild_export.json")
+    json.dump({"format": "keyops-settings", "version": 2, "sections": {
+        "preferences": {"schema": 1, "data": {"enable_auto_delete": not p.enable_auto_delete}},
+        "pie_menus": {"schema": 3, "data": {"pies": []}}}}, open(bad_import, "w"))
+    before_ad = p.enable_auto_delete
+    try:
+        S.import_file(bad_import)
+        msg = ""
+    except ValueError as e:
+        msg = str(e)
+    check("importing a development build's export is refused, and nothing in it is applied",
+          "development build" in msg and p.enable_auto_delete == before_ad, msg)
 
     # button looks and layout items survive saving, and shape the layout
     m = PM._new_pie(p)
@@ -266,18 +296,6 @@ def run():
     check("button looks are saved and loaded", [PM.item_text(it, "x") for it in m.items][1:3] == ["", ""]
           and m.items[2].same_row and m.items[5].alert and not m.items[5].emboss and m.items[5].height == 1.5
           and m.items[6].setting_style == "CHECKBOX", str(entry["items"][5]))
-    old = {"pies": [{"items": [{"kind": PM.O, "label": "Cube", "icon": "MESH_CUBE", "display": "ICON"},
-                               {"kind": PM.O, "label": "Sphere", "icon": "MESH_UVSPHERE", "display": "TEXT"},
-                               {"kind": PM.O, "label": "Cone", "icon": "MESH_CONE", "display": "AUTO"}]}]}
-    new = PM._migrate_pies_6_to_7(old)["pies"][0]["items"]
-    check("old Icon Only / Text Only items keep their look without the Show setting",
-          new[0]["label"] == "" and new[0]["icon"] == "MESH_CUBE" and new[1]["icon"] == "" and new[1]["label"] == "Sphere"
-          and new[2]["label"] == "Cone" and new[2]["icon"] == "MESH_CONE" and all("display" not in d for d in new), str(new))
-    old = {"pies": [{"items": [{"kind": PM.BOX, "label": "A"}, {"kind": PM.O}, {"kind": PM.BOX, "label": "B"},
-                               {"kind": PM.O}, {"kind": PM.BREAK}, {"kind": PM.O}]}]}
-    kinds = [d["kind"] for d in PM._migrate_pies_6_to_7(old)["pies"][0]["items"]]
-    check("old boxes are closed where they used to end (next box, next column)",
-          kinds == [PM.BOX, PM.O, PM.BOX_END, PM.BOX, PM.O, PM.BOX_END, PM.BREAK, PM.O], str(kinds))
     g = PM._new_pie(p)
     g.name, g.menu_type = "Group Test", "DIALOG"
     for kind, kw in ((PM.BOX, {"group_type": "BOX"}), (PM.BOX, {"group_type": "ROW", "align": True}),
@@ -463,7 +481,7 @@ def run():
     check("commands from the Info editor are understood",
           PM.parse_command("bpy.ops.mesh.primitive_monkey_add(size=2, location=(0, 0, 1))")
           == ("mesh.primitive_monkey_add", "size=2, location=(0, 0, 1)"))
-    bpy.context.window_manager.keyops_paste_command = "bpy.ops.object.shade_smooth()"
+    bpy.context.window_manager.keyops.keyops_paste_command = "bpy.ops.object.shade_smooth()"
     check("pasting a command adds it to the macro", it.steps[-1].idname == "object.shade_smooth")
     S.flush_now()
     saved = json.load(open(pie_file))["data"]["pies"][-1]
@@ -477,9 +495,12 @@ def run():
                                                        "items": []}]}}}
     tmp3 = os.path.join(tempfile.mkdtemp(), "old.json")
     json.dump(old_export, open(tmp3, "w"))
-    bpy.ops.keyops.settings_import(filepath=tmp3, scope="PIES", mode="ADD")
-    check("files exported by an earlier Key Ops still import", any(x.name == "From Old Export" and x.menu_type == "PIE"
-                                                               and len(x.items) == 8 for x in p.pies))
+    try:
+        res = bpy.ops.keyops.settings_import(filepath=tmp3, scope="PIES", mode="ADD")
+    except RuntimeError as e:
+        res = str(e)
+    check("an export from a development build is refused with a clear message, nothing added",
+          "development build" in str(res) and not any(x.name == "From Old Export" for x in p.pies), str(res))
 
     # ---- more menu types
     ts = bpy.context.scene.tool_settings
@@ -524,28 +545,12 @@ def run():
     saved_types = {x["menu_type"] for x in json.load(open(pie_file))["data"]["pies"]}
     check("every menu type is saved", {"PIE", "STACK", "PANEL", "DIALOG", "STICKY", "MODAL"} <= saved_types, str(saved_types))
     v2 = json.load(open(pie_file))
-    v2["schema"] = 2
     for x in v2["data"]["pies"]:
         x.pop("key_event", None); x.pop("only_mode", None)
     json.dump(v2, open(pie_file, "w"))
     PM.load_from_disk()
-    check("schema 2 files upgrade to the current schema", json.load(open(pie_file))["schema"] == PM.PIE_SCHEMA
-          and all(x.key_event == "PRESS" and x.only_mode == "ANY" for x in p.pies))
-    # schema 8: a Q Menu saved from the first, multi-column version comes back as the one-column menu
-    v8 = json.load(open(pie_file))
-    v8["schema"] = 8
-    old_q = next(x for x in v8["data"]["pies"] if x.get("preset") == "q_menu")
-    old_q.update(enabled=True, key="W", alt=True)
-    old_q["items"] = [{"kind": "LABEL", "label": "Cut"}, {"kind": "OPERATOR", "label": "Cutter Tool",
-                       "idname": "wm.tool_set_by_id"}, {"kind": "BREAK"}]
-    json.dump(v8, open(pie_file, "w"))
-    PM.load_from_disk()
-    q = next(x for x in p.pies if x.preset == "q_menu")
-    check("an old Q Menu is rebuilt as one column, key and on/off kept",
-          not any(i.kind in ("BREAK", "LABEL") or i.label == "Cutter Tool" for i in q.items)
-          and any(i.kind == "SUBMENU" for i in q.items) and q.enabled and q.key == "W" and q.alt,
-          str([(i.kind, i.label) for i in q.items][:4]))
-    q.enabled = False
+    check("a saved menu missing optional fields loads with their defaults",
+          all(x.key_event == "PRESS" and x.only_mode == "ANY" for x in p.pies))
 
     # ---- Python, Blender panel and label items, your own values, duplicate, two-key shortcuts
     bpy.ops.keyops.pie_add(menu_type="MENU")
@@ -571,7 +576,7 @@ def run():
     bpy.ops.keyops.slot_set_kind(kind="LABEL")
     check("an item can be a label", m.items[2].kind == "LABEL" and m.items[2].label)
     bpy.ops.keyops.value_add()
-    vals = bpy.context.window_manager.keyops_values
+    vals = bpy.context.window_manager.keyops.keyops_values
     v = vals[-1]
     v.name, v.vtype = "Size", "FLOAT"
     v.float_value = 2.5
@@ -604,17 +609,15 @@ def run():
     check("new item fields are saved", saved["items"][0]["script"] and saved["items"][1]["kind"] == "POPOVER"
           and "key_mod" in saved)
     v3 = json.load(open(pie_file))
-    v3["schema"] = 3
     for x in v3["data"]["pies"]:
         x.pop("key_mod", None)
         for it in x["items"]:
             it.pop("script", None)
     json.dump(v3, open(pie_file, "w"))
     PM.load_from_disk()
-    check("schema 3 files upgrade to the current schema", json.load(open(pie_file))["schema"] == PM.PIE_SCHEMA
-          and all(x.key_mod == "NONE" for x in p.pies))
-    bpy.context.window_manager.keyops_menu_filter = "zzz-no-match"
-    bpy.context.window_manager.keyops_menu_filter = ""
+    check("saved menus and items missing newer fields load with defaults", all(x.key_mod == "NONE" for x in p.pies))
+    bpy.context.window_manager.keyops.keyops_menu_filter = "zzz-no-match"
+    bpy.context.window_manager.keyops.keyops_menu_filter = ""
 
     # ---- Alt Navigation extras (Tablet, Sculpt): Key Ops' own items only, never Blender's keymap
     nav = sys.modules[MOD + ".operators.maya_navigation"]
@@ -670,6 +673,41 @@ def run():
         check("upgrade keeps a pie the user switched on in 0.2 (Workspace)", states["workspace"] is True)
     check("upgrade keeps 0.2 shortcuts on", any(kmi.type == "DEL" and kmi.active for _k, kmi in addon_items()))
     check("upgrade shows no screen (no welcome, no What's New)", sys.modules[MOD + ".ui.welcome"].first_screen(p) is None)
+    check("upgrade keeps 0.2's pie defaults: Add Modifier pie stays off, Add Objects on",
+          states["add_modifier"] is False and states["add_objects"] is True, str(states))
+
+    # ---- untouched 0.2 updated from the command line, then Blender started: keep 0.2's keys, but ask
+    W = sys.modules[MOD + ".ui.welcome"]
+    with F.suspended():
+        p.property_unset("enable_auto_delete")
+    if raw_props:
+        del p["enable_cursor_pie"], p["enable_workspace_pie"]
+    p.prefs_version = p.welcome_version = 0
+    if os.path.isfile(S2.section_path("pie_menus")):
+        os.remove(S2.section_path("pie_menus"))
+    PM.loaded_from_disk = False
+    if os.path.isfile(W._seen_path()):
+        os.remove(W._seen_path())
+    F.migrate()  # the command-line install: no window
+    check("untouched 0.2 updated from the command line: choice left open", p.prefs_version == 0
+          and W.read_seen().get("undecided") is True)
+    bpy.context.preferences.is_dirty = False  # Blender re-enabled it at startup
+    F.migrate(background=False)
+    F.apply_all()
+    check("...first start keeps 0.2's shortcuts", p.shortcut_style == "INDUSTRY"
+          and any(kmi.type == "DEL" and kmi.active for _k, kmi in addon_items()))
+    check("...and shows the welcome screen to choose", W.first_screen(p) == 'WELCOME')
+    W.mark_seen(p)
+    check("...once", W.first_screen(p) is None and "undecided" not in W.read_seen())
+
+    # ---- 0.3 already set up, but Blender's preferences weren't saved: the welcome choice is restored
+    W.write_seen(style="BLENDER_PLUS")
+    p.prefs_version = p.welcome_version = 0
+    bpy.context.preferences.is_dirty = False
+    F.migrate(background=False)
+    check("unsaved preferences: the welcome choice comes back, not an 0.2 upgrade",
+          p.shortcut_style == "BLENDER_PLUS" and p.prefs_version == F.PREFS_VERSION and W.first_screen(p) is None,
+          p.shortcut_style)
 
     # previews draw what the real menus draw
     MC = sys.modules[MOD + ".ui.menu_canvas"]
@@ -716,9 +754,6 @@ def run():
     check("a Maya preset is added with the Marking style", added.pie_style == "MARKING" and PM.uses_marking(added)
           and PM.key_text(added) == "W + Left Mouse", PM.key_text(added))
     check("the style is per pie: other pies keep theirs", not PM.uses_marking(pie) and pie.pie_style == "BLENDER")
-    data = PM._migrate_pies_15_to_16({"pies": [{"preset": "marking_move"}, {"preset": "cursor"}, {"pie_style": "MARKING"}]})
-    check("old saved pies take the style of the old all-pies setting (Maya presets: Marking)",
-          [d["pie_style"] for d in data["pies"]] == ["MARKING", p.pie_style, "MARKING"], str(data))
     addon_utils.disable(MOD, default_set=True)
 
 

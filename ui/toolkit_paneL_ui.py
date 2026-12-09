@@ -1,4 +1,5 @@
 import bpy
+from ..properties import KeyOpsWindowProperties
 from ..utils.pref_utils import get_icon, get_addon_name
 from ..utils.pref_utils import feature_on
 from ..operators.poly_count_list import draw_polycount_list_ui
@@ -10,19 +11,18 @@ from ..operators.toolkit_panel import draw_edit_mode_panel, draw_modifier_panel
 from ..utils.pref_utils import get_keyops_prefs
 BLENDER_VERSION = bpy.app.version
 
-show_object_panel = False
 startup = True
 
 def set_default_panels():
     prefs = get_keyops_prefs()
     wm = bpy.context.window_manager
     if feature_on("toolkit_panel") or feature_on("quick_bake_name") or feature_on("toggle_retopology"):
-        wm.toolkit_panel_mode |= {'OBJECT'}
+        wm.keyops.toolkit_panel_mode |= {'OBJECT'}
 
     if feature_on("edit_toolkit"):
-        wm.toolkit_panel_mode |= {'EDIT'}
+        wm.keyops.toolkit_panel_mode |= {'EDIT'}
     if feature_on("modifier_toolkit"):
-        wm.toolkit_panel_mode |= {'MODIFIERS'}
+        wm.keyops.toolkit_panel_mode |= {'MODIFIERS'}
 
         
 def get_toolkit_panel_items(scene, context):
@@ -103,7 +103,7 @@ def draw_object_panel_clean(self, context):
             grid.operator("object.add_boolean_modifier_operator", text="", icon_value=get_icon(icon)).type = kind
         col.separator(factor=0.4)
         row = col.row(align=False)
-        row.prop(wm, "live_booleans", text="Realtime")
+        row.prop(wm.keyops, "live_booleans", text="Realtime")
         scroll_icon = "EVENT_CAPSLOCK" if BLENDER_VERSION <= (4, 2, 99) else "MOUSE_MMB_SCROLL"
         row.operator("object.boolean_scroll", text="Boolean Scroll", icon=scroll_icon)
 
@@ -178,7 +178,7 @@ def draw_object_panel(self, context):
         row.scale_y = 1.1
         row.scale_x = 1
         row.alignment = 'LEFT'
-        row.prop(wm, "live_booleans", text="Realtime")
+        row.prop(wm.keyops, "live_booleans", text="Realtime")
         old_version = BLENDER_VERSION <= (4, 2, 99)
         if old_version:
             row.operator("object.boolean_scroll", text="Boolean Scroll", icon="EVENT_CAPSLOCK")
@@ -196,24 +196,6 @@ def draw_object_panel(self, context):
     # row.operator("keyops.toolkit_panel", text="low").type = "low"
 
 
-
-def redraw_ui(self, context):
-    for area in bpy.context.screen.areas:
-        if area.type == 'VIEW_3D':
-            for region in area.regions:
-                if region.type == 'UI' and area.ui_type == 'Toolkit':
-                    area.tag_redraw()
-                    break
-
-def update_ui(self, context):
-    global show_object_panel
-    show_object_panel = self.show_object_panel
-    # update the UI when properties change
-    # This function can be used to refresh the UI or perform other actions
-    bpy.app.timers.register(redraw_ui, persistent=True, first_interval=0.01)
-
-
-    # Add a Blender timer to periodically refresh the UI
 
 ev = []
 
@@ -241,9 +223,9 @@ class ToggleToolkitPanelEnum(bpy.types.Operator):
             self.report({'WARNING'}, f"Unknown or disabled toolkit panel: {self.type}")
             return {'CANCELLED'}
         if "shift" in ev:
-            wm.toolkit_panel_mode ^= {self.type}
+            wm.keyops.toolkit_panel_mode ^= {self.type}
         else:
-            wm.toolkit_panel_mode = {self.type}
+            wm.keyops.toolkit_panel_mode = {self.type}
 
         ev = []
         return {'FINISHED'}
@@ -264,7 +246,7 @@ class NewToolkitPanel(bpy.types.Panel):
         return get_toolkit_panel_items(context.scene, context)
 
     def draw_header(self, context):
-        if not context.window_manager.toolkit_panel_mode:
+        if not context.window_manager.keyops.toolkit_panel_mode:
             set_default_panels()
 
         layout = self.layout
@@ -281,7 +263,6 @@ class NewToolkitPanel(bpy.types.Panel):
         row.operator("preferences.addon_show", text="Prefs", icon='PREFERENCES', emboss=True).module = get_addon_name()
 
     def draw(self, context):
-        global show_object_panel
         wm = context.window_manager
         layout = self.layout
         # layout.prop_tabs_enum(scene, "toolkit_panel_mode", icon_only=False)
@@ -296,18 +277,18 @@ class NewToolkitPanel(bpy.types.Panel):
         hidden = 'OBJECT' if in_edit else 'EDIT'
         for item in get_toolkit_panel_items(None, context):
             if item[0] != hidden:
-                row.prop_enum(wm, "toolkit_panel_mode", item[0], text="")
+                row.prop_enum(wm.keyops, "toolkit_panel_mode", item[0], text="")
         prefs = get_keyops_prefs()
         # row = layout.row(align=True)
         # row.scale_x = 12
         # row.scale_y = 1.25
 
-        object = 'OBJECT' in wm.toolkit_panel_mode
-        edit = 'EDIT' in wm.toolkit_panel_mode
-        modifiers = 'MODIFIERS' in wm.toolkit_panel_mode
-        lod = 'LOD' in wm.toolkit_panel_mode
-        cad_decimate = 'CAD_DECIMATE' in wm.toolkit_panel_mode
-        polycount_list = 'POLYCOUNT_LIST' in wm.toolkit_panel_mode
+        object = 'OBJECT' in wm.keyops.toolkit_panel_mode
+        edit = 'EDIT' in wm.keyops.toolkit_panel_mode
+        modifiers = 'MODIFIERS' in wm.keyops.toolkit_panel_mode
+        lod = 'LOD' in wm.keyops.toolkit_panel_mode
+        cad_decimate = 'CAD_DECIMATE' in wm.keyops.toolkit_panel_mode
+        polycount_list = 'POLYCOUNT_LIST' in wm.keyops.toolkit_panel_mode
 
         # row.operator("keyops.toggle_toolkit_panel_enum", text="", icon_value=get_icon("mesh_cube"), depress=object, emboss=object).type = "OBJECT"
         # row.operator("keyops.toggle_toolkit_panel_enum", text="", icon_value=get_icon("modifier"), depress=modifiers, emboss=modifiers).type = "MODIFIERS"
@@ -349,7 +330,7 @@ class NewToolkitPanel(bpy.types.Panel):
 
 
 def register():
-    bpy.types.WindowManager.toolkit_panel_mode = bpy.props.EnumProperty(
+    KeyOpsWindowProperties.toolkit_panel_mode = bpy.props.EnumProperty(
         name="Toolkit Panel Mode",
         description="Manage which panels should show",
         items=get_toolkit_panel_items,
@@ -364,4 +345,4 @@ def register():
 def unregister():
     bpy.utils.unregister_class(NewToolkitPanel)
     bpy.utils.unregister_class(ToggleToolkitPanelEnum)
-    del bpy.types.WindowManager.toolkit_panel_mode
+    del KeyOpsWindowProperties.toolkit_panel_mode

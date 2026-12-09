@@ -119,7 +119,7 @@ class KEYOPS_OT_decal_material_from_image(bpy.types.Operator):
             return {'CANCELLED'}
         image = bpy.data.images.load(self.filepath, check_existing=True)
         mat = make_decal_material(image)
-        context.scene.keyops_decal.material = mat
+        context.scene.keyops.decal.material = mat
         for obj in selected_decals(context):
             if obj.material_slots:
                 obj.material_slots[0].material = mat
@@ -162,7 +162,7 @@ class KEYOPS_OT_decal_snap(bpy.types.Operator):
         return context.mode == 'OBJECT' and bool(selected_decals(context))
 
     def execute(self, context):
-        settings = context.scene.keyops_decal
+        settings = context.scene.keyops.decal
         missed = 0
         for obj in selected_decals(context):
             mw = obj.matrix_world

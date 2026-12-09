@@ -4,6 +4,7 @@ import json
 import os
 
 import bpy
+from ..properties import KeyOpsWindowProperties
 from bpy.props import EnumProperty, StringProperty
 
 from .. import features as F
@@ -52,14 +53,25 @@ def read_seen():
         return {}
 
 
+def write_seen(**fields):
+    """Update the first-run record (seen.json). A field set to None is removed."""
+    data = read_seen()
+    data.update(fields)
+    data = {k: v for k, v in data.items() if v is not None}
+    path = _seen_path()
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
 def mark_seen(p):
     """The welcome screen was shown: never again."""
     p.welcome_version = max(p.welcome_version, F.WELCOME_VERSION)
-    try:
-        with open(_seen_path(), "w", encoding="utf-8") as fh:
-            json.dump({"welcome_version": p.welcome_version}, fh)
-    except OSError:
-        pass
+    write_seen(welcome_version=p.welcome_version, undecided=None)
 
 
 def _find_view3d(context):
@@ -135,9 +147,16 @@ class KEYOPS_OT_welcome(bpy.types.Operator):
 
     choice: EnumProperty(name="Keyboard", default="ESSENTIALS",
                          items=[(sid, name, desc) for sid, name, desc in PRESETS]) # type: ignore
+    _maybe_upgrade = False
 
     def invoke(self, context, event):
-        mark_seen(get_keyops_prefs())  # shown once: as soon as it opens, even if Blender is closed before Get Started
+        p = get_keyops_prefs()
+        # Installed from the command line, Key Ops couldn't tell a new install from an update of 0.2, and kept
+        # 0.2's shortcuts to be safe. Then the welcome screen starts on them and says so.
+        self.__class__._maybe_upgrade = bool(read_seen().get("undecided"))
+        if self._maybe_upgrade and not self.properties.is_property_set("choice"):
+            self.choice = "INDUSTRY"
+        mark_seen(p)  # shown once: as soon as it opens, even if Blender is closed before Get Started
         return context.window_manager.invoke_props_dialog(self, width=560, title="Welcome to Key Ops",
                                                           confirm_text="Get Started")
 
@@ -169,6 +188,10 @@ class KEYOPS_OT_welcome(bpy.types.Operator):
         desc = box.row()
         desc.active = False
         desc.label(text=next(d for sid, _n, d in PRESETS if sid == self.choice))
+        if self._maybe_upgrade:
+            hint = box.row()
+            hint.active = False
+            hint.label(text="Used Key Ops 0.2 before? Industry keeps the shortcuts and pies it had.", icon='INFO')
 
         note = layout.row()
         note.active = False
@@ -182,6 +205,7 @@ class KEYOPS_OT_welcome(bpy.types.Operator):
         p = get_keyops_prefs()
         p.shortcut_style = self.choice
         F.apply_style(self.choice)
+        write_seen(style=self.choice)  # restored if Blender's preferences aren't saved
 
         def open_prefs():
             try:
@@ -222,7 +246,7 @@ class KEYOPS_OT_toggle_feature_card(bpy.types.Operator):
 
     def execute(self, context):
         wm = context.window_manager
-        wm.keyops_open_feature = "" if wm.keyops_open_feature == self.feature_id else self.feature_id
+        wm.keyops.keyops_open_feature = "" if wm.keyops.keyops_open_feature == self.feature_id else self.feature_id
         return {'FINISHED'}
 
 
@@ -378,7 +402,7 @@ classes = (
 def register():
     for cls in classes:
         bpy.utils.register_class(cls)
-    bpy.types.WindowManager.keyops_open_feature = StringProperty()
+    KeyOpsWindowProperties.keyops_open_feature = StringProperty()
 
 
 def unregister():
@@ -386,6 +410,6 @@ def unregister():
         if bpy.app.timers.is_registered(fn):
             bpy.app.timers.unregister(fn)
     branding.unregister()
-    del bpy.types.WindowManager.keyops_open_feature
+    del KeyOpsWindowProperties.keyops_open_feature
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)

@@ -43,12 +43,12 @@ def scene(context):
     bpy.ops.mesh.primitive_cube_add(size=1, location=(0, 0.6, 0.9))
     state["cube"] = context.active_object
     bpy.ops.object.select_all(action='DESELECT')
-    context.scene.keyops_decal.size = 0.6
+    context.scene.keyops.decal.size = 0.6
     bpy.ops.wm.tool_set_by_id(name=D.TOOL_ID)
     r = H.area().spaces.active.region_3d
     r.view_rotation = Euler((0.9, 0, 0.6)).to_quaternion()
     r.view_location = (0, 0, 0.4)
-    r.view_distance = 6
+    r.view_distance = 3.5
 
 
 def plane_point():

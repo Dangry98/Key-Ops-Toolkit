@@ -29,7 +29,8 @@ COLOR_PREVIEW = (0.9608, 0.9451, 0.3020, 1.0)
 COLOR_POINT = (1.0, 1.0, 1.0, 1.0)
 FACTOR_EPSILON = 1e-4
 
-# Per-object BVH cache, cleared whenever the depsgraph updates (mesh edited/moved).
+# Per-object BVH cache, cleared by the next depsgraph update (mesh edited/moved). The handler that clears it is only
+# there while the cache holds something: get_bvh() adds it, and it takes itself out once it has emptied the cache.
 _bvh_cache = {}
 # Preview geometry in world space, written by the gizmo hover test and read by its draw.
 _preview = {"loops": [], "point": None}
@@ -38,6 +39,23 @@ _preview = {"loops": [], "point": None}
 @persistent
 def _clear_cache_handler(scene, depsgraph):
     _bvh_cache.clear()
+    # nothing left to clear: stop listening (not here, Blender is going through the handler list right now)
+    if not bpy.app.timers.is_registered(_stop_clearing):
+        bpy.app.timers.register(_stop_clearing, first_interval=0.0)
+
+
+def _start_clearing():
+    handlers = bpy.app.handlers.depsgraph_update_post
+    if _clear_cache_handler not in handlers:
+        handlers.append(_clear_cache_handler)
+
+
+def _stop_clearing():
+    """Timer safe."""
+    handlers = bpy.app.handlers.depsgraph_update_post
+    if not _bvh_cache and _clear_cache_handler in handlers:
+        handlers.remove(_clear_cache_handler)
+    return None
 
 
 EDGE_FLOW_OP_TYPE = "MESH_OT_set_mesh_edge_flow"
@@ -148,6 +166,7 @@ def get_bvh(obj, bm):
 
     bvh = BVHTree.FromPolygons(coords, polys, all_triangles=False) if polys else None
     _bvh_cache[obj.name] = (key, bvh, face_map)
+    _start_clearing()
     return bvh, face_map
 
 
@@ -806,6 +825,11 @@ def register():
 
 
 def unregister():
+    if bpy.app.timers.is_registered(_stop_clearing):
+        bpy.app.timers.unregister(_stop_clearing)
+    if _clear_cache_handler in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.remove(_clear_cache_handler)
+    _bvh_cache.clear()
     from ..utils.pref_utils import clear_registered_keymaps
     clear_registered_keymaps(registered_fast_loop_cut_keymaps)
     for cls in reversed(classes):
@@ -813,12 +837,10 @@ def unregister():
 
 
 def set_enabled(on):
-    """The tool sits in the toolbar, and its mesh cache is kept fresh, only while the feature is on."""
+    """The tool sits in the toolbar only while the feature is on (its mesh cache handler only while it holds a mesh)."""
     from .merge_tool import remove_stale_tool
     handlers = bpy.app.handlers.depsgraph_update_post
     if on:
-        if _clear_cache_handler not in handlers:
-            handlers.append(_clear_cache_handler)
         try:
             if not hasattr(WorkSpaceFastLoopCut, "_bl_tool"):
                 remove_stale_tool(WorkSpaceFastLoopCut)
@@ -828,6 +850,8 @@ def set_enabled(on):
         return
     if _clear_cache_handler in handlers:
         handlers.remove(_clear_cache_handler)
+    if bpy.app.timers.is_registered(_stop_clearing):
+        bpy.app.timers.unregister(_stop_clearing)
     _bvh_cache.clear()
     _preview["loops"] = []
     _preview["point"] = None
