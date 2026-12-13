@@ -34,7 +34,7 @@ def scene(context):
     for i in range(5):
         bpy.ops.mesh.primitive_cube_add(size=0.5, location=(i, 0, 0))
         context.object.name = f"Box{i}"
-    context.window_manager.toolkit_panel_mode = {'POLYCOUNT_LIST'}
+    context.window_manager.keyops.toolkit_panel_mode = {'POLYCOUNT_LIST'}
     pcl.polycount.clear()
     pcl.get_poly_count(context)
 

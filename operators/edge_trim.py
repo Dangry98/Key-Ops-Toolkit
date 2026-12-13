@@ -30,13 +30,11 @@ LIVE_VERSION = (1, 5)
 # ---------------------------------------------------------------- versions and updates
 
 def live_version(group):
-    """The version of a Edge Trim modifier node group as a tuple: (1, 0) for groups made before versions were stored;
-    development builds stamped 2, 3 or 4 count as (1, 0, n), older than 1.1."""
+    """The version of an Edge Trim modifier node group as a tuple; (1, 0), the oldest, when it has none (groups
+    from early development builds)."""
     value = group.get("keyops_version")
-    if value is None:
+    if value is None or not isinstance(value, str):
         return (1, 0)
-    if isinstance(value, int):
-        return (1, 0, value)
     try:
         return tuple(int(x) for x in str(value).split("."))
     except ValueError:
@@ -66,7 +64,7 @@ def is_outdated(group):
 
 
 def version_text(version):
-    """1.2 for (1, 2); a development build (1, 0, n) shows as 1.0."""
+    """1.2 for (1, 2)."""
     return ".".join(str(x) for x in version[:2])
 
 

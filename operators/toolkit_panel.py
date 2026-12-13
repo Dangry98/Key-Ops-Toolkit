@@ -1,4 +1,5 @@
 import bpy
+from ..properties import KeyOpsWindowProperties
 from ..utils.pref_utils import get_keyops_prefs
 from ..utils.pref_utils import feature_on
 from ..utils.pref_utils import clear_registered_keymaps
@@ -1095,7 +1096,7 @@ class OBJECT_OT_duplicate_linked_modifiers(bpy.types.Operator):
 def toggle_realtime_booleans(self, context):
     # Update callbacks fire on every assignment, not only when the value changes.
     is_registered = ENTERING_TRANSFORM_OT_None_Live_Booleans.is_registered
-    if not bpy.context.window_manager.live_booleans:
+    if not bpy.context.window_manager.keyops.live_booleans:
         if not is_registered:
             bpy.utils.register_class(ENTERING_TRANSFORM_OT_None_Live_Booleans)
     elif is_registered:
@@ -1162,8 +1163,8 @@ def draw_modifier_panel(self, context, draw_header=False):
         if context.mode in {'EDIT_MESH', 'OBJECT'}:
             row = grid.row(align=True)  # (the preview toggle joined to its operation)
             row.operator("keyops.edge_trim_live", text="Edge Trim Modifier", icon_value=get_icon("ops_edge_trim"))
-            if hasattr(context.window_manager, "keyops_trim_preview"):
-                row.prop(context.window_manager, "keyops_trim_preview", text="", icon_value=get_icon("ops_trim_preview"))
+            if hasattr(context.window_manager.keyops, "keyops_trim_preview"):
+                row.prop(context.window_manager.keyops, "keyops_trim_preview", text="", icon_value=get_icon("ops_trim_preview"))
         # a live trim over the selected faces (Edit Mode, face select mode only)
         if context.mode == 'EDIT_MESH' and context.tool_settings.mesh_select_mode[2]:
             row = grid.row(align=False)
@@ -1533,7 +1534,7 @@ def register():
         bpy.utils.register_class(cls)
     register_toolkit_panel_keymaps()
     bpy.types.VIEW3D_MT_object.append(object_menu_duplicate)
-    bpy.types.WindowManager.live_booleans = bpy.props.BoolProperty(name="Realtime Booleans", default=True, description="Wether to calculate Booleons in real time or not, if turned off, it will only calculate once you stoped moving the object, making interaction way smoother", update=toggle_realtime_booleans)
+    KeyOpsWindowProperties.live_booleans = bpy.props.BoolProperty(name="Realtime Booleans", default=True, description="Wether to calculate Booleons in real time or not, if turned off, it will only calculate once you stoped moving the object, making interaction way smoother", update=toggle_realtime_booleans)
 
 
 def unregister():
@@ -1542,6 +1543,6 @@ def unregister():
     clear_registered_keymaps(registered_edit_toolkit_keymaps)
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
-    del bpy.types.WindowManager.live_booleans
+    del KeyOpsWindowProperties.live_booleans
     if ENTERING_TRANSFORM_OT_None_Live_Booleans.is_registered:
         bpy.utils.unregister_class(ENTERING_TRANSFORM_OT_None_Live_Booleans)

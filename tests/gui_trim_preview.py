@@ -95,7 +95,7 @@ def after():
         hud = next((r for r in area.regions if r.type == 'HUD'), None)
         check("Its redo panel is shown", hud is not None and hud.width > 1 and hud.height > 1,
               f"{hud.width}x{hud.height}" if hud else "no HUD")
-        check("Preview is on", bpy.context.window_manager.keyops_trim_preview and pv.is_on())
+        check("Preview is on", bpy.context.window_manager.keyops.keyops_trim_preview and pv.is_on())
         check("Preview drew the trim's UVs on the base color texture", pv._cache["key"] is not None and
               bool(pv._cache["lines"]) and pv._cache["image"] is not None and pv._cache["image"].name == "Sheet",
               str(pv._cache["key"]))
@@ -196,7 +196,7 @@ def resized():
         check("Dragging its top right corner makes it bigger, its bottom left corner staying",
               pv._state["size"] > size0 + 40 and abs(at[0] - bx) < 1 and abs(at[1] - by) < 1,
               f"size {size0:.0f} -> {pv._state['size']:.0f}, at {at}")
-        bpy.context.window_manager.keyops_trim_preview = False
+        bpy.context.window_manager.keyops.keyops_trim_preview = False
         check("Turning it off removes the drawing", not pv.is_on())
     except Exception:
         traceback.print_exc()

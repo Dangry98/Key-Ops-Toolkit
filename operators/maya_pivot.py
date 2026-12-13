@@ -1,4 +1,5 @@
 import bpy.types, math, mathutils
+from ..properties import KeyOpsWindowProperties
 from mathutils import Matrix
 from ..utils.pref_utils import get_keyops_prefs
 from ..utils.pref_utils import feature_on
@@ -62,7 +63,7 @@ def reset_pivot(context):
     
     if current_active_tool:
         bpy.ops.wm.tool_set_by_id(name=current_active_tool)
-    context.window_manager.show_3d_gizmo = False
+    context.window_manager.keyops.show_3d_gizmo = False
 
 pivot_key_held = False  # True while the pivot key is held in Hold mode
 
@@ -100,7 +101,7 @@ def should_show_pivot_gizmo(context):
     if prefs.maya_pivot_experimental:
         return (
             (context.mode in {'OBJECT'} and show_gizmo and context.scene.tool_settings.use_transform_data_origin) or
-            (context.mode in {'EDIT_MESH'} and wm.show_3d_gizmo and prefs.maya_pivot_in_edit_mode)
+            (context.mode in {'EDIT_MESH'} and wm.keyops.show_3d_gizmo and prefs.maya_pivot_in_edit_mode)
         )
     else:
         return False
@@ -146,7 +147,7 @@ def edit_mode_pivot_release(context, skip_set_tool=False):
     wm = bpy.context.window_manager
     if current_active_tool and not skip_set_tool:
         bpy.ops.wm.tool_set_by_id(name=current_active_tool)
-    wm.show_3d_gizmo = False
+    wm.keyops.show_3d_gizmo = False
     # context.area.tag_redraw()
     toggle_deafult_gizmos(context, hide=False)
     reset_grease_pencil_keymap(context)
@@ -251,7 +252,7 @@ class PivotPress(bpy.types.Operator):
                     context.scene.transform_orientation_slots[0].type = 'GLOBAL'
 
                     bpy.ops.view3d.snap_cursor_to_selected()
-                    wm.show_3d_gizmo = False
+                    wm.keyops.show_3d_gizmo = False
                     # reset 3d cursor rotation, since it hard to reset it with the gizmo
                     context.scene.cursor.rotation_euler = mathutils.Euler((0, 0, 0), 'XYZ')
                     reset_grease_pencil_keymap(context)
@@ -260,7 +261,7 @@ class PivotPress(bpy.types.Operator):
                 else:
                     bpy.ops.object.origin_set(type='ORIGIN_GEOMETRY', center='BOUNDS')
                     tool_settings.use_transform_data_origin = False
-                    wm.show_3d_gizmo = False
+                    wm.keyops.show_3d_gizmo = False
                     toggle_oriantation_and_pivot_point(context, set=False)
 
                 return {'FINISHED'}
@@ -268,7 +269,7 @@ class PivotPress(bpy.types.Operator):
             if context.mode == 'OBJECT':
                 if self.type == 'PivotPress':
                     toggle_deafult_gizmos(context, hide=True)
-                    wm.show_3d_gizmo = True
+                    wm.keyops.show_3d_gizmo = True
 
                     if pivot_behavior == 'TOGGLE':
                         tool_settings.use_transform_data_origin = not tool_settings.use_transform_data_origin
@@ -310,7 +311,7 @@ class PivotPress(bpy.types.Operator):
                         props.orientation = 'GEOM'
 
                         context.area.tag_redraw()
-                        wm.show_3d_gizmo = True
+                        wm.keyops.show_3d_gizmo = True
                         toggle_oriantation_and_pivot_point(context, set=True)
 
                         context.scene.transform_orientation_slots[0].type = 'CURSOR'
@@ -328,7 +329,7 @@ def register():
     bpy.utils.register_class(ResetButton)
     bpy.utils.register_class(GizmoMayaPivotTransform)
     register_maya_pivot_keymaps()
-    bpy.types.WindowManager.show_3d_gizmo = bpy.props.BoolProperty(
+    KeyOpsWindowProperties.show_3d_gizmo = bpy.props.BoolProperty(
         name="Pivot Gizmo",
         description="Show 3D Cursor Gizmo",
         default=False)
@@ -340,8 +341,8 @@ def unregister():
     bpy.utils.unregister_class(MayaPivotGizmoGroup)
     bpy.utils.unregister_class(ResetButton)
     bpy.utils.unregister_class(GizmoMayaPivotTransform)
-    if hasattr(bpy.types.WindowManager, "show_3d_gizmo"):
-        del bpy.types.WindowManager.show_3d_gizmo
+    if hasattr(KeyOpsWindowProperties, "show_3d_gizmo"):
+        del KeyOpsWindowProperties.show_3d_gizmo
 
 class GizmoMayaPivotTransform(bpy.types.Operator):
     bl_description = "Rotate Pivot"

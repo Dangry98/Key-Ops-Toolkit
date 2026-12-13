@@ -22,6 +22,7 @@ import time
 
 import blf
 import bpy
+from ..properties import KeyOpsWindowProperties
 import gpu
 from gpu_extras.batch import batch_for_shader
 
@@ -2362,6 +2363,7 @@ class Canvas:
         self.pad = 0              # how far the marker rows reach beyond the rect
         self.height = None        # pixels from the bottom of the top marker to the top of the bottom marker
         self.x_hint = None
+        self.found = None         # where the canvas was found last time (see _still_there)
         self.scene = None
         self.pie = None
         self.hover = None
@@ -2427,7 +2429,7 @@ def draw_layout(layout, context, pie, prefs):
     col = layout.column(align=True)
     top = col.row(align=True)
     top.scale_y = MARK_SCALE
-    top.prop(wm, "keyops_canvas_mark_top", text="")
+    top.prop(wm.keyops, "keyops_canvas_mark_top", text="")
     rows = (len(st.icons) + ICONS_PER_ROW - 1) // ICONS_PER_ROW
     for r in range(rows):
         row = col.row(align=True)
@@ -2442,7 +2444,7 @@ def draw_layout(layout, context, pie, prefs):
     body.label(text="")
     bottom = col.row(align=True)
     bottom.scale_y = MARK_SCALE
-    bottom.prop(wm, "keyops_canvas_mark_bottom", text="")
+    bottom.prop(wm.keyops, "keyops_canvas_mark_bottom", text="")
 
 
 # ---------------------------------------------------------------- finding the area on screen
@@ -2474,9 +2476,74 @@ def _read_row(fb, vp, y, w):
     return [buf[0][i] for i in range(w)]
 
 
+def _bounds(top, bottom, st):
+    """(x0, y0, x1, y1) of the canvas from its marker runs, or None. Measures st.height when both show."""
+    if top and bottom:
+        y1, y0 = top[0] - 1, bottom[1] + 1     # inside the canvas: below the top marker, above the bottom one
+        st.height = y1 - y0
+    elif top:
+        if st.height is None:
+            return None
+        y1 = top[0] - 1
+        y0 = y1 - st.height
+    else:
+        if st.height is None:
+            return None
+        y0 = bottom[1] + 1
+        y1 = y0 + st.height
+    return y0, y1
+
+
+def _still_there(st, region, fb, vp):
+    """The canvas where it was found last time: checked with one small read of the screen (a column through
+    both markers and the background spot) instead of searching. None when anything moved or changed size."""
+    c = st.found
+    if c is None or c["size"] != (region.width, region.height):
+        return None
+    top, bottom, x, sy = c["top"], c["bottom"], c["x"], c["sy"]
+    h = region.height
+    lo = max(0, min([sy] + [r[0] - 1 for r in (top, bottom) if r]))
+    hi = min(h - 1, max([sy] + [r[1] + 1 for r in (top, bottom) if r]))
+    col = _read_col_span(fb, vp, x, lo, hi - lo + 1)
+    for run, ref in ((top, MARK_TOP), (bottom, MARK_BOTTOM)):
+        if not run:
+            continue
+        a, b = run
+        if not all(_is(col[y - lo], ref) for y in (a, b, (a + b) // 2)):
+            return None
+        # its edges: anything that moved it (scrolling) shows here
+        if (a > 0 and _is(col[a - 1 - lo], ref)) or (b < h - 1 and _is(col[b + 1 - lo], ref)):
+            return None
+    # and its sides: a marker row ends exactly where it did
+    run, ref = (top, MARK_TOP) if top else (bottom, MARK_BOTTOM)
+    ym = (run[0] + run[1]) // 2
+    x0, _y0, x1, _y1 = c["rect"]
+    for xa, inside_first in ((x0, False), (x1 - 1, True)):
+        if not 0 <= xa < region.width - 1:
+            return None
+        pair = fb.read_color(vp[0] + xa, vp[1] + ym, 2, 1, 4, 0, 'FLOAT')[0]
+        if _is(pair[0], ref) != inside_first or _is(pair[1], ref) == inside_first:
+            return None
+    bg = tuple(col[sy - lo])
+    if any(abs(bg[k] - c["bg"][k]) > 1e-3 for k in range(3)):
+        return None  # the theme changed: search again, so the icons are picked up again too
+    return c["rect"], (fb, vp, top, bottom, c["mt"]), c["bg"]
+
+
+def _read_col_span(fb, vp, x, y, n):
+    buf = fb.read_color(vp[0] + x, vp[1] + y, 1, n, 4, 0, 'FLOAT')
+    return [buf[i][0] for i in range(n)]
+
+
 def _locate(st, region):
+    """(rect, (framebuffer, viewport, top run, bottom run, marker height), background colour) of the canvas on
+    screen, found by the marker colours the layout drew, or None."""
     fb = gpu.state.active_framebuffer_get()
     vp = gpu.state.viewport_get()
+    quick = _still_there(st, region, fb, vp)
+    if quick is not None:
+        return quick
+    st.found = None
     w, h = region.width, region.height
     xs = ([st.x_hint] if st.x_hint else []) + [int(w * k / 10) for k in range(1, 10)]
     top = bottom = None
@@ -2497,22 +2564,21 @@ def _locate(st, region):
         return None
     x0, x1 = xr[0] - 1, xr[1] + 1
     st.x_hint = (x0 + x1) // 2
-    if top and bottom:
-        y1, y0 = top[0] - 1, bottom[1] + 1     # inside the canvas: below the top marker, above the bottom one
-        st.height = y1 - y0
-    elif top:
-        if st.height is None:
-            return None
-        y1 = top[0] - 1
-        y0 = y1 - st.height
-    else:
-        if st.height is None:
-            return None
-        y0 = bottom[1] + 1
-        y1 = y0 + st.height
+    ys = _bounds(top, bottom, st)
+    if ys is None:
+        return None
+    y0, y1 = ys
     # the marker rows themselves, painted over too
     mt = (top[1] - top[0] + 1) if top else 4
-    return (x0, y0, x1, y1), (fb, vp, top, bottom, mt)
+    # the background colour, from a spot in the area that's on screen (in the middle column: icons sit on the
+    # left, the background spot is at the bottom)
+    sy = max(0, min(h - 1, y0 + 4 if y0 + 4 >= 0 else y1 - 4))
+    bg = _sample(fb, vp, st.x_hint, sy)
+    rect = (x0, y0, x1, y1)
+    if 0 <= st.x_hint < w:
+        st.found = {"size": (w, h), "top": top, "bottom": bottom, "x": st.x_hint, "sy": sy, "bg": bg,
+                    "rect": rect, "mt": mt}
+    return rect, (fb, vp, top, bottom, mt), bg
 
 
 def _sample(fb, vp, x, y):
@@ -2551,13 +2617,10 @@ def _draw():
             st.wanted = False  # not on screen: stop looking until the layout draws the preview again
         return
     st.misses = 0
-    (x0, y0, x1, y1), (fb, vp, top, bottom, mt) = found
+    (x0, y0, x1, y1), (fb, vp, top, bottom, mt), bg = found
     if _debug_no_paint:
         return
     u = unit()
-    # the background colour, from a corner of the area that's on screen (the right end: icons sit on the left)
-    sy = y0 + 4 if y0 + 4 >= 0 else y1 - 4
-    bg = _sample(fb, vp, x1 - 4, max(0, min(region.height - 1, sy)))
     # pick up the icons the layout drew under the top marker
     want = [n for n in st.icons if n not in _icons.tex]
     key = (ui_scale(), tuple(round(c, 3) for c in bg[:3]), bpy.context.preferences.themes[0].user_interface.wcol_regular.text[:])
@@ -3074,11 +3137,11 @@ def register():
     global _handle, _stop
     _stop = False
     bpy.utils.register_class(KEYOPS_OT_menu_canvas)
-    wm = bpy.types.WindowManager
+    wm_type = KeyOpsWindowProperties
     # fixed colours: a click on a marker can't change them (set does nothing)
-    wm.keyops_canvas_mark_top = bpy.props.FloatVectorProperty(
+    wm_type.keyops_canvas_mark_top = bpy.props.FloatVectorProperty(
         subtype='COLOR_GAMMA', size=3, get=lambda self: MARK_TOP, set=lambda self, value: None, options={'SKIP_SAVE'})
-    wm.keyops_canvas_mark_bottom = bpy.props.FloatVectorProperty(
+    wm_type.keyops_canvas_mark_bottom = bpy.props.FloatVectorProperty(
         subtype='COLOR_GAMMA', size=3, get=lambda self: MARK_BOTTOM, set=lambda self, value: None, options={'SKIP_SAVE'})
     _handle = bpy.types.SpacePreferences.draw_handler_add(_draw_callback, (), 'WINDOW', 'POST_PIXEL')
 
@@ -3096,8 +3159,8 @@ def unregister():
     _running.clear()
     _icons.tex.clear()
     _icons.key = None
-    wm = bpy.types.WindowManager
+    wm_type = KeyOpsWindowProperties
     for name in ("keyops_canvas_mark_top", "keyops_canvas_mark_bottom"):
-        if hasattr(wm, name):
-            delattr(wm, name)
+        if hasattr(wm_type, name):
+            delattr(wm_type, name)
     bpy.utils.unregister_class(KEYOPS_OT_menu_canvas)

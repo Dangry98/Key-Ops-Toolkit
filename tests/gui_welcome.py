@@ -70,6 +70,18 @@ def after_cancel(c):
     check("Esc closes it without changing the preset", prefs().shortcut_style == "INDUSTRY", prefs().shortcut_style)
 
 
+def maybe_upgrade(c):
+    W.write_seen(welcome_version=None, undecided=True)  # installed from the command line: new or 0.2, unknown
+    prefs().welcome_version = 0
+    results["log"] = len(c.window_manager.windows)
+
+
+def after_maybe_upgrade(c):
+    check("command-line install: the welcome screen starts on Industry and says why (drawn without errors)",
+          W.KEYOPS_OT_welcome._maybe_upgrade and prefs().shortcut_style == "INDUSTRY")
+    check("...and is done with once seen", "undecided" not in W.read_seen() and W.first_screen(prefs()) is None)
+
+
 results = {}
 steps = [("wait", 0.5), ("key", 'ESC'), ("move", 0.5, 0.5, 0.1), ("click", 'LEFTMOUSE'), ("wait", 0.5),  # splash
          ("call", fresh),
@@ -83,6 +95,8 @@ if SHOTS:
 steps += [("key", 'RET'), ("wait", 1.0), ("call", after_get_started("INDUSTRY")), ("wait", 0.5),
           ("call", open_welcome("BLENDER_PLUS")), ("wait", 0.8), ("key", 'ESC'), ("wait", 0.5),
           ("call", after_cancel),
+          ("call", maybe_upgrade), ("call", open_welcome()), ("wait", 0.8), ("key", 'ESC'), ("wait", 0.5),
+          ("call", after_maybe_upgrade),
           ("call", lambda c: F.apply_style("ESSENTIALS")),
           ("call", lambda c: print("ALLDONE", flush=True))]
 H.run(steps)

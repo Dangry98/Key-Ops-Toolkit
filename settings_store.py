@@ -29,16 +29,17 @@ _read_only = {}  # name -> reason; set when a file came from a newer Key Ops, so
 _notices = []    # short messages for the preferences (backups made, files set aside)
 
 
-def register_section(name, save, load, own_file=True, schema=1, migrations=None):
+def register_section(name, save, load, own_file=True, schema=1, migrations=None, oldest=1):
     """Register a settings section.
 
     save(prefs) -> dict and load(prefs, data, merge) turn the settings into plain data and back.
     schema is the current version of this section's data. migrations maps an old schema number
     to a function that upgrades data from that version to the next one, so files from any older
-    version are brought up to date step by step.
+    version are brought up to date step by step. oldest: the oldest schema a released Key Ops wrote; files
+    older than that (from development builds) are kept as a copy and not read.
     own_file: keep the section in <name>.json and save it whenever it changes."""
     _sections[name] = {"save": save, "load": load, "file": own_file, "schema": schema,
-                       "migrations": dict(migrations or {})}
+                       "migrations": dict(migrations or {}), "oldest": oldest}
 
 
 def sections():
@@ -157,6 +158,10 @@ def load_section(name):
 
     schema = int(payload.get("schema", 1))
     data = payload.get("data", {})
+    if schema < sec["oldest"]:
+        print(f"Key Ops: {name}.json is from a development build of Key Ops and can't be read; using defaults")
+        _set_aside(path, f"devbuild-schema{schema}")
+        return False
     if schema > sec["schema"]:
         _read_only[name] = f"{name}.json was saved by a newer Key Ops ({payload.get('written_by', '?')}). " \
                            "Changes won't be saved to it until you update."
@@ -231,17 +236,23 @@ def import_file(path, merge=False, names=None):
         raise ValueError("This is not a Key Ops settings file")
     if bundle.get("version", 1) > FORMAT_VERSION:
         raise ValueError("This file was made by a newer Key Ops. Update Key Ops to import it")
+    if bundle.get("version", 1) < 2:
+        raise ValueError("This file was made by a development build of Key Ops and can't be imported")
     prefs = get_keyops_prefs()
-    done = []
+    todo = []
     for name, entry in bundle.get("sections", {}).items():
-        if name not in _sections or (names is not None and name not in names):
+        if name not in _sections or (names is not None and name not in names) or not isinstance(entry, dict):
             continue
         sec = _sections[name]
-        if bundle.get("version", 1) < 2:  # version 1 files stored the data directly
-            entry = {"schema": 1, "data": entry}
         schema = int(entry.get("schema", 1))
+        label = name.replace('_', ' ')
         if schema > sec["schema"]:
-            raise ValueError(f"The {name.replace('_', ' ')} in this file need a newer Key Ops")
+            raise ValueError(f"The {label} in this file need a newer Key Ops")
+        if schema < sec["oldest"]:
+            raise ValueError(f"The {label} in this file are from a development build of Key Ops and can't be imported")
+        todo.append((name, sec, entry, schema))
+    done = []
+    for name, sec, entry, schema in todo:  # checked first, so a file is imported whole or not at all
         data = migrate(name, entry.get("data", {}), schema)
         sec["load"](prefs, data, merge)
         if sec["file"]:

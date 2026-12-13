@@ -75,49 +75,98 @@ def _shader():
 
 _smooth = True  # anti-aliased edges and lines for the menu being drawn (set per draw from the look)
 
+# Shapes aren't sent to the GPU one by one: a run of fills (or of lines of one width) is gathered and drawn as
+# one batch, so a menu is a handful of draw calls instead of a hundred. Text, or another kind of shape, sends
+# what was gathered first (_flush), so the order on screen is unchanged. Every drawing function other code
+# calls flushes before it returns, so nothing is left waiting when other code draws next.
+_queue = {"kind": None, "key": None, "pos": [], "col": [], "idx": []}
 
-def _poly(points, color, width=1.0, closed=False):
-    """A line through the points: smooth (anti-aliased) or crisp."""
-    pts = list(points) + ([points[0]] if closed else [])
-    if len(pts) < 2:
+
+def _flush():
+    q = _queue
+    if not q["pos"]:
+        q["kind"] = None
         return
-    gpu.state.blend_set('ALPHA')
-    if _smooth:
+    gpu.state.blend_set('ALPHA')  # blf.draw turns blending off when it's done
+    if q["kind"] == "fill":
+        sh = gpu.shader.from_builtin('SMOOTH_COLOR')
+        batch = batch_for_shader(sh, 'TRIS', {"pos": q["pos"], "color": q["col"]}, indices=q["idx"])
+        sh.bind()
+    else:
+        width, smooth = q["key"]
         region = bpy.context.region
-        sh = gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR')
-        batch = batch_for_shader(sh, 'LINE_STRIP', {"pos": pts})
+        sh = gpu.shader.from_builtin('POLYLINE_FLAT_COLOR')
+        batch = batch_for_shader(sh, 'LINES', {"pos": q["pos"], "color": q["col"]})
         sh.bind()
         sh.uniform_float("viewportSize", (region.width, region.height))
         sh.uniform_float("lineWidth", width)
-        sh.uniform_float("color", color)
         try:
-            sh.uniform_bool("lineSmooth", True)
+            sh.uniform_bool("lineSmooth", smooth)
         except (ValueError, AttributeError):
             pass  # smooth is the default where the setting doesn't exist
-        batch.draw(sh)
-        return
-    sh = _shader()
-    batch = batch_for_shader(sh, 'LINE_STRIP', {"pos": pts})
-    gpu.state.line_width_set(width)
-    sh.bind()
-    sh.uniform_float("color", color)
     batch.draw(sh)
-    gpu.state.line_width_set(1.0)
+    q["kind"] = q["key"] = None
+    q["pos"], q["col"], q["idx"] = [], [], []
+
+
+def _queue_for(kind, key=None):
+    q = _queue
+    if q["kind"] != kind or q["key"] != key:
+        _flush()
+        q["kind"], q["key"] = kind, key
+    return q
+
+
+def _line(points, color, width=1.0, closed=False):
+    """Queue a line through the points: smooth (anti-aliased) or crisp."""
+    pts = list(points) + ([points[0]] if closed and points else [])
+    if len(pts) < 2:
+        return
+    q = _queue_for("line", (float(width), bool(_smooth)))
+    pos = q["pos"]
+    for k in range(len(pts) - 1):  # a strip as separate segments, so runs of lines share one batch
+        pos.append(pts[k])
+        pos.append(pts[k + 1])
+    q["col"].extend([tuple(color)] * (2 * (len(pts) - 1)))
+
+
+def _poly(points, color, width=1.0, closed=False):
+    """A line through the points: smooth (anti-aliased) or crisp. Drawn right away."""
+    _line(points, color, width, closed)
+    _flush()
 
 
 def _fill(verts, indices, color):
-    gpu.state.blend_set('ALPHA')  # blf.draw turns blending off when it's done
-    sh = _shader()
-    batch = batch_for_shader(sh, 'TRIS', {"pos": verts}, indices=indices)
-    sh.bind()
-    sh.uniform_float("color", color)
-    batch.draw(sh)
+    q = _queue_for("fill")
+    base = len(q["pos"])
+    q["pos"].extend(verts)
+    q["col"].extend([tuple(color)] * len(verts))
+    q["idx"].extend((a + base, b + base, c + base) for a, b, c in indices)
 
 
 def _tri(points, color):
     _fill(points, [(0, 1, 2)], color)
     if _smooth:
-        _poly(points, color, 1.0, closed=True)
+        _line(points, color, 1.0, closed=True)
+
+
+_arcs = {}  # (start angle, segments) -> the quarter circle's (cos, sin) steps, worked out once
+_fans = {}  # point count -> triangle fan indices around a centre vertex
+
+
+def _arc(a0, segments):
+    got = _arcs.get((a0, segments))
+    if got is None:
+        got = _arcs[(a0, segments)] = [(math.cos(math.radians(a0 + 90 * k / segments)),
+                                        math.sin(math.radians(a0 + 90 * k / segments))) for k in range(segments + 1)]
+    return got
+
+
+def _fan(n):
+    got = _fans.get(n)
+    if got is None:
+        got = _fans[n] = [(0, i, i % n + 1) for i in range(1, n + 1)]
+    return got
 
 
 def _rounded_outline(x, y, w, h, r, segments=10):
@@ -126,42 +175,47 @@ def _rounded_outline(x, y, w, h, r, segments=10):
         return [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
     pts = []
     for cx, cy, a0 in ((x + w - r, y + r, -90), (x + w - r, y + h - r, 0), (x + r, y + h - r, 90), (x + r, y + r, 180)):
-        for k in range(segments + 1):
-            a = math.radians(a0 + 90 * k / segments)
-            pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+        pts.extend([(cx + r * c, cy + r * s) for c, s in _arc(a0, segments)])
     return pts
 
 
-def _rounded(x, y, w, h, r, color, edge=None):
+def _rounded(x, y, w, h, r, color, edge=None, smooth_edge=True):
     """A filled box with rounded corners; smooth edges in the edge colour (or its own) when anti-aliasing."""
     pts = _rounded_outline(x, y, w, h, r)
-    verts = [(x + w / 2, y + h / 2)] + pts
-    _fill(verts, [(0, i, i % len(pts) + 1) for i in range(1, len(pts) + 1)], color)
-    if _smooth:
-        _poly(pts, edge or color, 1.0, closed=True)
+    _fill([(x + w / 2, y + h / 2)] + pts, _fan(len(pts)), color)
+    if _smooth and smooth_edge:
+        _line(pts, edge or color, 1.0, closed=True)
 
 
 def _shadow(x, y, w, h, r, strength=0.22, size=5.0):
-    """A soft drop shadow under a box, like Blender's menus."""
+    """A soft drop shadow under a box, like Blender's menus: stacked see-through layers (their edges are
+    soft already, so they get no anti-aliasing line)."""
     steps = 5
     for i in range(steps, 0, -1):
         grow = size * i / steps
         a = strength * (1 - (i - 1) / steps) / steps * 2
-        _rounded(x - grow, y - grow - 1.5, w + 2 * grow, h + 2 * grow, r + grow, (0, 0, 0, a))
+        _rounded(x - grow, y - grow - 1.5, w + 2 * grow, h + 2 * grow, r + grow, (0, 0, 0, a), smooth_edge=False)
+
+
+_circles = {}  # segments -> unit circle (cos, sin) steps
 
 
 def _circle_points(cx, cy, r, segments=32):
-    return [(cx + r * math.cos(a), cy + r * math.sin(a)) for a in (i * 2 * math.pi / segments for i in range(segments))]
+    unit = _circles.get(segments)
+    if unit is None:
+        unit = _circles[segments] = [(math.cos(i * 2 * math.pi / segments), math.sin(i * 2 * math.pi / segments))
+                                     for i in range(segments)]
+    return [(cx + r * c, cy + r * s) for c, s in unit]
 
 
 def _disc(cx, cy, r, fill, outline, segments=32):
     pts = _circle_points(cx, cy, r, segments)
-    _fill([(cx, cy)] + pts, [(0, i, i % segments + 1) for i in range(1, segments + 1)], fill)
-    _poly(pts, outline, 1.0, closed=True)
+    _fill([(cx, cy)] + pts, _fan(segments), fill)
+    _line(pts, outline, 1.0, closed=True)
 
 
 def _circle(cx, cy, r, color, width=1.5, segments=32):
-    _poly(_circle_points(cx, cy, r, segments), color, width, closed=True)
+    _line(_circle_points(cx, cy, r, segments), color, width, closed=True)
 
 
 class Level:
@@ -353,6 +407,7 @@ def draw_marking_centre(x, y, look, s, colours):
         _disc(x, y, 6 * s, centre_c, border)
     else:
         _circle(x, y, 5 * s, centre_c, 1.5 * s)
+    _flush()
 
 
 def draw_marking_boxes(boxes, look, s, colours, dim=()):
@@ -381,6 +436,7 @@ def draw_marking_boxes(boxes, look, s, colours, dim=()):
             _rounded(bx, by, bw, bh, r, fill)
         colour = high_text_c if selected else text_c
         colour = colour[:3] + (colour[3] * fade,)
+        _flush()  # the box under the text first
         blf.color(0, *colour)
         tx = bx + (bw - arrow - w) / 2 if look.marking_text_align == "CENTER" else bx + pad
         blf.position(0, tx, by + (bh - size * 0.72) / 2, 0)
@@ -388,6 +444,7 @@ def draw_marking_boxes(boxes, look, s, colours, dim=()):
         if sub:  # a small triangle for items that open another marking menu
             ax, ay, t = bx + bw - 10 * s, by + bh / 2, 3.5 * s
             _tri(((ax - t * 0.7, ay - t), (ax - t * 0.7, ay + t), (ax + t * 0.7, ay)), colour)
+    _flush()
 
 
 _open = []  # the open marking menu's state (at most one), so it can be cleaned up from anywhere
@@ -488,6 +545,18 @@ class WM_OT_keyops_marking_menu(bpy.types.Operator):
         st = self.st
         if st not in _open:  # cleaned up from elsewhere
             return {'CANCELLED'}
+        if event.type == 'TIMER':
+            # the timer is only there to show the menu once the key has been held a moment: one redraw then,
+            # not a redraw every tick (mouse moves redraw by themselves)
+            if st.timer is not None and time.time() - st.start >= getattr(_look(), "marking_delay", SHOW_DELAY):
+                try:
+                    context.window_manager.event_timer_remove(st.timer)
+                except (ValueError, ReferenceError):
+                    pass
+                st.timer = None
+                if context.area:
+                    context.area.tag_redraw()
+            return {'RUNNING_MODAL'}
         if context.area:
             context.area.tag_redraw()
         if event.type == 'MOUSEMOVE':

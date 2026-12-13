@@ -1,4 +1,5 @@
 import bpy
+from ..properties import KeyOpsWindowProperties
 import bmesh
 import gpu
 from gpu_extras.batch import batch_for_shader
@@ -90,34 +91,34 @@ def get_modifier_mode(ctrl, shift, alt, fallback_mode):
 
 
 def get_preview_mode(wm, ctrl=False, shift=False, alt=False):
-    return get_modifier_mode(ctrl, shift, alt, wm.keyops_fast_mirror_mode)
+    return get_modifier_mode(ctrl, shift, alt, wm.keyops.keyops_fast_mirror_mode)
 
 
 def get_preview_mode_from_wm_state(wm):
     return get_preview_mode(
         wm,
-        getattr(wm, "keyops_fast_mirror_ctrl", False),
-        getattr(wm, "keyops_fast_mirror_shift", False),
-        getattr(wm, "keyops_fast_mirror_alt", False),
+        getattr(wm.keyops, "keyops_fast_mirror_ctrl", False),
+        getattr(wm.keyops, "keyops_fast_mirror_shift", False),
+        getattr(wm.keyops, "keyops_fast_mirror_alt", False),
     )
 
 
 def set_watcher_modifier_state(wm, ctrl=False, shift=False, alt=False):
-    wm.keyops_fast_mirror_ctrl = bool(ctrl)
-    wm.keyops_fast_mirror_shift = bool(shift)
-    wm.keyops_fast_mirror_alt = bool(alt)
+    wm.keyops.keyops_fast_mirror_ctrl = bool(ctrl)
+    wm.keyops.keyops_fast_mirror_shift = bool(shift)
+    wm.keyops.keyops_fast_mirror_alt = bool(alt)
 
 
 def update_watcher_modifier_state_from_event(wm, event):
     key = MODIFIER_EVENT_MAP.get(event.type)
     if key is not None and event.value in {'PRESS', 'RELEASE'}:
-        setattr(wm, f"keyops_fast_mirror_{key}", event.value == 'PRESS')
+        setattr(wm.keyops, f"keyops_fast_mirror_{key}", event.value == 'PRESS')
         return
 
     # Keep state robust when Blender forwards non-modifier events with updated flags.
-    wm.keyops_fast_mirror_ctrl = bool(event.ctrl)
-    wm.keyops_fast_mirror_shift = bool(event.shift)
-    wm.keyops_fast_mirror_alt = bool(event.alt)
+    wm.keyops.keyops_fast_mirror_ctrl = bool(event.ctrl)
+    wm.keyops.keyops_fast_mirror_shift = bool(event.shift)
+    wm.keyops.keyops_fast_mirror_alt = bool(event.alt)
 
 
 def set_preview_mode(context, mode, redraw=True):
@@ -125,10 +126,10 @@ def set_preview_mode(context, mode, redraw=True):
         return
 
     wm = context.window_manager
-    if wm.keyops_fast_mirror_preview_mode == mode:
+    if wm.keyops.keyops_fast_mirror_preview_mode == mode:
         return
 
-    wm.keyops_fast_mirror_preview_mode = mode
+    wm.keyops.keyops_fast_mirror_preview_mode = mode
     if redraw:
         redraw_view3d_areas(context)
 
@@ -140,41 +141,41 @@ def apply_temporary_mode_override(context):
 
     wm = context.window_manager
     has_modifier = (
-        getattr(wm, "keyops_fast_mirror_ctrl", False)
-        or getattr(wm, "keyops_fast_mirror_shift", False)
-        or getattr(wm, "keyops_fast_mirror_alt", False)
+        getattr(wm.keyops, "keyops_fast_mirror_ctrl", False)
+        or getattr(wm.keyops, "keyops_fast_mirror_shift", False)
+        or getattr(wm.keyops, "keyops_fast_mirror_alt", False)
     )
 
-    override_active = getattr(wm, "keyops_fast_mirror_mode_override_active", False)
-    base_mode = getattr(wm, "keyops_fast_mirror_mode_before_override", wm.keyops_fast_mirror_mode)
+    override_active = getattr(wm.keyops, "keyops_fast_mirror_mode_override_active", False)
+    base_mode = getattr(wm.keyops, "keyops_fast_mirror_mode_before_override", wm.keyops.keyops_fast_mirror_mode)
 
     if not has_modifier:
         if override_active:
-            wm.keyops_fast_mirror_mode = base_mode
-            wm.keyops_fast_mirror_mode_override_active = False
+            wm.keyops.keyops_fast_mirror_mode = base_mode
+            wm.keyops.keyops_fast_mirror_mode_override_active = False
         return
 
     target_mode = get_modifier_mode(
-        wm.keyops_fast_mirror_ctrl,
-        wm.keyops_fast_mirror_shift,
-        wm.keyops_fast_mirror_alt,
-        base_mode if override_active else wm.keyops_fast_mirror_mode,
+        wm.keyops.keyops_fast_mirror_ctrl,
+        wm.keyops.keyops_fast_mirror_shift,
+        wm.keyops.keyops_fast_mirror_alt,
+        base_mode if override_active else wm.keyops.keyops_fast_mirror_mode,
     )
 
     if not override_active:
-        if target_mode != wm.keyops_fast_mirror_mode:
-            wm.keyops_fast_mirror_mode_before_override = wm.keyops_fast_mirror_mode
-            wm.keyops_fast_mirror_mode_override_active = True
-            wm.keyops_fast_mirror_mode = target_mode
+        if target_mode != wm.keyops.keyops_fast_mirror_mode:
+            wm.keyops.keyops_fast_mirror_mode_before_override = wm.keyops.keyops_fast_mirror_mode
+            wm.keyops.keyops_fast_mirror_mode_override_active = True
+            wm.keyops.keyops_fast_mirror_mode = target_mode
         return
 
     if target_mode == base_mode:
-        wm.keyops_fast_mirror_mode = base_mode
-        wm.keyops_fast_mirror_mode_override_active = False
+        wm.keyops.keyops_fast_mirror_mode = base_mode
+        wm.keyops.keyops_fast_mirror_mode_override_active = False
         return
 
-    if wm.keyops_fast_mirror_mode != target_mode:
-        wm.keyops_fast_mirror_mode = target_mode
+    if wm.keyops.keyops_fast_mirror_mode != target_mode:
+        wm.keyops.keyops_fast_mirror_mode = target_mode
 
 
 def build_fast_mirror_status_text(wm):
@@ -188,7 +189,7 @@ def update_fast_mirror_status_text(context):
         return
 
     wm = context.window_manager
-    if getattr(wm, "keyops_fast_mirror_gizmo", False):
+    if getattr(wm.keyops, "keyops_fast_mirror_gizmo", False):
         context.workspace.status_text_set(build_fast_mirror_status_text(wm))
     else:
         context.workspace.status_text_set(None)
@@ -239,7 +240,7 @@ def invoke_fast_mirror_preview_watcher(context):
 
     wm = context.window_manager
     # A stale flag can survive if Blender interrupts modal flow; allow restart.
-    wm.keyops_fast_mirror_modal_running = False
+    wm.keyops.keyops_fast_mirror_modal_running = False
 
     override = find_view3d_override(context)
     if override is None:
@@ -257,7 +258,7 @@ def invoke_fast_mirror_preview_watcher(context):
 def on_fast_mirror_mode_changed(_self, context):
     if context is not None:
         wm = context.window_manager
-        set_preview_mode(context, wm.keyops_fast_mirror_mode, redraw=False)
+        set_preview_mode(context, wm.keyops.keyops_fast_mirror_mode, redraw=False)
     update_fast_mirror_status_text(context)
     redraw_view3d_areas(context)
 
@@ -509,17 +510,17 @@ def get_hovered_arrow():
 
 def is_preview_modifier_active(wm):
     return (
-        getattr(wm, "keyops_fast_mirror_ctrl", False)
-        or getattr(wm, "keyops_fast_mirror_shift", False)
-        or getattr(wm, "keyops_fast_mirror_alt", False)
+        getattr(wm.keyops, "keyops_fast_mirror_ctrl", False)
+        or getattr(wm.keyops, "keyops_fast_mirror_shift", False)
+        or getattr(wm.keyops, "keyops_fast_mirror_alt", False)
     )
 
 
 def update_watcher_mouse_state(wm, event):
     mouse_x = getattr(event, "mouse_region_x", -1)
     mouse_y = getattr(event, "mouse_region_y", -1)
-    wm.keyops_fast_mirror_mouse_x = int(mouse_x)
-    wm.keyops_fast_mirror_mouse_y = int(mouse_y)
+    wm.keyops.keyops_fast_mirror_mouse_x = int(mouse_x)
+    wm.keyops.keyops_fast_mirror_mouse_y = int(mouse_y)
 
 
 def get_hovered_arrow_from_mouse(context, wm, max_distance_px=64.0):
@@ -529,8 +530,8 @@ def get_hovered_arrow_from_mouse(context, wm, max_distance_px=64.0):
         return None
 
     mouse = Vector((
-        float(getattr(wm, "keyops_fast_mirror_mouse_x", -1)),
-        float(getattr(wm, "keyops_fast_mirror_mouse_y", -1)),
+        float(getattr(wm.keyops, "keyops_fast_mirror_mouse_x", -1)),
+        float(getattr(wm.keyops, "keyops_fast_mirror_mouse_y", -1)),
     ))
     if mouse.x < 0.0 or mouse.y < 0.0:
         return None
@@ -610,7 +611,7 @@ def draw_fast_mirror_visuals():
 
     context = bpy.context
     wm = context.window_manager
-    if not wm.keyops_fast_mirror_gizmo:
+    if not wm.keyops.keyops_fast_mirror_gizmo:
         last_hovered_arrow = None
         return
 
@@ -631,7 +632,7 @@ def draw_fast_mirror_visuals():
     origin_obj = get_mirror_origin_object(context)
     draw_obj = origin_obj if origin_obj is not None else preview_obj
 
-    preview_mode = getattr(wm, "keyops_fast_mirror_preview_mode", wm.keyops_fast_mirror_mode)
+    preview_mode = getattr(wm.keyops, "keyops_fast_mirror_preview_mode", wm.keyops.keyops_fast_mirror_mode)
     axis_index, keep_negative = hovered
     corners = [Vector(corner) for corner in preview_obj.bound_box]
     source_bb_min = Vector((min(c[i] for c in corners) for i in range(3)))
@@ -720,7 +721,7 @@ class FastMirrorApply(bpy.types.Operator):
         side = "-" if properties.keep_negative else "+"
         axis = properties.axis
         lines = [f"Mirror on {axis}, keeping the {side}{axis} side"]
-        lines.append(f"Click: {get_mode_label(context.window_manager.keyops_fast_mirror_mode)}")
+        lines.append(f"Click: {get_mode_label(context.window_manager.keyops.keyops_fast_mirror_mode)}")
         lines += [f"{label}: {get_mode_label(mode)}" for _keys, label, mode in MODIFIER_MODES]
         return "\n".join(lines)
 
@@ -734,16 +735,16 @@ class FastMirrorApply(bpy.types.Operator):
 
     def invoke(self, context, event):
         wm = context.window_manager
-        self.mode = getattr(wm, "keyops_fast_mirror_mode_before_override", wm.keyops_fast_mirror_mode) if getattr(wm, "keyops_fast_mirror_mode_override_active", False) else wm.keyops_fast_mirror_mode
+        self.mode = getattr(wm.keyops, "keyops_fast_mirror_mode_before_override", wm.keyops.keyops_fast_mirror_mode) if getattr(wm.keyops, "keyops_fast_mirror_mode_override_active", False) else wm.keyops.keyops_fast_mirror_mode
 
         # Modifier keys override the mode, whatever mode is currently selected.
         self.mode = get_modifier_mode(event.ctrl, event.shift, event.alt, self.mode)
-        wm.keyops_fast_mirror_preview_mode = self.mode
+        wm.keyops.keyops_fast_mirror_preview_mode = self.mode
 
         result = self.execute(context)
 
         # Hide the gizmo after use, Alt X brings it back
-        wm.keyops_fast_mirror_gizmo = False
+        wm.keyops.keyops_fast_mirror_gizmo = False
         update_fast_mirror_status_text(context)
         redraw_view3d_areas(context)
         return result
@@ -829,24 +830,24 @@ class FastMirror(bpy.types.Operator):
 
     def execute(self, context):
         wm = context.window_manager
-        enabling = not wm.keyops_fast_mirror_gizmo
-        wm.keyops_fast_mirror_gizmo = enabling
+        enabling = not wm.keyops.keyops_fast_mirror_gizmo
+        wm.keyops.keyops_fast_mirror_gizmo = enabling
 
         if enabling:
-            wm.keyops_fast_mirror_mode_before_override = wm.keyops_fast_mirror_mode
-            wm.keyops_fast_mirror_mode_override_active = False
+            wm.keyops.keyops_fast_mirror_mode_before_override = wm.keyops.keyops_fast_mirror_mode
+            wm.keyops.keyops_fast_mirror_mode_override_active = False
             set_watcher_modifier_state(wm, ctrl=False, shift=False, alt=False)
 
-        set_preview_mode(context, wm.keyops_fast_mirror_mode, redraw=False)
+        set_preview_mode(context, wm.keyops.keyops_fast_mirror_mode, redraw=False)
         update_fast_mirror_status_text(context)
 
         if enabling:
             if not invoke_fast_mirror_preview_watcher(context):
                 self.report({'WARNING'}, "Fast Mirror preview watcher could not start (no 3D view context)")
         else:
-            wm.keyops_fast_mirror_modal_running = False
-            wm.keyops_fast_mirror_mode = wm.keyops_fast_mirror_mode_before_override
-            wm.keyops_fast_mirror_mode_override_active = False
+            wm.keyops.keyops_fast_mirror_modal_running = False
+            wm.keyops.keyops_fast_mirror_mode = wm.keyops.keyops_fast_mirror_mode_before_override
+            wm.keyops.keyops_fast_mirror_mode_override_active = False
 
         redraw_view3d_areas(context)
         return {'FINISHED'}
@@ -866,25 +867,25 @@ class FastMirrorPreviewWatcher(bpy.types.Operator):
         global last_hovered_arrow, last_modal_hovered_arrow
 
         wm = context.window_manager
-        wm.keyops_fast_mirror_modal_running = False
+        wm.keyops.keyops_fast_mirror_modal_running = False
         set_watcher_modifier_state(wm, ctrl=False, shift=False, alt=False)
         apply_temporary_mode_override(context)
-        wm.keyops_fast_mirror_mouse_x = -1
-        wm.keyops_fast_mirror_mouse_y = -1
+        wm.keyops.keyops_fast_mirror_mouse_x = -1
+        wm.keyops.keyops_fast_mirror_mouse_y = -1
         last_hovered_arrow = None
         last_modal_hovered_arrow = None
-        set_preview_mode(context, wm.keyops_fast_mirror_mode, redraw=True)
+        set_preview_mode(context, wm.keyops.keyops_fast_mirror_mode, redraw=True)
 
     def modal(self, context, event):
         wm = context.window_manager
-        if not wm.keyops_fast_mirror_gizmo or context.mode not in {'OBJECT', 'EDIT_MESH'}:
+        if not wm.keyops.keyops_fast_mirror_gizmo or context.mode not in {'OBJECT', 'EDIT_MESH'}:
             self._stop(context)
             return {'CANCELLED'}
 
         if event.type == 'WINDOW_DEACTIVATE':
             set_watcher_modifier_state(wm, ctrl=False, shift=False, alt=False)
             apply_temporary_mode_override(context)
-            set_preview_mode(context, wm.keyops_fast_mirror_mode, redraw=True)
+            set_preview_mode(context, wm.keyops.keyops_fast_mirror_mode, redraw=True)
             return {'PASS_THROUGH'}
 
         update_watcher_mouse_state(wm, event)
@@ -894,16 +895,16 @@ class FastMirrorPreviewWatcher(bpy.types.Operator):
         modal_hovered = get_hovered_arrow_from_mouse_coords(
             context.region,
             context.region_data,
-            wm.keyops_fast_mirror_mouse_x,
-            wm.keyops_fast_mirror_mouse_y,
+            wm.keyops.keyops_fast_mirror_mouse_x,
+            wm.keyops.keyops_fast_mirror_mouse_y,
         )
         if modal_hovered is not None:
             global last_modal_hovered_arrow
             last_modal_hovered_arrow = modal_hovered
 
         if event.type in {'ESC', 'RIGHTMOUSE'} and event.value == 'PRESS':
-            wm.keyops_fast_mirror_gizmo = False
-            set_preview_mode(context, wm.keyops_fast_mirror_mode, redraw=False)
+            wm.keyops.keyops_fast_mirror_gizmo = False
+            set_preview_mode(context, wm.keyops.keyops_fast_mirror_mode, redraw=False)
             update_fast_mirror_status_text(context)
             redraw_view3d_areas(context)
             self._stop(context)
@@ -918,10 +919,10 @@ class FastMirrorPreviewWatcher(bpy.types.Operator):
 
     def invoke(self, context, event):
         wm = context.window_manager
-        if wm.keyops_fast_mirror_modal_running:
+        if wm.keyops.keyops_fast_mirror_modal_running:
             return {'CANCELLED'}
 
-        wm.keyops_fast_mirror_modal_running = True
+        wm.keyops.keyops_fast_mirror_modal_running = True
         update_watcher_mouse_state(wm, event)
         set_watcher_modifier_state(wm, ctrl=event.ctrl, shift=event.shift, alt=event.alt)
         set_preview_mode(context, get_preview_mode_from_wm_state(wm), redraw=True)
@@ -937,12 +938,12 @@ class FastMirrorCancel(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.window_manager.keyops_fast_mirror_gizmo
+        return context.window_manager.keyops.keyops_fast_mirror_gizmo
 
     def execute(self, context):
         wm = context.window_manager
-        wm.keyops_fast_mirror_gizmo = False
-        set_preview_mode(context, wm.keyops_fast_mirror_mode, redraw=False)
+        wm.keyops.keyops_fast_mirror_gizmo = False
+        set_preview_mode(context, wm.keyops.keyops_fast_mirror_mode, redraw=False)
         update_fast_mirror_status_text(context)
         redraw_view3d_areas(context)
         return {'FINISHED'}
@@ -956,7 +957,7 @@ class FastMirrorOptions(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.window_manager.keyops_fast_mirror_gizmo
+        return context.window_manager.keyops.keyops_fast_mirror_gizmo
 
     def invoke(self, context, event):
         bpy.ops.wm.call_panel('INVOKE_DEFAULT', name=FastMirrorOptionsPanel.bl_idname, keep_open=True)
@@ -967,12 +968,12 @@ def draw_fast_mirror_options(layout, wm, compact=False):
     """Draw every option at once, independent of the selected mode."""
     if compact:
         row = layout.row(align=True)
-        row.prop(wm, "keyops_fast_mirror_mode", text="")
+        row.prop(wm.keyops, "keyops_fast_mirror_mode", text="")
         return
 
     col = layout.column(align=True)
     col.label(text="Mode")
-    col.prop(wm, "keyops_fast_mirror_mode", expand=True)
+    col.prop(wm.keyops, "keyops_fast_mirror_mode", expand=True)
     col = layout.column(align=True)
     col.label(text="Shortcuts:")
     col = layout.column(align=True)
@@ -993,7 +994,7 @@ def draw_fast_mirror_tool_header(layout, wm):
     """Mirror options for the active tool settings header (top left of the viewport)."""
     row = layout.row(align=True)
     row.label(text="Mirror", icon='MOD_MIRROR')
-    row.prop(wm, "keyops_fast_mirror_mode", expand=True)
+    row.prop(wm.keyops, "keyops_fast_mirror_mode", expand=True)
 
 
 _original_tool_settings_draw = None
@@ -1001,7 +1002,7 @@ _original_tool_settings_draw = None
 
 def _tool_settings_draw_with_mirror(self, context):
     wm = context.window_manager
-    if getattr(wm, "keyops_fast_mirror_gizmo", False):
+    if getattr(wm.keyops, "keyops_fast_mirror_gizmo", False):
         draw_fast_mirror_tool_header(self.layout, wm)
         return
     _original_tool_settings_draw(self, context)
@@ -1133,7 +1134,7 @@ class FastMirrorGizmoGroup(bpy.types.GizmoGroup):
     @classmethod
     def poll(cls, context):
         return (
-            context.window_manager.keyops_fast_mirror_gizmo
+            context.window_manager.keyops.keyops_fast_mirror_gizmo
             and bool(get_target_objects(context))
             and context.mode in {'OBJECT', 'EDIT_MESH'}
         )
@@ -1346,7 +1347,7 @@ def remove_draw_handlers():
 
 
 def register():
-    wm_type = bpy.types.WindowManager
+    wm_type = KeyOpsWindowProperties
     wm_type.keyops_fast_mirror_gizmo = bpy.props.BoolProperty(name="Mirror Gizmo", description="Show the Fast Mirror gizmo", default=False) # type: ignore
     wm_type.keyops_fast_mirror_mode = bpy.props.EnumProperty(name="Mirror Mode", items=MODE_ITEMS, default=DEFAULT_MODE, update=on_fast_mirror_mode_changed) # type: ignore
     wm_type.keyops_fast_mirror_preview_mode = bpy.props.EnumProperty(name="Mirror Preview Mode", items=MODE_ITEMS, default=DEFAULT_MODE) # type: ignore
@@ -1390,7 +1391,7 @@ def unregister():
         bpy.utils.unregister_class(cls)
     registered_fast_mirror_classes.clear()
 
-    wm_type = bpy.types.WindowManager
+    wm_type = KeyOpsWindowProperties
     for name in (
         "keyops_fast_mirror_gizmo",
         "keyops_fast_mirror_mode",

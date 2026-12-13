@@ -20,6 +20,7 @@ import os
 
 import bmesh
 import bpy
+from ..properties import KeyOpsSceneProperties
 from bpy.props import BoolProperty, FloatProperty, FloatVectorProperty, IntProperty, PointerProperty
 from bpy_extras import view3d_utils
 from mathutils import Matrix, Vector
@@ -43,7 +44,7 @@ def _update_uvs(self, context):
 def _update_conform(self, context):
     obj = self.id_data
     if isinstance(obj, bpy.types.Object) and self.is_decal:
-        update_conform(obj, context.scene.keyops_decal.offset)
+        update_conform(obj, context.scene.keyops.decal.offset)
 
 
 def _size_factors(obj):
@@ -108,7 +109,7 @@ class KeyOpsDecalProps(bpy.types.PropertyGroup):
 
 
 class KeyOpsDecalSettings(bpy.types.PropertyGroup):
-    """Settings for new decals (Scene.keyops_decal)."""
+    """Settings for new decals (Scene.keyops.decal)."""
     size: FloatProperty(name="Size", default=0.5, min=0.0001, soft_max=10.0, subtype='DISTANCE',
                         description="Width of a new decal") # type: ignore
     offset: FloatProperty(name="Offset", default=0.001, min=0.0, soft_max=0.05, subtype='DISTANCE', precision=4,
@@ -295,7 +296,7 @@ class KEYOPS_OT_decal_tool(bpy.types.Operator):
         return context.area is not None and context.area.type == 'VIEW_3D' and context.mode == 'OBJECT'
 
     def invoke(self, context, event):
-        settings = context.scene.keyops_decal
+        settings = context.scene.keyops.decal
         coord = (event.mouse_region_x, event.mouse_region_y)
         origin, direction = mouse_ray(context, coord)
         first = ray_cast(context, origin, direction)
@@ -353,7 +354,7 @@ class KEYOPS_OT_decal_tool(bpy.types.Operator):
         if hit is None:
             return
         loc, normal, surface = hit
-        place_on_surface(decal, loc, normal, surface, context.scene.keyops_decal)
+        place_on_surface(decal, loc, normal, surface, context.scene.keyops.decal)
         self.moved = True
 
     def turn(self, angle):
@@ -501,6 +502,75 @@ def _world_size(obj):
     return mw.col[0].to_3d().length, mw.col[1].to_3d().length
 
 
+def _ring_tris(r0, r1, segments=32):
+    """A flat ring (r0 to r1) as triangles, in gizmo units."""
+    tris = []
+    for k in range(segments):
+        a0, a1 = 2 * math.pi * k / segments, 2 * math.pi * (k + 1) / segments
+        c0, s0, c1, s1 = math.cos(a0), math.sin(a0), math.cos(a1), math.sin(a1)
+        p0, p1 = (c0 * r0, s0 * r0, 0.0), (c0 * r1, s0 * r1, 0.0)
+        p2, p3 = (c1 * r0, s1 * r0, 0.0), (c1 * r1, s1 * r1, 0.0)
+        tris += [p0, p1, p3, p0, p3, p2]
+    return tris
+
+
+def _mouse_on_decal(context, event, obj):
+    """Where the mouse is on the decal's plane, in decal units (-0.5..0.5 across it), or None."""
+    w, h = _world_size(obj)
+    if w <= 1e-12 or h <= 1e-12 or context.region_data is None:
+        return None
+    origin, direction = mouse_ray(context, (event.mouse_region_x, event.mouse_region_y))
+    frame = decal_frame(obj)
+    hit = intersect_line_plane(origin, origin + direction, frame.translation, frame.col[2].to_3d())
+    if hit is None:
+        return None
+    local = frame.inverted_safe() @ hit
+    return Vector((local.x / w, local.y / h))
+
+
+class KEYOPS_GT_decal_uv_ring(bpy.types.Gizmo):
+    """The UV gizmo's ring: drag it and the texture's center follows the mouse on the decal, exactly (it works
+    out where the mouse is on the decal's surface itself, so it stays under the mouse at any angle and zoom)."""
+    bl_idname = "KEYOPS_GT_decal_uv_ring"
+    __slots__ = ("ring", "disc", "start", "grab")
+
+    def setup(self):
+        self.ring = self.new_custom_shape('TRIS', _ring_tris(0.8, 1.0))
+        self.disc = self.new_custom_shape('TRIS', _ring_tris(0.0, 1.0))  # the whole disc picks it up
+
+    def draw(self, context):
+        self.draw_custom_shape(self.ring)
+
+    def draw_select(self, context, select_id):
+        self.draw_custom_shape(self.disc, select_id=select_id)
+
+    def invoke(self, context, event):
+        obj = context.active_object
+        if not is_decal(obj):
+            return {'CANCELLED'}
+        self.start = tuple(obj.keyops_decal.uv_center)
+        at = _mouse_on_decal(context, event, obj)
+        # the point grabbed keeps its place under the mouse: no jump when the press is off the exact center
+        self.grab = (uv_anchor(obj.keyops_decal) - at) if at is not None else Vector((0.0, 0.0))
+        return {'RUNNING_MODAL'}
+
+    def modal(self, context, event, tweak):
+        obj = context.active_object
+        if not is_decal(obj):
+            return {'CANCELLED'}
+        if event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'}:
+            at = _mouse_on_decal(context, event, obj)
+            if at is not None:
+                set_uv_anchor(obj.keyops_decal, at + self.grab)
+                context.area.tag_redraw()
+        return {'RUNNING_MODAL'}
+
+    def exit(self, context, cancel):
+        obj = context.active_object
+        if cancel and is_decal(obj):
+            obj.keyops_decal.uv_center = self.start
+
+
 class KEYOPS_GGT_decal_uv(bpy.types.GizmoGroup):
     """On the active decal, while the Decal tool is active: a cage that scales and rotates the decal, and the UV
     gizmo (orange, at the texture's center) whose ring moves, dial rotates and arrow scales the texture."""
@@ -553,50 +623,14 @@ class KEYOPS_GGT_decal_uv(bpy.types.GizmoGroup):
         gz.target_set_handler("matrix", get=cage_get, set=cage_set)
         self.cage = gz
 
-        # ---- UV gizmo: ring moves the texture
-        mv = self.gizmos.new("GIZMO_GT_move_3d")
-        mv.draw_style = 'RING_2D'
-        mv.draw_options = {'FILL_SELECT', 'ALIGN_VIEW'}
-        mv.scale_basis = 0.12
+        # ---- UV gizmo: ring moves the texture (a gizmo of its own: see KEYOPS_GT_decal_uv_ring)
+        mv = self.gizmos.new(KEYOPS_GT_decal_uv_ring.bl_idname)
+        mv.scale_basis = 0.12  # the size Blender's own move ring had here
         mv.color = self.UV_COLOR
         mv.alpha = 0.8
         mv.color_highlight = (1.0, 1.0, 1.0)
         mv.alpha_highlight = 1.0
         mv.use_draw_modal = True
-
-        # the move gizmo's offset is a world-space vector from its matrix_basis origin (not rotated with it)
-        def move_get():
-            obj = bpy.context.active_object
-            if not is_decal(obj):
-                return (0.0, 0.0, 0.0)
-            p = uv_anchor(obj.keyops_decal)
-            w, h = _world_size(obj)
-            return tuple(decal_frame(obj).to_3x3() @ Vector((p.x * w, p.y * h, 0.0)))
-
-        def move_set(value):
-            obj = bpy.context.active_object
-            if not is_decal(obj):
-                return
-            w, h = _world_size(obj)
-            if w <= 1e-12 or h <= 1e-12:
-                return
-            # the ring drags in the view plane: put the texture's center where the mouse is on the decal instead
-            frame = decal_frame(obj)
-            p = frame.translation + Vector(value)
-            rv3d = bpy.context.region_data
-            if rv3d is not None:
-                view = rv3d.view_matrix.inverted()
-                if rv3d.is_perspective:
-                    a = view.translation
-                else:
-                    a = p + view.to_3x3() @ Vector((0.0, 0.0, 1.0))
-                hit = intersect_line_plane(a, p, frame.translation, frame.col[2].to_3d())
-                if hit is not None:
-                    p = hit
-            local = frame.inverted_safe() @ p
-            set_uv_anchor(obj.keyops_decal, (local.x / w, local.y / h))
-
-        mv.target_set_handler("offset", get=move_get, set=move_set)
         self.uv_move = mv
 
         # ---- UV gizmo: dial rotates the texture around its center
@@ -663,13 +697,15 @@ class KEYOPS_GGT_decal_uv(bpy.types.GizmoGroup):
         size = _world_size(obj)
         p = uv_anchor(props)
         anchor = decal_frame(obj) @ lift @ Matrix.Translation((p.x * size[0], p.y * size[1], 0.0))
-        self.uv_move.matrix_basis = decal_frame(obj) @ lift
+        # the ring sits on the texture's center and faces the view, like Blender's own move ring
+        view = context.region_data.view_rotation.to_matrix().to_4x4() if context.region_data else Matrix.Identity(4)
+        self.uv_move.matrix_basis = Matrix.Translation(anchor.translation) @ view
         self.uv_dial.matrix_basis = anchor
         direction, _length = texture_axis(props, size)
         turn = Matrix.Rotation(math.atan2(direction.y, direction.x), 4, 'Z')
         self.uv_scale.matrix_basis = anchor @ turn @ Matrix.Rotation(math.pi / 2, 4, 'Y')  # arrow Z = texture U
 
-        hide = not context.scene.keyops_decal.uv_gizmo
+        hide = not context.scene.keyops.decal.uv_gizmo
         for gz in (self.uv_move, self.uv_dial, self.uv_scale):
             gz.hide = hide
 
@@ -732,7 +768,7 @@ class VIEW3D_PT_keyops_decal(bpy.types.Panel):
         layout = self.layout
         layout.use_property_split = True
         layout.use_property_decorate = False
-        settings = context.scene.keyops_decal
+        settings = context.scene.keyops.decal
         obj = context.active_object
 
         layout.label(text="New Decals")
@@ -778,7 +814,7 @@ class WorkSpaceDecalTool(bpy.types.WorkSpaceTool):
     )
 
     def draw_settings(context, layout, tool):
-        settings = context.scene.keyops_decal
+        settings = context.scene.keyops.decal
         layout.prop(settings, "size")
         layout.prop(settings, "offset")
         layout.prop(settings, "parent")
@@ -787,18 +823,20 @@ class WorkSpaceDecalTool(bpy.types.WorkSpaceTool):
         layout.prop(settings, "material", text="")
 
 
-classes = (KeyOpsDecalProps, KeyOpsDecalSettings, KEYOPS_OT_decal_tool, KEYOPS_GGT_decal_uv, VIEW3D_PT_keyops_decal)
+classes = (KeyOpsDecalProps, KeyOpsDecalSettings, KEYOPS_OT_decal_tool, KEYOPS_GT_decal_uv_ring, KEYOPS_GGT_decal_uv,
+           VIEW3D_PT_keyops_decal)
 
 
 def register():
     for cls in classes:
         bpy.utils.register_class(cls)
     bpy.types.Object.keyops_decal = PointerProperty(type=KeyOpsDecalProps)
-    bpy.types.Scene.keyops_decal = PointerProperty(type=KeyOpsDecalSettings)
+    KeyOpsSceneProperties.decal = PointerProperty(type=KeyOpsDecalSettings)  # Scene.keyops.decal
 
 
 def unregister():
-    del bpy.types.Scene.keyops_decal
+    if hasattr(KeyOpsSceneProperties, "decal"):
+        del KeyOpsSceneProperties.decal
     del bpy.types.Object.keyops_decal
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)

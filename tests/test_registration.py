@@ -85,10 +85,20 @@ def run():
         p.enable_merge_tool = True
         check("merge tool comes back when on", hasattr(tool, "_bl_tool"))
 
+    # The polycount handler only runs while the list is drawn (its draw adds it), never just because the feature is on
+    PC = sys.modules[MOD + ".operators.poly_count_list"]
+    p.enable_polycount_list = True
+    check("polycount handler not added just by the feature being on", not any("poly_count" in h for h in keyops_handlers()),
+          str(keyops_handlers()))
+    PC._listen()  # what drawing the list does
+    check("polycount handler added while the list is drawn", any("poly_count" in h for h in keyops_handlers()),
+          str(keyops_handlers()))
     p.enable_polycount_list = False
     check("polycount handler removed when off", not any("poly_count" in h for h in keyops_handlers()), str(keyops_handlers()))
+    PC._listen()
+    check("... and the list can't add it back while off", not any("poly_count" in h for h in keyops_handlers()),
+          str(keyops_handlers()))
     p.enable_polycount_list = True
-    check("polycount handler back when on", any("poly_count" in h for h in keyops_handlers()), str(keyops_handlers()))
 
     # ---- Essentials: tools, panels and menus work, no shortcuts
     F.apply_style("ESSENTIALS")

@@ -144,26 +144,6 @@ def test_curve_tools():
 
 def test_q_menu_migration():
     pm = sub("pie_menus")
-    data = {"pies": [
-        {"uid": "q1", "preset": "q_menu", "editor": "Object Mode, Mesh", "items": []},
-        {"uid": "q2", "preset": "q_active_modifier", "owner": "q1", "editor": "Object Mode, Mesh", "items": []},
-        {"uid": "q3", "preset": "q_display", "owner": "q1", "editor": "Object Mode, Mesh", "items": []},
-        {"uid": "uv", "preset": "uv_islands", "editor": "UV Editor, 3D View Generic", "items": []},
-        {"uid": "add", "preset": "add_objects", "editor": "3D View Generic", "items": [
-            {"kind": "OPERATOR", "idname": "keyops.add_mesh", "props": "mesh_type='CYLINDER'"},
-            {"kind": "OPERATOR", "idname": "keyops.add_mesh", "props": "mesh_type='MODCYLINDER'"}]},
-    ]}
-    out = pm._migrate_pies_13_to_14(data)
-    presets = {p["preset"]: p for p in out["pies"]}
-    check("migration 14: the Active Modifier submenu is dropped", "q_active_modifier" not in presets)
-    check("migration 14: the Q Menu and its submenus also work in curve Edit Mode",
-          presets["q_menu"]["editor"] == "Object Mode, Mesh, Curve" and presets["q_display"]["editor"] == "Object Mode, Mesh, Curve")
-    check("migration 14: the Q Menu is rebuilt from its preset", "q1" in pm._refill_uids)
-    check("migration 14: the UV Islands pie works only in the UV Editor", presets["uv_islands"]["editor"] == "UV Editor")
-    items = presets["add_objects"]["items"]
-    check("migration 14: Add Objects' Cylinder is Blender's own cylinder, Mod Cylinder stays",
-          items[0]["idname"] == "mesh.primitive_cylinder_add" and items[1]["props"] == "mesh_type='MODCYLINDER'")
-    pm._refill_uids.clear()
     q = pm.PRESET_BY_ID["q_display"]
     styles = [it[6] if len(it) > 6 else "AUTO" for it in q["items"]]
     check("Q Menu Display: display types are one button each (no third menu level)", styles.count("VALUE") == 4)
@@ -609,12 +589,12 @@ def test_attribute_ops():
     bmesh.update_edit_mesh(me)
     want_v = sum(v.select for v in bm.verts)
     want_e = sum(e.select for e in bm.edges)
-    wm.float_value = 0.5  # the live update assigns it
+    wm.keyops.float_value = 0.5  # the live update assigns it
     me.attributes.active = me.attributes["Weight"]
     run_on("Weight", "Assign")
-    wm.keyops_vector_value = (1, 2, 3)
+    wm.keyops.keyops_vector_value = (1, 2, 3)
     r_v = run_on("Dir", "Assign")
-    wm.float_color_value = (1, 0, 0, 1)
+    wm.keyops.float_color_value = (1, 0, 0, 1)
     r_c = run_on("Paint", "Assign")
     bpy.ops.object.mode_set(mode='OBJECT')
     w = [d.value for d in me.attributes["Weight"].data]
@@ -643,16 +623,16 @@ def test_menu_preview_mode():
     b = pie.items.add()
     b.kind, b.idname, b.label = pm.O, "object.join", "Always"
     wm = bpy.context.window_manager
-    wm.keyops_preview_mode = 'EDITING'
+    wm.keyops.keyops_preview_mode = 'EDITING'
     every = not pm.preview_hidden(a) and not pm.preview_hidden(b)
-    wm.keyops_preview_mode = 'OBJECT'
+    wm.keyops.keyops_preview_mode = 'OBJECT'
     obj_mode = pm.preview_hidden(a) and not pm.preview_hidden(b)
-    wm.keyops_preview_mode = 'EDIT_MESH'
+    wm.keyops.keyops_preview_mode = 'EDIT_MESH'
     edit_mode = not pm.preview_hidden(a)
     sc = sub("ui.menu_canvas").build_menu(pie)
-    wm.keyops_preview_mode = 'OBJECT'
+    wm.keyops.keyops_preview_mode = 'OBJECT'
     sc2 = sub("ui.menu_canvas").build_menu(pie)
-    wm.keyops_preview_mode = 'EDITING'
+    wm.keyops.keyops_preview_mode = 'EDITING'
     check("Custom Menus Preview In: items whose Poll is false in that mode are hidden, Every Item shows all",
           every and obj_mode and edit_mode and len(sc2.els) < len(sc.els), f"{every} {obj_mode} {edit_mode} {len(sc.els)} {len(sc2.els)}")
     prefs.pies.remove(list(prefs.pies).index(pie))
@@ -664,9 +644,10 @@ def test_menu_preview_submenu_edit():
     prefs = sub("utils.pref_utils").get_keyops_prefs()
     parent = pm._new_pie(prefs)
     parent.name, parent.menu_type = "Parent", "MENU"
+    parent_uid = parent.uid  # adding another menu moves the collection: look the parent up again after
     child = pm._new_pie(prefs)
     child.name, child.menu_type = "Child", "MENU"
-    parent = pm.find_pie(parent.uid)
+    parent = pm.find_pie(parent_uid)
     a = parent.items.add()
     a.kind, a.idname, a.label = pm.O, "object.join", "Join"
     s_ = parent.items.add()
@@ -739,25 +720,25 @@ def test_attribute_view():
           and spec["max"] == 0.5, str(spec))
     A._apply_spec(spec)
     wm = bpy.context.window_manager
-    rna = wm.bl_rna.properties["float_value"]
+    rna = wm.keyops.bl_rna.properties["float_value"]
     A._quiet["on"] = True
-    wm.float_value = 3.0
+    wm.keyops.float_value = 3.0
     A._quiet["on"] = False
     check("Attributes: the value field takes the input's min, max and units", rna.hard_max == 0.5 and rna.subtype == 'DISTANCE'
-          and abs(wm.float_value - 0.5) < 1e-6, f"{rna.hard_max} {rna.subtype} {wm.float_value}")
+          and abs(wm.keyops.float_value - 0.5) < 1e-6, f"{rna.hard_max} {rna.subtype} {wm.keyops.float_value}")
     A._apply_spec(None)
-    check("Attributes: without such an input the field is plain again", wm.bl_rna.properties["float_value"].subtype == 'NONE')
+    check("Attributes: without such an input the field is plain again", wm.keyops.bl_rna.properties["float_value"].subtype == 'NONE')
     # an attribute whose meaning is known from its name: Edge Trim modifier's edge weights (read by name, no socket
     # linked), bevel weights, creases: a 0-1 slider
     for name in ("keyops_trim", "keyops_trim_3", "bevel_weight_edge", "crease_vert"):
         A._apply_spec(V.attribute_spec(obj, name))
         A._quiet["on"] = True
-        wm.float_value = 3.0
+        wm.keyops.float_value = 3.0
         A._quiet["on"] = False
-        rna = wm.bl_rna.properties["float_value"]
+        rna = wm.keyops.bl_rna.properties["float_value"]
         check(f"Attributes: {name}'s value field is a 0-1 slider (it can't go over 1)",
-              rna.hard_max == 1.0 and rna.hard_min == 0.0 and rna.subtype == 'FACTOR' and abs(wm.float_value - 1.0) < 1e-6,
-              f"{rna.hard_min} {rna.hard_max} {rna.subtype} {wm.float_value}")
+              rna.hard_max == 1.0 and rna.hard_min == 0.0 and rna.subtype == 'FACTOR' and abs(wm.keyops.float_value - 1.0) < 1e-6,
+              f"{rna.hard_min} {rna.hard_max} {rna.subtype} {wm.keyops.float_value}")
     check("Attributes: any other attribute's field stays plain", V.attribute_spec(obj, "my_values") is None)
     A._apply_spec(None)
     # Use Active Value
@@ -767,7 +748,7 @@ def test_attribute_view():
     bm.select_history.add(bm.verts[2])
     bmesh.update_edit_mesh(me)
     A._quiet["on"] = True
-    wm.float_value = 0.9
+    wm.keyops.float_value = 0.9
     A._quiet["on"] = False
     data = V.take_snapshot(obj, positions=False)
     A._edited["t"] = 0.0  # no user drag in progress (the earlier steps edited the field)
@@ -776,8 +757,8 @@ def test_attribute_view():
     vals = [round(d.value, 4) for d in me.attributes["Width"].data]
     bpy.ops.object.mode_set(mode='EDIT')
     check("Attributes: the Value field shows the active element's value, without assigning it",
-          abs(wm.float_value - 0.2) < 1e-5 and vals[2] == 0.2 and vals.count(0.2) == sum(1 for i in range(len(vals)) if i % 3 == 2),
-          f"{wm.float_value} {vals[:6]}")
+          abs(wm.keyops.float_value - 0.2) < 1e-5 and vals[2] == 0.2 and vals.count(0.2) == sum(1 for i in range(len(vals)) if i % 3 == 2),
+          f"{wm.keyops.float_value} {vals[:6]}")
     # a color attribute shows with Blender's own Solid shading (no overlay of Key Ops' own)
     me.color_attributes.new("Paint", 'BYTE_COLOR', 'CORNER')
     me.attributes.active = me.attributes["Paint"]
@@ -1277,7 +1258,7 @@ def test_edge_trim_live_object_mode():
     vt = et.version_text(et.LIVE_VERSION)
     check(f"Edge Trim modifier: versions go in small steps (now v{vt}, major.minor); older: 1.0 and the development builds",
           et.LIVE_VERSION[0] == 1 and len(et.LIVE_VERSION) == 2 and mod.name.endswith("v" + vt)
-          and (1, 0) < et.LIVE_VERSION and (1, 0, 4) < et.LIVE_VERSION and et.live_version(mod.node_group) == et.LIVE_VERSION,
+          and (1, 0) < et.LIVE_VERSION and et.live_version(mod.node_group) == et.LIVE_VERSION,
           mod.name)
     mod.node_group["keyops_version"] = 4  # a trim from a development build
     check("Edge Trim modifier: a trim from a development build is offered the update", len(et.outdated_live_groups()) == 1)

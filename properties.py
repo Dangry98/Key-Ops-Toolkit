@@ -1,6 +1,10 @@
-"""All Scene properties used by the addon, collected in one PropertyGroup.
+"""All Scene properties used by the addon, collected in one PropertyGroup, and one more group for the
+Window Manager (session state of the UI, never saved).
 
-Access them through ``context.scene.keyops``, e.g. ``context.scene.keyops.fast_mode``.
+Access them through ``context.scene.keyops``, e.g. ``context.scene.keyops.fast_mode``, and
+``context.window_manager.keyops``. Modules add their own Window Manager fields to KeyOpsWindowProperties
+in their register() (and remove them in unregister()), so Key Ops puts exactly one property on each of
+Scene and WindowManager (plus Object.keyops_decal, a decal's own data).
 
 Update callbacks live in the modules that own the feature. They are wrapped here with
 lazy imports so this file does not pull in every operator module at register time.
@@ -26,11 +30,6 @@ from bpy.props import (
 # ---------------------------------------------------------------------------
 # Update callbacks (lazy wrappers)
 # ---------------------------------------------------------------------------
-
-def _update_toolkit_ui(self, context):
-    from .ui.toolkit_paneL_ui import update_ui
-    update_ui(self, context)
-
 
 def _update_outliner_selection_options(self, context):
     from .operators.outliner_options import enabled_selection_options
@@ -226,30 +225,6 @@ class KeyOpsSceneProperties(PropertyGroup):
         description="Change enum icon dynamically",
         default=False
     )
-    show_object_panel: BoolProperty(  # type: ignore
-        name="Show Object Panel",
-        description="Toggle visibility of the Object panel",
-        default=True,
-        update=_update_toolkit_ui
-    )
-    show_modifiers_panel: BoolProperty(  # type: ignore
-        name="Show Modifiers Panel",
-        description="Toggle visibility of the Modifiers panel",
-        default=True,
-        update=_update_toolkit_ui
-    )
-    show_lod_panel: BoolProperty(  # type: ignore
-        name="Show LOD Panel",
-        description="Toggle visibility of the LOD panel",
-        default=True,
-        update=_update_toolkit_ui
-    )
-    show_cad_decimate_panel: BoolProperty(  # type: ignore
-        name="Show CAD Decimate Panel",
-        description="Toggle visibility of the CAD Decimate panel",
-        default=True,
-        update=_update_toolkit_ui
-    )
 
     # --- X-Ray select (operators/xray_select.py) -----------------------------
     # One setting per select tool, so each tool remembers its own (like its Mode)
@@ -322,11 +297,18 @@ class KeyOpsSceneProperties(PropertyGroup):
     tris_count: IntProperty(name="Target Tris Count",default=10000,min=1,description="Target Tris Count")  # type: ignore
 
 
+class KeyOpsWindowProperties(PropertyGroup):
+    """Key Ops' Window Manager properties: UI state for this session (``context.window_manager.keyops``).
+    Empty here: each module adds its own fields when it registers. Inside an update callback ``self`` is
+    this group, not the Window Manager."""
+
+
 # Nested groups must be registered before the group that points to them.
 classes = (
     PolyCountProperties,
     AutoLODProperties,
     KeyOpsSceneProperties,
+    KeyOpsWindowProperties,
 )
 
 
@@ -334,9 +316,12 @@ def register_properties():
     for cls in classes:
         bpy.utils.register_class(cls)
     bpy.types.Scene.keyops = PointerProperty(type=KeyOpsSceneProperties)
+    bpy.types.WindowManager.keyops = PointerProperty(type=KeyOpsWindowProperties)
 
 
 def unregister_properties():
+    if hasattr(bpy.types.WindowManager, "keyops"):
+        del bpy.types.WindowManager.keyops
     if hasattr(bpy.types.Scene, "keyops"):
         del bpy.types.Scene.keyops
     for cls in reversed(classes):
