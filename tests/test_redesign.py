@@ -594,11 +594,18 @@ def run():
     dup = p.pies[-1]
     check("menus can be duplicated", len(p.pies) == n + 1 and dup.name == m.name + " Copy" and dup.uid != m.uid
           and [i.kind for i in dup.items] == [i.kind for i in m.items] and not dup.enabled)
-    m.key, m.key_mod, m.enabled = "F", "BUTTON4MOUSE", True
+    m.key, m.key_mod, m.enabled = "F", "W", True
     PM.sync_keymaps()
     kmis = [kmi for _k, kmi in addon_items() if kmi.idname == "wm.keyops_call_pie" and kmi.properties.pie == m.uid]
-    check("a menu can need a second held key", kmis and all(k.key_modifier == "BUTTON4MOUSE" for k in kmis))
+    check("a menu can need a second held key", kmis and all(k.key_modifier == "W" for k in kmis))
+    held = {i.identifier for i in type(m).bl_rna.properties["key_mod"].enum_items}
+    check("only keyboard keys can be held", {"W", "NONE", "F1"} <= held
+          and not held & {"BUTTON4MOUSE", "LEFTMOUSE", "LEFT_SHIFT", "TIMER", "WINDOW_DEACTIVATE"}, sorted(held))
     check("the held key is shown", PM.key_text(m).endswith("+ F"), PM.key_text(m))
+    check("the key slot can leave out the held key", PM.key_text(m, hold=False) == "F", PM.key_text(m, hold=False))
+    bpy.ops.keyops.pie_set_hold_key(index=list(p.pies).index(m), clear=True)
+    check("the held key can be cleared", m.key_mod == "NONE")
+    m.key_mod = "W"
     m.key, m.key_mod = "BUTTON5MOUSE", "NONE"
     PM.sync_keymaps()
     check("side mouse buttons can open menus",
