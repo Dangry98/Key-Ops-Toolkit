@@ -90,6 +90,7 @@ def _legacy_shortcuts(p, col):
     row = col.row()
     row.enabled = bpy.app.version >= (5, 0, 0)
     row.prop(p, "enable_legacy_collection_shortcuts", text="Collection hide/show on number keys (Blender 5.0+)")
+    col.prop(p, "enable_legacy_w_context_menu", text="W opens the context menu")
 
 
 def _material_index(p, col):

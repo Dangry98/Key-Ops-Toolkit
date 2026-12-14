@@ -26,7 +26,7 @@ from .operators import (
     add_mesh, add_modifier, atri_op, auto_delete, auto_lod, cad_decimate, curve_tools, decal_uv, double_click_select_island,
     edge_trim, extract_geometry, face_trim, extrude_edge_along_normals, fast_merge, fast_mirror, fast_solidify,
     flatten, legacy_shortcuts, looptools_menu, material_index, maya_navigation, maya_pivot, mesh_cleanup,
-    modi_key, offset_extrude_edge, optional_keys, origin_to_selection, outliner_options,
+    modi_key, offset_extrude_edge, origin_to_selection, outliner_options,
     parent_used_objects, poly_count_list, quick_bake_name, quick_export, realign_rotation, rebevel, resample_edges, select_similar,
     set_cylinder_sides, set_flow, slide_scale, smart_apply_scale, smart_extrude, snap_to_floor, subobject_modes, toggle_retopology, toolkit_panel,
     uv_tools, viewport_menu,
@@ -116,7 +116,6 @@ def register():
     # Interface
     register_module(viewport_menu)
     register_module(outliner_options)
-    register_module(optional_keys)
     register_module(legacy_shortcuts)
     register_xray_select()
 
@@ -162,7 +161,6 @@ def unregister():
 
     unregister_xray_select()
     unregister_module(legacy_shortcuts)
-    unregister_module(optional_keys)
     unregister_module(outliner_options)
     unregister_module(viewport_menu)
 

@@ -18,7 +18,7 @@ import bpy
 
 from .operators import (
     auto_delete, double_click_select_island, fast_merge, legacy_shortcuts, material_index, maya_navigation,
-    maya_pivot, modi_key, optional_keys, outliner_options, poly_count_list, quick_export, smart_extrude, snap_to_floor,
+    maya_pivot, modi_key, outliner_options, poly_count_list, quick_export, smart_extrude, snap_to_floor,
     toggle_retopology, toolkit_panel, uv_tools, viewport_menu,
 )
 from .tools import cutter_tool, decal_tool, fast_loop_cut, merge_tool
@@ -209,28 +209,25 @@ FEATURES = (
             "extras.html#outliner-options",
             keys=(_k("LMB / RMB click", "Outliner", "Outliner click", "Outliner select"),
                   _k("A / Alt A", "Outliner", "Select all / none")), keys_only=True),
-    Feature("w_context_menu", "W Context Menu", "INTERFACE",
-            "Opens the right-click context menu on W, as in Blender 2.7x.",
-            "extras.html#legacy-shortcuts",
-            keys=(_k("W", "Object / Mesh / Curve", "Context menu", "Select tool cycle"),), keys_only=True, optional=True),
-    Feature("legacy_shortcuts", "Blender 2.7x Keys", "INTERFACE",
-            "Shortcuts from Blender 2.7x: Alt P poke, < > grow and shrink, UV Ctrl A/P/C/V.",
+    Feature("legacy_shortcuts", "Legacy Shortcuts", "INTERFACE",
+            "Shortcuts from Blender 2.7x: Alt P poke, < > grow and shrink, UV Ctrl A/P/C/V, optional W context menu.",
             "extras.html#legacy-shortcuts",
             keys=(_k("Alt P", "Mesh", "Poke faces"),
                   _k("< / Shift <", "Mesh / UV", "Select more / less"),
-                  _k("Ctrl A / P / C / V", "UV Editor", "Average scale / pack / copy / paste UVs")), keys_only=True),
+                  _k("Ctrl A / P / C / V", "UV Editor", "Average scale / pack / copy / paste UVs"),
+                  _k("W", "Object / Mesh / Curve", "Context menu (optional)", "Select tool cycle")), keys_only=True),
 )
 
 FEATURE_BY_ID = {f.id: f for f in FEATURES}
 
 # Settings that look like features (enable_*) but belong to another feature
-SUB_SETTINGS = {"legacy_collection_shortcuts"}
+SUB_SETTINGS = {"legacy_collection_shortcuts", "legacy_w_context_menu"}
 
 # Features that change something in Blender itself while they are on. Each function takes on=True/False.
 SET_ENABLED = {
     "auto_delete": auto_delete.set_enabled,              # applies the Object Mode X confirm setting
     "maya_navigation": maya_navigation.set_enabled,      # optional tablet and sculpt keys
-    "legacy_shortcuts": legacy_shortcuts.set_enabled,    # optional collection number keys
+    "legacy_shortcuts": legacy_shortcuts.set_enabled,    # optional collection number keys and W context menu
     "outliner_options": outliner_options.set_enabled,    # selection timer
     "polycount_list": poly_count_list.set_enabled,       # depsgraph handler that keeps the list current
     "uv_tools": uv_tools.set_enabled,                    # Seam by Angle in the UV Unwrap menu
@@ -257,9 +254,9 @@ FEATURE_KEYMAPS = {
     "uv_tools": (uv_tools.registered_uv_tools_keymaps,),
     "quick_export": (quick_export.registered_quick_export_keymaps,),
     "viewport_menu": (viewport_menu.registered_viewport_menu_keymaps,),
-    "w_context_menu": (optional_keys.registered_w_context_menu_keymaps,),
     "legacy_shortcuts": (legacy_shortcuts.registered_legacy_shortcuts_keymaps,
-                         legacy_shortcuts.registered_legacy_collection_shortcuts_keymaps),
+                         legacy_shortcuts.registered_legacy_collection_shortcuts_keymaps,
+                         legacy_shortcuts.registered_legacy_w_context_menu_keymaps),
 }
 
 _switched_on = set() # features whose set_enabled(True) has run

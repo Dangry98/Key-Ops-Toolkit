@@ -33,7 +33,7 @@ prefs = (ROOT / "addon_preferences.py").read_text(encoding="utf-8")
 declared = set(re.findall(r"^\s*(enable_\w+)\s*:\s*BoolProperty", prefs, re.M))
 # rows drawn in draw_extensions: ("label", "enable_x", toggle, link, experimental)
 rows = dict(re.findall(r'\(\s*"[^"]*",\s*"(enable_\w+)",\s*(?:True|False),\s*([^,]+),\s*[01]\)', prefs))
-not_listed = {"enable_legacy_collection_shortcuts"}  # drawn as a sub-setting, not a row
+not_listed = {"enable_legacy_collection_shortcuts", "enable_legacy_w_context_menu"}  # drawn as a sub-setting, not a row
 
 for name in sorted(declared - set(rows) - not_listed):
     errors.append(f"preference {name} is not shown in the Extensions tab list")

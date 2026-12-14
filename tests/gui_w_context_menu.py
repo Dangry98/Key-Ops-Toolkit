@@ -1,4 +1,4 @@
-"""GUI test: W Context Menu with real (simulated) key presses, in a real window.
+"""GUI test: Legacy Shortcuts W context menu with real (simulated) key presses, in a real window.
 
 With the feature on, W must open the context menu in Object Mode, Edit Mesh and Edit Curve, and must not
 cycle the select tool (Blender's own W). With the feature off, or with shortcuts paused, W must give Blender's
@@ -49,10 +49,12 @@ def tool_id(context):
 def set_feature(on, paused=False):
     def fn(context):
         p = H.prefs()
-        if p.enable_w_context_menu != on:
-            p.enable_w_context_menu = on
-        if on and not p.keys_w_context_menu:
-            p.keys_w_context_menu = True
+        if on and not p.enable_legacy_shortcuts:
+            p.enable_legacy_shortcuts = True
+        if on and not p.keys_legacy_shortcuts:
+            p.keys_legacy_shortcuts = True
+        if p.enable_legacy_w_context_menu != on:
+            p.enable_legacy_w_context_menu = on
         if p.pause_shortcuts != paused:
             p.pause_shortcuts = paused
     return fn

@@ -4,6 +4,7 @@ from ..utils.pref_utils import clear_registered_keymaps
 
 registered_legacy_shortcuts_keymaps = []
 registered_legacy_collection_shortcuts_keymaps = []
+registered_legacy_w_context_menu_keymaps = []
 
 def register_legacy_shortcuts_keymaps():
     global registered_legacy_shortcuts_keymaps
@@ -75,6 +76,22 @@ def add_legacy_collection_shortcuts():
         registered_legacy_collection_shortcuts_keymaps.append((km, kmi))
 
 
+def add_legacy_w_context_menu():
+    """W opens the right-click context menu in Object Mode, Edit Mesh and Edit Curve, as in Blender 2.7x.
+    Key Ops' own items in keyconfigs.addon: turning it off gives Blender's select tool cycle back untouched."""
+    clear_registered_keymaps(registered_legacy_w_context_menu_keymaps)
+    kc = bpy.context.window_manager.keyconfigs.addon
+    if kc is None:
+        return
+    for keymap, menu in (("Object Mode", "VIEW3D_MT_object_context_menu"),
+                         ("Mesh", "VIEW3D_MT_edit_mesh_context_menu"),
+                         ("Curve", "VIEW3D_MT_edit_curve_context_menu")):
+        km = kc.keymaps.new(name=keymap, space_type='EMPTY')
+        kmi = km.keymap_items.new("wm.call_menu", 'W', 'PRESS')
+        kmi.properties.name = menu
+        registered_legacy_w_context_menu_keymaps.append((km, kmi))
+
+
 def _template_object_hide_collection_from_number_keys():
     items = []
     for extend in (False, True):
@@ -103,13 +120,18 @@ def register():
 def unregister():
     clear_registered_keymaps(registered_legacy_shortcuts_keymaps)
     clear_registered_keymaps(registered_legacy_collection_shortcuts_keymaps)
+    clear_registered_keymaps(registered_legacy_w_context_menu_keymaps)
 
 
 def set_enabled(on):
-    """The collection number keys (Blender 5.0+) are an extra setting of this feature."""
+    """The collection number keys (Blender 5.0+) and the W context menu are extra settings of this feature."""
     from ..utils.pref_utils import get_keyops_prefs
+    p = get_keyops_prefs()
     clear_registered_keymaps(registered_legacy_collection_shortcuts_keymaps)
-    if on and get_keyops_prefs().enable_legacy_collection_shortcuts:
+    clear_registered_keymaps(registered_legacy_w_context_menu_keymaps)
+    if on and p.enable_legacy_collection_shortcuts:
         add_legacy_collection_shortcuts()
+    if on and p.enable_legacy_w_context_menu:
+        add_legacy_w_context_menu()
 
     

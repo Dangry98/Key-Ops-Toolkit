@@ -30,6 +30,14 @@ def update_legacy_collection_shortcuts(self, context):
     F.apply_key_state("legacy_shortcuts", self)
 
 
+def update_legacy_w_context_menu(self, context):
+    if F.is_suspended():
+        return
+    from .operators import legacy_shortcuts
+    legacy_shortcuts.set_enabled(F.is_enabled("legacy_shortcuts", self))
+    F.apply_key_state("legacy_shortcuts", self)
+
+
 def _enable_update(feature_id):
     def update(self, context):
         F.on_enable_changed(feature_id)
@@ -226,6 +234,7 @@ class KeyOpsPreferences(bpy.types.AddonPreferences):
     del _f, _default
 
     enable_legacy_collection_shortcuts: BoolProperty(name="Collection Number Keys", description="Restore object-mode collection hide/unhide shortcuts on numbers 1-0, including Shift and Alt variants. Blender 5.0+ only.", default=False, update=update_legacy_collection_shortcuts) # type: ignore
+    enable_legacy_w_context_menu: BoolProperty(name="W Context Menu", description="W opens the right-click context menu in Object Mode, Edit Mesh and Edit Curve, as in Blender 2.7x. Replaces Blender's select tool cycle on W", default=False, update=update_legacy_w_context_menu) # type: ignore
 
 
     #prefs settings variables
