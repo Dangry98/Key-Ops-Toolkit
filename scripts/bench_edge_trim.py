@@ -19,7 +19,12 @@ object); 300 objects in Edit Mode 1.0 s; live modifier on a subdivided Monkey 26
 dense cylinder 66-72 ms.
 2026-12-02 (never sticks out, both sides even, no folds; nested groups), Blender 5.3 quick run: cube 32 ms, Monkey
 82 ms, 12,546-face cylinder 229 ms; live modifier on a subdivided Monkey 70 ms, dense bevel box 67 ms, dense
-cylinder 130 ms (the surface probes cost about 2x the run above)."""
+cylinder 130 ms (the surface probes cost about 2x the run above).
+2026-12-14, v1.6 (the same trims, fewer surface lookups: Held and Runs In share one probe, Keep Above's later passes
+and Pull In / Follow Surface only look at the points that can change, Reach rays only as long as can matter), live
+modifier, best of 15, Blender 5.4 Windows, v1.5 -> v1.6: subdivided Monkey 77 -> 65 ms, dense bevel box 78 -> 66 ms,
+dense cylinder 148 -> 125 ms, a 61,206-face cube's 12 edges 84 -> 80 ms; Blender 4.2: 118 -> 84, 144 -> 103,
+821 -> 416, 159 -> 114 ms."""
 import math
 import sys
 import time

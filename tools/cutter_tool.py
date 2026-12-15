@@ -174,6 +174,9 @@ def _is_cut_target(obj, cutter_collection):
     return (
         obj is not None
         and obj.type == 'MESH'
+        # Linked data can't take modifiers: adding one raises midway through the targets
+        and obj.library is None
+        and obj.override_library is None
         and obj.display_type not in {'WIRE', 'BOUNDS'}
         and (cutter_collection is None or cutter_collection not in obj.users_collection)
     )
@@ -673,11 +676,22 @@ Add mode makes a new object from the shape instead"""
         edit_objects = [o for o in context.objects_in_mode if o.type == 'MESH']
         active = context.view_layer.objects.active
         bpy.ops.object.mode_set(mode='OBJECT')
-        self._create_cutter(context)
-        self._write_cutter_mesh(profile, z_range)
-        if self._bevel_overlaps(profile):
-            ensure_weld_modifier(self.cutter)
-        self._apply(context)
+        try:
+            self._create_cutter(context)
+            self._write_cutter_mesh(profile, z_range)
+            if self._bevel_overlaps(profile):
+                ensure_weld_modifier(self.cutter)
+            self._apply(context)
+        except Exception:
+            # Don't leave a half-made cutter or the user stuck in Object Mode
+            self._remove_cutter()
+            for obj in context.selected_objects:
+                obj.select_set(False)
+            for obj in edit_objects:
+                obj.select_set(True)
+            context.view_layer.objects.active = active
+            bpy.ops.object.mode_set(mode='EDIT')
+            raise
         for obj in context.selected_objects:
             obj.select_set(False)
         for obj in edit_objects:

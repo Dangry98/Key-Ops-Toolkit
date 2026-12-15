@@ -9,7 +9,7 @@ if bpy.app.timers.is_registered(_w._show_welcome):
     bpy.app.timers.unregister(_w._show_welcome)
 p = bpy.context.preferences.addons[MOD].preferences
 if not p.pies_installed:
-    PM.install_presets(p, "BLENDER_PLUS")
+    PM.install_presets(p, "PRO")
 pie = next(x for x in p.pies if x.preset == "workspace")
 pie.enabled = True
 pie.pie_style = "BLENDER"

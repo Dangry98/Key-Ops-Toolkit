@@ -6,11 +6,17 @@ really has and turns the object to it, while the mesh is turned back the other w
 scene: only the object's axes (and its rotation values) change.
 
 The orientation comes from the selected faces (their normal is up, their longest edge is X), or, without a
-selection, from the tightest box around the mesh, snapped to its largest flat area. The axis that was closest
+selection, from the mesh's mirror plane (plus a second one square to it, or the main direction of its edges)
+when it is mirrored, else from the tightest box around the mesh, snapped to its largest flat area. A mirrored
+organic mesh (a head) has no clear box, but its mirror plane is exact. The axis that was closest
 to up stays up, so objects never end up upside down.
+
+Transform (on by default) then clears the new rotation, so the object and its mesh turn straight along the world
+axes around the origin. The new axes are drawn in the viewport for a moment, so the result is visible either way.
 """
 
 import math
+import time
 
 import bpy
 from bpy.props import BoolProperty, EnumProperty, IntProperty
@@ -66,11 +72,147 @@ def _from_selection(me):
     return _orthonormal(n, best if best is not None else Vector((1, 0, 0)))
 
 
+def _edge_dirs(me):
+    """(unit direction, length) of every edge with a length."""
+    out = []
+    vs = me.vertices
+    for e in me.edges:
+        d = vs[e.vertices[1]].co - vs[e.vertices[0]].co
+        ln = d.length
+        if ln > 1e-9:
+            out.append((d / ln, ln))
+    return out
+
+
+def _edge_alignment(edges, n):
+    """Share of the edge length that runs along n or square to it (within about 2 degrees)."""
+    total = sum(ln for _d, ln in edges)
+    if total <= 0:
+        return 0.0
+    good = sum(ln for d, ln in edges if abs(d.dot(n)) > 0.9994 or abs(d.dot(n)) < 0.035)
+    return good / total
+
+
+def _mirror_normals(me, edges):
+    """The normals of the mesh's mirror planes (left/right symmetry), best first, or []. Modeled objects are
+    very often mirrored, and that plane is exact even where the outline is uneven (a head, a car). When several
+    planes fit (a box also mirrors across its diagonals), the ones the edges run along or across come first."""
+    from mathutils.kdtree import KDTree
+    pts = [v.co.copy() for v in me.vertices]
+    n_pts = len(pts)
+    if n_pts < 4:
+        return []
+    centre = sum(pts, Vector()) / n_pts  # a mirrored set of points has its centre on the mirror plane
+    size = max((p - centre).length for p in pts)
+    if size < 1e-9:
+        return []
+    tol = size * 1e-3
+    tree = KDTree(n_pts)
+    for i, p in enumerate(pts):
+        tree.insert(p, i)
+    tree.balance()
+
+    def mirrors(n, sample):
+        miss_left = max(1, len(sample) // 20)  # allow small one-sided details
+        for p in sample:
+            q = p - n * (2.0 * (p - centre).dot(n))
+            if tree.find(q)[2] > tol:
+                miss_left -= 1
+                if miss_left <= 0:
+                    return False
+        return True
+
+    step = max(1, n_pts // 64)
+    sample = pts[::step]
+    # the plane sends a point far from the centre to another point just as far: try pairs of such points
+    dists = [(p - centre).length for p in pts]
+    order = sorted(range(n_pts), key=lambda i: -dists[i])
+    candidates = []
+    for i0 in order[:3]:
+        p0, d0 = pts[i0], dists[i0]
+        for j in order:
+            if dists[j] < d0 - tol:
+                break
+            if j == i0:
+                continue
+            n = pts[j] - p0
+            if n.length < tol:
+                continue
+            n.normalize()
+            if not any(abs(n.dot(m)) > 0.9999 for m in candidates):
+                candidates.append(n)
+            if len(candidates) > 200:
+                break
+    found = [n for n in candidates if mirrors(n, sample) and mirrors(n, pts)]
+    return sorted(found, key=lambda n: -_edge_alignment(edges, n))
+
+
+def _in_plane_axis(edges, n):
+    """The direction square to n that most edges run along (or across), from a histogram of the edges'
+    directions folded to 90 degrees, or None when the edges show no clear direction."""
+    u = n.orthogonal().normalized()
+    w = n.cross(u)
+    res = 10  # bins per degree
+    nb = 90 * res
+    bins = [0.0] * nb
+    flat = []
+    for d, ln in edges:
+        a, b = d.dot(u) * ln, d.dot(w) * ln
+        pl = math.hypot(a, b)
+        if pl < 1e-9:
+            continue
+        ang = math.degrees(math.atan2(b, a)) % 90.0
+        bins[int(ang * res) % nb] += pl
+        flat.append((ang, pl))
+    total = sum(bins)
+    if total <= 0:
+        return None
+    win = 2 * res  # look at +-2 degrees around each bin
+    acc = sum(bins[i % nb] for i in range(-win, win + 1))
+    best_i, best_acc = 0, acc
+    for i in range(1, nb):
+        acc += bins[(i + win) % nb] - bins[(i - win - 1) % nb]
+        if acc > best_acc:
+            best_i, best_acc = i, acc
+    if best_acc < 2.0 * total * (2 * win + 1) / nb:  # not twice the average: no clear direction
+        return None
+    # refine: the busiest 0.1 degree bin near the peak, then the mean angle (on a 90 degree circle) close to it
+    peak = max(range(best_i - win, best_i + win + 1), key=lambda i: bins[i % nb])
+    centre_ang = (peak % nb + 0.5) / res
+    sx = sy = 0.0
+    for ang, pl in flat:
+        if abs((ang - centre_ang + 45.0) % 90.0 - 45.0) <= 0.3:
+            t = math.radians(ang * 4.0)
+            sx += math.cos(t) * pl
+            sy += math.sin(t) * pl
+    best = math.atan2(sy, sx) / 4.0 if (sx or sy) else math.radians(centre_ang)
+    return (u * math.cos(best) + w * math.sin(best)).normalized()
+
+
+def _from_mirror(me):
+    """Rotation (local space) from the mirror plane (one axis) and a second mirror plane square to it, or else
+    the edges' main direction in it."""
+    edges = _edge_dirs(me)
+    normals = _mirror_normals(me, edges)
+    if not normals:
+        return None
+    n = normals[0]
+    square = [m for m in normals[1:] if abs(m.dot(n)) < 1e-3]
+    d = square[0] if square else _in_plane_axis(edges, n)
+    if d is None:
+        return None
+    return Matrix((n, d, n.cross(d))).transposed()
+
+
 def _auto(me):
-    """Rotation (local space) of the tightest box, with one axis snapped to the largest flat area."""
+    """Rotation (local space) from the mirror plane when the mesh has one, else of the tightest box, with one
+    axis snapped to the largest flat area."""
     pts = [v.co for v in me.vertices]
     if len(pts) < 2:
         return None
+    rot = _from_mirror(me)
+    if rot is not None:
+        return rot
     _c, rot, _s = min_oriented_box(pts)
     axes = [rot.col[i].to_3d() for i in range(3)]
     flat = _flat_area_normal(me)
@@ -105,20 +247,25 @@ def _keep_upright(rot, current_world_rot):
 
 class KEYOPS_OT_realign_rotation(bpy.types.Operator):
     """Turn the object's axes to match its shape (after its rotation was applied), without moving the mesh.
-    Uses the selected faces when there are any, else the tightest box and largest flat area"""
+    Uses the selected faces when there are any, else the mirror plane, or the tightest box and largest flat area"""
     bl_idname = "keyops.realign_rotation"
     bl_label = "Re-Align Rotation"
     bl_options = {'REGISTER', 'UNDO'}
 
     source: EnumProperty(name="From", default='AUTO', items=(
-        ('AUTO', "Auto", "In Edit Mode the selected faces, if some are; otherwise the shape (tightest box, largest "
-                         "flat area)"),
-        ('SHAPE', "Shape", "The tightest box around the mesh, snapped to its largest flat area"),
+        ('AUTO', "Auto", "In Edit Mode the selected faces, if some are; otherwise the shape (mirror plane, or "
+                         "tightest box and largest flat area)"),
+        ('SHAPE', "Shape", "The mesh's mirror plane when it has one, else the tightest box around the mesh, "
+                           "snapped to its largest flat area"),
         ('SELECTION', "Selected Faces", "Up is the selected faces' normal, X their longest edge (also from Object "
                                         "Mode: the faces last selected in Edit Mode)"))) # type: ignore
     turn: IntProperty(name="Turn", default=0, min=-3, max=3,
                       description="Turn the new axes around their up axis in 90 degree steps") # type: ignore
     flip: BoolProperty(name="Flip Up", default=False, description="Turn the new axes upside down") # type: ignore
+    straighten: BoolProperty(name="Transform", default=True,
+                             description="Also clear the new rotation, so the object turns straight along the "
+                                         "world axes (its parent's axes when it has a parent). The mesh moves; "
+                                         "the location stays") # type: ignore
     @classmethod
     def poll(cls, context):
         return context.mode in {'OBJECT', 'EDIT_MESH'} and any(o.type == 'MESH' for o in context.selected_objects)
@@ -129,6 +276,7 @@ class KEYOPS_OT_realign_rotation(bpy.types.Operator):
         layout.prop(self, "source")
         layout.prop(self, "turn")
         layout.prop(self, "flip")
+        layout.prop(self, "straighten")
 
     def execute(self, context):
         was_edit = context.mode == 'EDIT_MESH'
@@ -140,6 +288,7 @@ class KEYOPS_OT_realign_rotation(bpy.types.Operator):
         context.view_layer.update()
         done, skipped = 0, 0
         seen = set()
+        previewed = []
         for obj in [o for o in context.selected_objects if o.type == 'MESH']:
             me = obj.data
             if me in seen or obj.library or me.library:
@@ -165,6 +314,7 @@ class KEYOPS_OT_realign_rotation(bpy.types.Operator):
             if self.turn:
                 rot = rot @ Matrix.Rotation(math.radians(90 * self.turn), 3, 'Z')
             self._apply(context, obj, rot)
+            previewed.append(obj)
             if obj.data is not me:  # it got its own mesh: the others still sharing the old one get their turn
                 seen.discard(me)
             done += 1
@@ -173,6 +323,7 @@ class KEYOPS_OT_realign_rotation(bpy.types.Operator):
         if not done:
             self.report({'WARNING'}, "Nothing to re-align (select mesh objects)")
             return {'CANCELLED'}
+        _show_axes(context, previewed)
         msg = f"Re-aligned {done} object{'s' if done != 1 else ''}"
         self.report({'INFO'}, msg + (f", skipped {skipped}" if skipped else ""))
         return {'FINISHED'}
@@ -205,6 +356,91 @@ class KEYOPS_OT_realign_rotation(bpy.types.Operator):
             o.matrix_basis = o.matrix_basis @ r4
             for child in o.children:
                 child.matrix_parent_inverse = r4.inverted() @ child.matrix_parent_inverse
+            if self.straighten:
+                # clear the rotation (whatever the rotation mode), keeping location and scale: the object, its
+                # mesh and its children turn straight around the origin
+                loc, _rot, sca = o.matrix_basis.decompose()
+                o.matrix_basis = Matrix.LocRotScale(loc, None, sca)
+
+
+# Viewport preview: after a run, each object's new axes are drawn at its origin (X red, Y green, Z blue) for a
+# moment and fade out, so the new directions are visible even when the mesh itself does not move
+_PREVIEW_SECONDS = 2.5
+_preview = {"handle": None, "lines": [], "start": 0.0}
+
+
+def _show_axes(context, objects):
+    if bpy.app.background:
+        return
+    context.view_layer.update()
+    lines = []
+    for obj in objects:
+        mw = obj.matrix_world
+        origin = mw.translation.copy()
+        size = max(max(obj.dimensions) * 0.6, 0.1)
+        rot = mw.to_3x3().normalized()
+        for i, colour in enumerate(((1.0, 0.2, 0.32), (0.55, 0.86, 0.0), (0.16, 0.56, 1.0))):
+            lines.append((origin, origin + rot.col[i] * size, colour))
+    _preview["lines"] = lines
+    _preview["start"] = time.perf_counter()
+    if _preview["handle"] is None:
+        _preview["handle"] = bpy.types.SpaceView3D.draw_handler_add(_draw_axes, (), 'WINDOW', 'POST_VIEW')
+    if not bpy.app.timers.is_registered(_preview_tick):
+        bpy.app.timers.register(_preview_tick, first_interval=0.03)
+    _redraw_views()
+
+
+def _redraw_views():
+    wm = getattr(bpy.context, "window_manager", None)
+    for window in (wm.windows if wm else ()):
+        for area in window.screen.areas:
+            if area.type == 'VIEW_3D':
+                area.tag_redraw()
+
+
+def _clear_preview():
+    if _preview["handle"] is not None:
+        try:
+            bpy.types.SpaceView3D.draw_handler_remove(_preview["handle"], 'WINDOW')
+        except (ValueError, RuntimeError):
+            pass
+        _preview["handle"] = None
+    _preview["lines"] = []
+
+
+def _preview_tick():
+    _redraw_views()
+    if time.perf_counter() - _preview["start"] >= _PREVIEW_SECONDS:
+        _clear_preview()
+        _redraw_views()
+        return None
+    return 0.03
+
+
+def _draw_axes():
+    lines = _preview["lines"]
+    if not lines:
+        return
+    import gpu
+    from gpu_extras.batch import batch_for_shader
+    t = (time.perf_counter() - _preview["start"]) / _PREVIEW_SECONDS
+    alpha = 1.0 if t < 0.6 else max(0.0, 1.0 - (t - 0.6) / 0.4)
+    if alpha <= 0.0:
+        return
+    pos, col = [], []
+    for a, b, c in lines:
+        pos += [a, b]
+        col += [(*c, alpha), (*c, alpha)]
+    shader = gpu.shader.from_builtin('POLYLINE_SMOOTH_COLOR')
+    batch = batch_for_shader(shader, 'LINES', {"pos": pos, "color": col})
+    region = bpy.context.region
+    gpu.state.blend_set('ALPHA')
+    gpu.state.depth_test_set('NONE')
+    shader.bind()
+    shader.uniform_float("viewportSize", (region.width, region.height) if region else (1.0, 1.0))
+    shader.uniform_float("lineWidth", 3.0)
+    batch.draw(shader)
+    gpu.state.blend_set('NONE')
 
 
 def register():
@@ -212,4 +448,7 @@ def register():
 
 
 def unregister():
+    if bpy.app.timers.is_registered(_preview_tick):
+        bpy.app.timers.unregister(_preview_tick)
+    _clear_preview()
     bpy.utils.unregister_class(KEYOPS_OT_realign_rotation)

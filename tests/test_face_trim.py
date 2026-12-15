@@ -118,6 +118,52 @@ def run_case(name, scale, pick, width=0.1, offset=0.002, top_z=None):
               f"V {min(vs):.4f}..{max(vs):.4f}")
 
 
+def open_strip_case(flat_borders):
+    """A strip over the top front edge of a subdivided box, on its right half only (open ends at x = 0): the wall
+    runs past the open ends over the flat faces beside them only with Wall on Flat Borders on."""
+    me = bpy.data.meshes.new("Strip")
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=2.0)
+    bmesh.ops.subdivide_edges(bm, edges=bm.edges[:], cuts=3, use_grid_fill=True)
+    bm.to_mesh(me)
+    bm.free()
+    src = bpy.data.objects.new("Strip", me)
+    bpy.context.collection.objects.link(src)
+    bpy.context.view_layer.update()
+    edit_with_faces(src, lambda p: p.center.x > 0 and ((p.normal.z > 0.9 and p.center.y < -0.5)
+                                                      or (p.normal.y < -0.9 and p.center.z > 0.5)))
+    before = set(bpy.data.objects)
+    res = bpy.ops.keyops.face_trim(width=0.1, offset=0.002, flat_borders=flat_borders)
+    bpy.ops.object.mode_set(mode='OBJECT')
+    new = [o for o in bpy.data.objects if o not in before]
+    check(f"open strip (flat borders {flat_borders}): operator finished", res == {'FINISHED'} and len(new) == 1)
+    if not new:
+        return
+    verts, _uvs, _nf = evaluated(new[0])
+    past = min(v.x for v in verts)
+    if flat_borders:
+        check("open strip: wall runs Width past the open ends", abs(past + 0.1) < 0.01, f"{past:.4f}")
+    else:
+        check("open strip: Wall on Flat Borders off, nothing past the open ends", past > -1e-3, f"{past:.4f}")
+
+
+def older_group_case():
+    """A file with an older Face Trim group (another build): a new trim gets this add-on's group, the old one is
+    renamed and kept."""
+    old = bpy.data.node_groups.new("Face Trim", 'GeometryNodeTree')
+    old["keyops_build"] = "older-build"
+    src = make_box("Older Group Box")
+    edit_with_faces(src, lambda p: p.normal.z > 0.5)
+    before = set(bpy.data.objects)
+    bpy.ops.keyops.face_trim(width=0.05, offset=0.002)
+    bpy.ops.object.mode_set(mode='OBJECT')
+    new = [o for o in bpy.data.objects if o not in before]
+    group = new[0].modifiers[0].node_group if new and new[0].modifiers else None
+    check("older group: a new trim gets a fresh group", group is not None and group is not old
+          and group.get("keyops_build") not in (None, "older-build"), group.name if group else "none")
+    check("older group: the old one is kept, renamed", old.name.startswith("Face Trim (older)"), old.name)
+
+
 def run():
     addon_utils.enable(MOD, default_set=True)
     for o in list(bpy.data.objects):
@@ -132,10 +178,13 @@ def run():
     check("poll: off in Object Mode", not bpy.ops.keyops.face_trim.poll())
     bpy.data.objects.remove(src)
 
+    older_group_case()  # (first: before any trim brings the group into the file)
     run_case("Box Top", (1, 1, 1), lambda p: p.normal.z > 0.5, top_z=1.0)
     run_case("Scaled Box Top", (2, 1, 0.5), lambda p: p.normal.z > 0.5, top_z=0.5)
     # a short side: the wall would stick out past the bottom, it's shortened there and follows round
     run_case("Thin Box Top", (1, 1, 0.03), lambda p: p.normal.z > 0.5)
+    open_strip_case(True)
+    open_strip_case(False)
 
 
 try:

@@ -53,8 +53,8 @@ def run():
     n_classes = len(keyops_classes())
     check("classes registered at enable", n_classes > 50, str(n_classes))
 
-    # Industry turns everything on: every feature's set_enabled ran
-    F.apply_style("INDUSTRY")
+    # Pro turns (almost) everything on: every feature's set_enabled ran
+    F.apply_style("PRO")
     live_industry = F.live_shortcut_count()
     check("industry has live shortcuts", live_industry > 20, str(live_industry))
     switched = set(F._switched_on)
@@ -105,7 +105,11 @@ def run():
     check("essentials: no live shortcuts", F.live_shortcut_count() == 0, str(F.live_shortcut_count()))
     tools = [sys.modules[MOD + ".tools." + m] for m in ("merge_tool", "cutter_tool", "fast_loop_cut")]
     tool_classes = [t.WorkSpaceMergeTool for t in tools[:1]] + [tools[1].WorkSpaceCutter, tools[2].WorkSpaceFastLoopCut]
-    check("essentials: toolbar tools are in the toolbar", all(hasattr(c, "_bl_tool") for c in tool_classes))
+    check("essentials: the Merge tool is in the toolbar, Cutter and Fast Loop Cut are not",
+          hasattr(tool_classes[0], "_bl_tool") and not any(hasattr(c, "_bl_tool") for c in tool_classes[1:]))
+    F.apply_style("PRO")
+    check("pro: every toolbar tool is in the toolbar", all(hasattr(c, "_bl_tool") for c in tool_classes))
+    F.apply_style("ESSENTIALS")
     panel = getattr(bpy.types, "KEYOPS_PT_new_toolkit_panel", None)
     check("essentials: Toolkit panel registered", panel is not None)
     check("essentials: Toolkit panel shows", panel is not None and bool(panel.poll(bpy.context)))

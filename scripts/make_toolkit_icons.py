@@ -101,6 +101,17 @@ def icons():
     p.poly([(34, 38), (56, 26), (50, 23), (29, 35)], (255, 190, 110, 255))
     p.save("ops_edge_trim")
 
+    # Make Face Trim: a copy of the box's top face, with a band running from its border down every side
+    p = Pen()
+    p.line([(8, 26), (30, 14), (56, 26), (34, 38), (8, 26)], GREY, 3)
+    p.line([(8, 26), (8, 50), (34, 62), (34, 38)], GREY, 3)
+    p.line([(34, 62), (56, 50), (56, 26)], GREY, 3)
+    p.poly([(8, 26), (30, 14), (56, 26), (34, 38)], (255, 160, 40, 110))   # the copied face
+    p.poly([(8, 26), (34, 38), (34, 46), (8, 34)], ORANGE)                  # the band down the left side
+    p.poly([(34, 38), (56, 26), (56, 34), (34, 46)], (255, 190, 110, 255))  # and down the right side
+    p.line([(8, 26), (30, 14), (56, 26), (34, 38)], ORANGE, 3, closed=True)
+    p.save("ops_face_trim")
+
     # Clean Up: a face with loose vertices swept away
     p = Pen()
     p.line([(8, 22), (40, 22), (40, 54), (8, 54)], GREY, 3, closed=True)

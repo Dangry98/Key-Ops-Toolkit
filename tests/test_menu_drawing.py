@@ -176,7 +176,7 @@ def run():
     PM, MC = pkg.pie_menus, pkg.ui.menu_canvas
     p = bpy.context.preferences.addons[MOD].preferences
     if not p.pies_installed:
-        PM.install_presets(p, "BLENDER_PLUS")
+        PM.install_presets(p, "PRO")
     C = bpy.context
     rng = random.Random(1234)
 
@@ -399,12 +399,17 @@ def run():
     check("Q Menu: every button invokes, so Boolean Scroll and the Fast modals start",
           ops and all(ctx == "INVOKE_REGION_WIN" for _t, ctx in ops), str(ops))
     run_as = new_menu("MENU", "Run As")
-    for mode in ("DEFAULT", "EXEC_DEFAULT", "INVOKE_DEFAULT", "EXEC_REGION_WIN", "DEFAULT"):
+    check("Run As is Invoke for a new item", run_as.items.add().call_mode == "INVOKE_REGION_WIN")
+    run_as.items.remove(len(run_as.items) - 1)
+    PM._item_from_data(run_as.items.add(), {"kind": "OPERATOR", "call_mode": "DEFAULT"})
+    check("an old saved 'As the Menu Does' reads as Invoke", run_as.items[-1].call_mode == "INVOKE_REGION_WIN")
+    run_as.items.clear()
+    for mode in ("INVOKE_REGION_WIN", "EXEC_DEFAULT", "INVOKE_DEFAULT", "EXEC_REGION_WIN", "INVOKE_REGION_WIN"):
         it = run_as.items.add()
         it.kind, it.idname, it.label, it.call_mode = "OPERATOR", "mesh.primitive_cube_add", mode, mode
     log, err = draw_real(run_as)
     ctxs = [e["ctx"] for e in log if e["fn"] == "operator"]
-    check("Run As: each item is called the way it says, the next ones as the menu does",
+    check("Run As: each item is called the way it says",
           ctxs == ["INVOKE_REGION_WIN", "EXEC_DEFAULT", "INVOKE_DEFAULT", "EXEC_REGION_WIN", "INVOKE_REGION_WIN"], str(ctxs))
     check("Run As is saved with the item", "call_mode" in PM.ITEM_FIELDS)
     p.pies.remove(len(p.pies) - 1)
@@ -561,36 +566,23 @@ def run():
     check("no mode picked means any mode", m.only_mode == "ANY" and PM.mode_ok(C, m))
     p.pies.remove(len(p.pies) - 1)
 
-    # ---- 10. Draw Code: draws into the layout, and a broken one shows its error instead of raising
+    # ---- 10. Draw Code and Python items are kept as data but never run (extensions platform: no exec)
     d = new_menu("PANEL", "Draw Code")
     good, bad = d.items.add(), d.items.add()
-    good.kind, good.script = "DRAW", "layout.label(text='from code: ' + str(len(D.objects) >= 0))"
-    bad.kind, bad.script, bad.label = "DRAW", "1 / 0", "Broken"
-    log, err = draw_real(d)
-    check("Draw Code waits to be loaded instead of running while drawing", "loading..." in str(log), str(log)[:300])
-    check("Key Ops runs no Python itself: no exec or compile in pie_menus",
-          not any(n in open(PM.__file__, encoding="utf-8").read() for n in ("exec(" + "code", "compile(" + "src")))
-    PM._load_draw_code()  # the timer, which never fires in -b
-    log, err = draw_real(d)
-    flat = str(log)
-    check("Draw Code draws with layout, context and D", not err and "from code: True" in flat, flat[:300] + str(err))
-    check("a failing Draw Code shows its error in place", "ZeroDivisionError" in flat, flat[:300])
-    check("Draw Code is saved with the item", "script" in PM.ITEM_FIELDS)
-    host = d.items.add()
-    host.kind, host.script = "DRAW", (
-        "class Other:\n"
-        "    def helper(self):\n"
-        "        return 'via helper'\n"
-        "    def draw(self, context):\n"
-        "        self.layout.prop(context.scene, 'frame_start', text=self.helper())\n"
-        "draw_panel(Other)\n")
+    good.kind, good.script = "DRAW", "bpy.context.scene['keyops_draw_ran'] = 1\nlayout.label(text='from code')"
+    bad.kind, bad.script, bad.label = "SCRIPT", "bpy.context.scene['keyops_py_ran'] = 1", "Python"
     hdr = d.items.add()
     hdr.kind, hdr.idname, hdr.label, hdr.in_header = "OPERATOR", "screen.region_toggle", "Only In Header", True
-    draw_real(d)
-    PM._load_draw_code()
     log, err = draw_real(d)
-    check("draw_panel draws another add-on's or Blender's panel into the layout", not err and any(
-        e["fn"] == "prop" and e.get("text") == "via helper" for e in log), str(err))
+    PM.run_item(C, d, 1)
+    check("Draw Code and Python items are not run", not err and "from code" not in str(log)
+          and "keyops_draw_ran" not in C.scene and "keyops_py_ran" not in C.scene, str(log)[:300] + str(err))
+    check("Python items are empty here", PM._is_empty(good) and PM._is_empty(bad))
+    check("Key Ops runs no Python itself", not hasattr(PM, "run_script") and not any(
+        n in open(PM.__file__, encoding="utf-8").read() for n in (" exec(", "builtins.compile", "text.run" + "_script")))
+    check("the code of Python items is still saved", PM._item_to_data(bad)["script"] == bad.script)
+    check("Python and Draw Code aren't offered in the Type list",
+          not any(t[0] in ("SCRIPT", "DRAW") for t in PM.ITEM_TYPES))
     check("an In Header item isn't drawn in the panel's body", "Only In Header" not in str(log))
     p.pies.remove(len(p.pies) - 1)
 
@@ -636,6 +628,68 @@ def run():
     p.pies.remove(len(p.pies) - 1)
     p.pies.remove(len(p.pies) - 1)
     PM.sync_user_panels()
+
+    # ---- 13. marking menus: a group in a direction is a Maya-style list, its items picked by pointing at them
+    MM = pkg.marking_menu
+    mk = new_menu("PIE", "Marking Group")
+    mk.pie_style = "MARKING"
+    for _i in range(8):
+        mk.items.add().kind = PM.N
+    uid = mk.uid
+    p.active_pie = len(p.pies) - 1
+    bpy.ops.keyops.submenu_add(group=True, slot=2)  # the bottom direction (Blender's slot order: W, E, S, ...)
+    mk = PM.find_pie(uid)
+    grp = PM.find_pie(mk.items[2].idname)
+    grp_uid = grp.uid if grp is not None else ""
+    check("New Group Here puts the group in the right-clicked slot", grp is not None and PM.inline_target(mk.items[2]))
+    grp.items.clear()
+    for kind, idname, label in ((PM.O, "mesh.primitive_cube_add", "Cube"), (PM.N, "", ""),
+                                (PM.O, "mesh.primitive_uv_sphere_add", "Sphere")):
+        it = grp.items.add()
+        it.kind, it.idname, it.label = kind, idname, label
+    look = MM._look()
+    groups = []
+    boxes = MM.marking_boxes(mk, [(PM.ORDER[i], i) for i in range(8)], 0.0, 0.0, look, 1.0, 1.0,
+                             show_empty=True, groups=groups)
+    g = groups[0] if len(groups) == 1 else None
+    check("a marking menu draws a group as one list, not a box", g is not None and 2 not in [b[8] for b in boxes])
+    check("the list shows its items and separators", g is not None and [r[2] for r in g["rows"]] == ["ITEM", "SEP", "ITEM"],
+          str(g and [r[2] for r in g["rows"]]))
+    check("a group at the bottom hangs below the centre", g is not None and g["y"] + g["h"] < 0)
+    if g is not None:
+        ry, h = g["rows"][2][:2]
+        check("pointing at a row of the list picks that item",
+              MM.marking_group_hit(g, g["x"] + 2, g["y"] + ry + h / 2) == (2, 2))
+        ry, h = g["rows"][1][:2]
+        check("a separator can't be picked", MM.marking_group_hit(g, g["x"] + 2, g["y"] + ry + h / 2) is None)
+    p.active_pie = list(p.pies).index(mk)
+    try:
+        sc = MC.build(mk, p, 2)
+        ok = len(sc.mgroups) == 1 and any(el.index == 2 and el.h == sc.mgroups[0]["h"] for el in sc.els)
+    except Exception as e:  # noqa: BLE001
+        ok, sc = False, e
+    check("the preview draws the group as the same list, selectable as one item", ok, str(sc) if not ok else "")
+    # a sub-pie opens in the preview on the side its item points to
+    side_subs = []
+    for slot, name in ((0, "left"), (3, "top")):  # Blender's slot order: W, E, S, N
+        p.active_pie = [q.uid for q in p.pies].index(uid)
+        bpy.ops.keyops.submenu_add(slot=slot)
+        mk = PM.find_pie(uid)
+        side_subs.append(mk.items[slot].idname)
+        p.active_pie = [q.uid for q in p.pies].index(uid)
+        p.pie_slot = slot
+        MC._chain[:] = []
+        sc = MC.build(PM.find_pie(uid), p, None)
+        here = next((c for c in sc.centres if c[2]), None)
+        there = next((c for c in sc.centres if not c[2]), None)
+        ok = here is not None and there is not None and (there[0] < here[0] if name == "left" else there[1] > here[1])
+        check(f"a sub-pie from the {name} item opens on the {name} in the preview", ok, str(sc.centres))
+        beside = next((el for el in sc.els if el.index >= MC.SUB_STRIDE), None)
+        check(f"clicking an item of the {name} sub-pie edits that sub-pie",
+              beside is not None and MC.edit_chain_menu(beside.index)
+              and p.pies[p.active_pie].uid == side_subs[-1] and p.pie_slot == beside.index % MC.SUB_STRIDE)
+    for gone in side_subs + [grp_uid, uid]:  # by uid: removing one menu moves the others in memory
+        p.pies.remove([q.uid for q in p.pies].index(gone))
 
 
 try:

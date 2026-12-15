@@ -130,7 +130,6 @@ class KeyOpsPreferences(bpy.types.AddonPreferences):
 
     # The LoopTools menu only exists from Blender 5.3, where these tools are built in
     looptools_menu_default = bpy.app.version >= (5, 3, 0)
-    default_retopology_custom_tool = "builtin.select_box"
 
     # ---------------- 1.0 state
     ui_tab: EnumProperty(name="Tab", items=[
@@ -149,7 +148,7 @@ class KeyOpsPreferences(bpy.types.AddonPreferences):
         ("KEYS", "Uses Keys", "Only features that add shortcuts"),
         ("REPLACES", "Replaces Keys", "Only features that replace a Blender shortcut")]) # type: ignore
     shortcut_style: EnumProperty(name="Keyboard Preset", items=[s for s in F.STYLES], default="ESSENTIALS",
-                                 description="Which shortcuts to start with. Applied once from the welcome screen") # type: ignore
+                                 description="Which features and shortcuts to start with. Applied from the welcome screen") # type: ignore
     pies: CollectionProperty(type=pie_menus.KeyOpsPie) # type: ignore
     active_pie: IntProperty(default=0) # type: ignore
     pies_installed: BoolProperty(default=False) # type: ignore
@@ -183,6 +182,7 @@ class KeyOpsPreferences(bpy.types.AddonPreferences):
     marking_antialias: BoolProperty(name="Anti-aliasing", default=True,
                                     description="Smooth lines and box edges. Off draws them crisp, pixel by pixel") # type: ignore
     marking_shadow: BoolProperty(name="Shadows", default=True, description="Soft shadows under the items, like Blender's menus") # type: ignore
+    marking_show_icons: BoolProperty(name="Icons", default=True, description="Show each item's icon beside its label, like Maya's marking menus") # type: ignore
     marking_center: EnumProperty(name="Centre", default="RING", items=(
         ("RING", "Ring", "A hollow ring where the key was pressed"),
         ("DOT", "Dot", "A filled dot with the border colour around it"))) # type: ignore
@@ -206,9 +206,8 @@ class KeyOpsPreferences(bpy.types.AddonPreferences):
     marking_top: IntProperty(name="Top & Bottom", default=MM.MARK_TOP, min=0, max=500, subtype='PIXEL',
                              description="Top and bottom items: how far above or below the centre they sit") # type: ignore
     marking_delay: FloatProperty(name="Show After", default=MM.SHOW_DELAY, min=0.0, max=1.0, subtype='TIME_ABSOLUTE',
-                                 unit='TIME_ABSOLUTE', description="How long to hold still before the menu shows. "
+                                 unit='TIME_ABSOLUTE', description="How long to hold still before the menu shows; the mark line shows at once. "
                                  "A faster flick picks without showing it") # type: ignore
-    pie_show_marking: BoolProperty(name="Marking Menu Look", default=False) # type: ignore
     pie_customize: BoolProperty(name="Type", default=True,
                                 description="What the selected item is and runs: its type, command, Python, macro steps and when it shows") # type: ignore
     pie_show_op_params: BoolProperty(name="Operator Parameters", default=True,
@@ -242,25 +241,6 @@ class KeyOpsPreferences(bpy.types.AddonPreferences):
     maya_navigation_sculpt_navigation: BoolProperty(name="Sculpt", description="Use both Mask and Alt navigation in Sculpt mode, mask is used if mouse is over model, otherwise alt navigation is used.", default=True, update=update_maya_navigation_extras) # type: ignore 
     auto_delete_dissolv_edge: BoolProperty(name="Dissolve Edge", default=False, description="Dissolve Edge in Edge Mode ") # type: ignore
     auto_delete_confirm_object_mode: BoolProperty(name="Confirm on X in Object Mode", description="Confirm Delete in Object Mode on the X key", default=False, update= update_auto_delete_confirm_delete) # type: ignore
-    toggle_retopology_custom_tool: StringProperty(name="Tool", default=default_retopology_custom_tool) # type: ignore
-    toggle_retopology_color_enum: EnumProperty(
-        name="Theme",
-        items=[
-            ("blender_default", "Blender Default", "Choose this option for the blender default color"),
-            ("maya", "Maya", "Choose this option for maya color"),
-            ("custom_color", "Custom Color", "Choose this option for custom tool")],
-        default="maya") # type: ignore
-    toggle_retopology_custom_color: FloatVectorProperty(name="", subtype='COLOR', size=4, default=(0.313726, 0.784314, 1.0, 0.058824), min=0.0, max=1.0) # type: ignore
-    toggle_retopology_face_alpha: FloatProperty(name="Face Alpha", default=0.301961, min=0.0, max=1.0) # type: ignore
-    toggle_retopology_edge_width: IntProperty(name="", default=2, min=1, max=5, description="Edge Width") # type: ignore
-    toggle_retopology_snapping_settings_save_string: StringProperty(name="Snap Settings", default="") # type: ignore
-    toggle_retopology_snapping_settings_vert: BoolProperty(name="Vert", default=False) # type: ignore
-    toggle_retopology_snapping_settings_face: BoolProperty(name="Face", default=True) # type: ignore
-    toggle_retopology_snapping_settings_face_project: BoolProperty(name="Face Project", default=False) # type: ignore
-    toggle_retopology_snapping_settings_face_nearest: BoolProperty(name="Face Nearest", default=False) # type: ignore
-
-    savede_colors_theme_settings_string: StringProperty(name="Saved Colors", default="") # type: ignore
-    savede_colors_theme_settings_string_backup2: StringProperty(name="Saved Colors Backup", default="") # type: ignore
     maya_pivot_behavior: EnumProperty(
         name="Behavior",
         items=[
@@ -320,7 +300,7 @@ class KeyOpsPreferences(bpy.types.AddonPreferences):
         default="COMPACT_LIST") # type: ignore  
     material_list_show_icons: BoolProperty(name="Show Icons", default=True) # type: ignore
     experimental: BoolProperty(name="Experimental", default=False, update=lambda self, ctx: F.on_experimental_changed(),
-        description="Show and allow tools that are still being worked on") # type: ignore
+        description="Show and allow tools that are still being worked on, and the Key Ops items in the right-click menu of every button") # type: ignore
 
     # ================================================================ drawing
 
@@ -397,7 +377,7 @@ class KeyOpsPreferences(bpy.types.AddonPreferences):
     def draw_card(self, context, layout, f):
         wm = context.window_manager
         enabled = getattr(self, f"enable_{f.id}")
-        is_open = getattr(wm.keyops, "keyops_open_feature", "") == f.id
+        is_open = f.id in getattr(wm.keyops, "keyops_open_feature", "").split(",")  # comma-separated ids
         keys_on = bool(getattr(self, f"keys_{f.id}", False))
 
         box = layout.box()
@@ -406,7 +386,8 @@ class KeyOpsPreferences(bpy.types.AddonPreferences):
         row.operator("keyops.toggle_feature_card", text="", icon='DOWNARROW_HLT' if is_open else 'RIGHTARROW',
                      emboss=False).feature_id = f.id
         row.prop(self, f"enable_{f.id}", text="")
-        sp = row.split(factor=0.45)
+        # one line per card: name, then the description, then the tag and help on the right
+        sp = row.split(factor=0.24)
         name = sp.row()
         name.active = enabled
         label = f.name + ("   (experimental)" if f.experimental else "")
@@ -415,17 +396,16 @@ class KeyOpsPreferences(bpy.types.AddonPreferences):
             name.label(text=label, icon_value=get_icon(f"tool_{f.id}"))
         else:
             name.label(text=label)
-        right = sp.row(align=True)
-        right.alignment = 'RIGHT'
-        # kept clean at first glance: shortcuts are shown and switched when the card is opened
-        right.operator("wm.url_open", text="", icon='HELP', emboss=False).url = _docs(f)
-
-        d = col.row(align=True)
-        d.separator(factor=3.6)  # under the name, past the arrow and checkbox
-        link = d.row(align=True)
+        rest = sp.row(align=True)
+        link = rest.row(align=True)
         link.alignment = 'LEFT'
         link.active = False
         link.operator("wm.url_open", text=f.description, emboss=False).url = _docs(f)  # click to read the docs
+        right = rest.row(align=True)
+        right.alignment = 'RIGHT'
+        right.active = False  # dimmed, like the description
+        # kept clean at first glance: where to find it and the shortcuts are shown when the card is opened
+        right.operator("wm.url_open", text="", icon='QUESTION', emboss=False).url = _docs(f)
         if f.requires and not getattr(self, f"enable_{f.requires}"):
             r = col.row()
             r.separator(factor=4.2)
@@ -435,6 +415,18 @@ class KeyOpsPreferences(bpy.types.AddonPreferences):
             return
         inner = box.column()
         inner.separator()
+        if f.where:
+            # where to find it, with the icon to look for: the Toolkit tab button, or the toolbar icon
+            wr = inner.row()
+            wr.active = False
+            text = "Find it: " + f.where
+            if f.id in F.TOOLKIT_PANEL_ICONS:
+                wr.label(text=text, icon_value=get_icon(F.TOOLKIT_PANEL_ICONS[f.id]))
+            elif f.id in F.TOOLBAR_TOOLS:
+                wr.label(text=text, icon_value=get_icon(f"tool_{f.id}"))
+            else:
+                wr.label(text=text, icon='VIEWZOOM')
+            inner.separator()
         if f.deprecated:
             dep = inner.row()
             dep.alert = True    # red

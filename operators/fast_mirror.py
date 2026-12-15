@@ -392,6 +392,12 @@ def world_plane_to_object_space(obj, plane_co_world, plane_no_world):
     return plane_co_local, plane_no_local
 
 
+# Bisect thresholds, tried in order until the cut leaves at least one face (see bisect_mesh)
+BISECT_DISTANCES = (1e-5, 1e-6, 1e-7, 1e-8, 0.0)
+# The threshold is at most this fraction of the mesh's largest dimension
+BISECT_SIZE_FACTOR = 1e-3
+
+
 def bisect_mesh(obj, axis_index, keep_negative, is_edit_mode, plane_co=None, plane_no=None):
     if plane_co is None:
         plane_co = Vector((0.0, 0.0, 0.0))
@@ -399,17 +405,47 @@ def bisect_mesh(obj, axis_index, keep_negative, is_edit_mode, plane_co=None, pla
         plane_no = Vector((0.0, 0.0, 0.0))
         plane_no[axis_index] = 1.0
 
-    def operation(bm):
+    def cut(bm, dist):
         geom = list(bm.verts) + list(bm.edges) + list(bm.faces)
         bmesh.ops.bisect_plane(
             bm,
             geom=geom,
-            dist=0.00001,
+            dist=dist,
             plane_co=plane_co,
             plane_no=plane_no,
             clear_inner=not keep_negative,
             clear_outer=keep_negative,
         )
+
+    def operation(bm):
+        # The threshold never exceeds a small fraction of the mesh size: on a tiny mesh a fixed threshold
+        # treats every vertex as lying on the plane, so nothing gets cut.
+        size = 0.0
+        if bm.verts:
+            for i in range(3):
+                values = [v.co[i] for v in bm.verts]
+                size = max(size, max(values) - min(values))
+        limit = size * BISECT_SIZE_FACTOR
+        distances = [d for d in BISECT_DISTANCES if d <= limit] or [0.0]
+        if limit < BISECT_DISTANCES[0] and limit not in distances:
+            distances.insert(0, limit)
+
+        dist = distances[0]
+        if bm.faces:
+            # A very small mesh (or one far smaller than its object scale) can lose every face at the
+            # default threshold. Try each threshold on a copy first and keep the first one that leaves faces.
+            # If none does, the mesh really lies on the removed side and the first threshold is used.
+            for candidate in distances:
+                trial = bm.copy()
+                try:
+                    cut(trial, candidate)
+                    has_faces = len(trial.faces) > 0
+                finally:
+                    trial.free()
+                if has_faces:
+                    dist = candidate
+                    break
+        cut(bm, dist)
 
     edit_mesh_geometry(obj, is_edit_mode, operation)
 
@@ -1122,6 +1158,8 @@ class FastMirrorBlockGizmo(bpy.types.Gizmo):
 GIZMO_GAP_PX = 40.0   # blocks sit this many pixels outside the object's bounding box
 GIZMO_MIN_PX = 45.0   # and at least this far from its origin on screen (axes pointing at the view)
 GIZMO_EDGE_PX = 30.0  # kept this far inside the viewport
+GIZMO_MAX_FRACTION = 0.35  # blocks sit at most this fraction of the viewport's half size from the origin
+GIZMO_SCALE = 2.0          # block size, the same at every zoom level
 
 
 class FastMirrorGizmoGroup(bpy.types.GizmoGroup):
@@ -1210,34 +1248,40 @@ class FastMirrorGizmoGroup(bpy.types.GizmoGroup):
         return min_x, max_x, min_y, max_y
 
     @staticmethod
-    def _pull_inside_viewport(center_2d, target_2d, rect):
-        """Keep a block on screen. Pulled back toward the object along its own axis when the object is on screen,
-        so it keeps pointing the right way; pushed onto the nearest edge otherwise."""
+    def _place_on_axis(center_2d, direction_2d, distance, rect):
+        """Point on the block's own axis ray (center_2d + t * direction_2d, t >= 0) at the given distance, pulled
+        back toward the origin along the ray (never sideways, never further out) until it is inside the padded
+        viewport. None when that is not possible, because the ray never crosses the viewport or only crosses it
+        further out than the given distance (the block is hidden then)."""
         min_x, max_x, min_y, max_y = rect
-
-        def inside(p):
-            return min_x <= p.x <= max_x and min_y <= p.y <= max_y
-
-        if inside(target_2d):
-            return target_2d
-        offset = target_2d - center_2d
-        if inside(center_2d) and offset.length_squared > 1e-12:
-            # largest fraction of the offset that stays inside the padded viewport
-            fraction = 1.0
-            for value, origin, low, high in ((offset.x, center_2d.x, min_x, max_x), (offset.y, center_2d.y, min_y, max_y)):
-                if value > 1e-9:
-                    fraction = min(fraction, (high - origin) / value)
-                elif value < -1e-9:
-                    fraction = min(fraction, (low - origin) / value)
-            return center_2d + offset * max(0.0, fraction)
-        return Vector((min(max(target_2d.x, min_x), max_x), min(max(target_2d.y, min_y), max_y)))
+        t_low, t_high = 0.0, float("inf")
+        for value, origin, low, high in (
+            (direction_2d.x, center_2d.x, min_x, max_x),
+            (direction_2d.y, center_2d.y, min_y, max_y),
+        ):
+            if abs(value) < 1e-9:
+                if not low <= origin <= high:
+                    return None
+                continue
+            t_a, t_b = (low - origin) / value, (high - origin) / value
+            if t_a > t_b:
+                t_a, t_b = t_b, t_a
+            t_low, t_high = max(t_low, t_a), min(t_high, t_b)
+        if t_low > t_high or distance < t_low:
+            return None
+        return center_2d + direction_2d * min(distance, t_high)
 
     def _compute_gizmo_position(self, context, matrix_world, center, axis_index, keep_negative, placement_extent):
-        """World position of one block, worked out on screen so zooming never changes how it looks.
+        """(world position or None, capped) of one block, worked out on screen so zooming never changes how it looks.
 
         The block sits a fixed number of pixels outside the object's bounding box along the projected axis, is
-        kept inside the viewport, and is placed at the depth of the object's center. Its size comes from the
+        kept inside the viewport by sliding it along that axis only, and is placed at the depth of the object's
+        center. The position is None when the axis never crosses the visible viewport. Its size comes from the
         gizmo's own draw scale (constant pixels, like Blender's gizmos).
+
+        When zoomed in so far that the bounding box fills the view, the distance is capped to a fraction of the
+        viewport, so the blocks stay a compact cross around the origin instead of spreading to the screen edges.
+        capped is True when that cap was applied.
         """
         region = context.region
         rv3d = context.region_data
@@ -1248,7 +1292,7 @@ class FastMirrorGizmoGroup(bpy.types.GizmoGroup):
         face_world = matrix_world @ local_pos
 
         if region is None or rv3d is None or region.width <= 0 or region.height <= 0:
-            return face_world
+            return face_world, False
 
         center_safe = self._in_front_of_view(context, rv3d, center_world)
         center_2d = self._to_region_2d(region, rv3d, center_safe)
@@ -1268,11 +1312,16 @@ class FastMirrorGizmoGroup(bpy.types.GizmoGroup):
             if offset_2d.length_squared <= 1e-12:
                 offset_2d = Vector((0.0, -1.0 if keep_negative else 1.0))
 
+        rect = self._visible_rect(context, region)
+        max_screen_distance = max(GIZMO_MIN_PX, GIZMO_MAX_FRACTION * min(rect[1] - rect[0], rect[3] - rect[2]) * 0.5)
         target_screen_distance = max(base_screen_distance + GIZMO_GAP_PX, GIZMO_MIN_PX)
-        target_2d = center_2d + offset_2d.normalized() * target_screen_distance
-        target_2d = self._pull_inside_viewport(center_2d, target_2d, self._visible_rect(context, region))
+        capped = target_screen_distance > max_screen_distance
+        target_screen_distance = min(target_screen_distance, max_screen_distance)
+        target_2d = self._place_on_axis(center_2d, offset_2d.normalized(), target_screen_distance, rect)
+        if target_2d is None:
+            return None, capped
 
-        return self._from_region_2d(region, rv3d, target_2d, center_safe)
+        return self._from_region_2d(region, rv3d, target_2d, center_safe), capped
 
     def setup(self, context):
         self.arrows = []
@@ -1281,7 +1330,7 @@ class FastMirrorGizmoGroup(bpy.types.GizmoGroup):
                 gizmo = self.gizmos.new(FastMirrorBlockGizmo.bl_idname)
                 gizmo.use_draw_modal = False
                 gizmo.use_draw_scale = True
-                gizmo.scale_basis = 2.0
+                gizmo.scale_basis = GIZMO_SCALE
                 gizmo.line_width = 3.0
                 gizmo.color_highlight = (1.0, 1.0, 1.0)
                 gizmo.alpha_highlight = 1.0
@@ -1313,7 +1362,6 @@ class FastMirrorGizmoGroup(bpy.types.GizmoGroup):
         matrix_world = draw_obj.matrix_world
         rotation = matrix_world.to_quaternion()
         active_arrows.clear()
-        active_arrows.extend(self.arrows)
 
         for gizmo, axis_index, keep_negative in self.arrows:
             self._apply_axis_color(gizmo, AXES[axis_index], keep_negative)
@@ -1322,7 +1370,7 @@ class FastMirrorGizmoGroup(bpy.types.GizmoGroup):
             direction[axis_index] = -1.0 if keep_negative else 1.0
             direction = rotation @ direction
 
-            position = self._compute_gizmo_position(
+            position, _capped = self._compute_gizmo_position(
                 context,
                 matrix_world,
                 center,
@@ -1330,6 +1378,11 @@ class FastMirrorGizmoGroup(bpy.types.GizmoGroup):
                 keep_negative,
                 placement_extent,
             )
+            # hidden blocks stay out of active_arrows, so they get no stem and no mouse hover
+            gizmo.hide = position is None
+            if position is None:
+                continue
+            active_arrows.append((gizmo, axis_index, keep_negative))
             gizmo.matrix_basis = Matrix.Translation(position) @ direction.to_track_quat('Z', 'Y').to_matrix().to_4x4()
             gizmo.stem_target = matrix_world @ center
 

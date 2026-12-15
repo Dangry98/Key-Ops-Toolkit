@@ -159,6 +159,90 @@ def test_drag(PM, MC):
     check("dropping on an item's left side puts it first on the row",
           [it.label for it in pie.items] == ["Q", "P", "R"] and not pie.items[0].same_row and pie.items[1].same_row,
           str([(it.label, it.same_row) for it in pie.items]))
+    # into a group: an empty one (nothing to drop beside), and under a group's header
+    pie.items.clear()
+    add(pie, kind=PM.O, idname="object.delete", label="X")
+    add(pie, kind=PM.BOX, group_type="BOX")
+    add(pie, kind=PM.BOX_END, label="End Group")
+    els = [MC.El(0, 0, 100, 100, 20), MC.El(1, 0, 40, 100, 50, kind="group"),
+           MC.El(1, 0, 85, 30, 8, kind="grouptag")]
+    st = SimpleNamespace(scene=SimpleNamespace(kind="MENU", els=els), drag={"src": 0})
+    st.drop = MC._drop_target(st, 50, 60)
+    check("the mouse anywhere on an empty group drops into it",
+          st.drop is not None and st.drop[0] == "into" and st.drop[1].index == 1, str(st.drop))
+    MC._do_drop(st, 0)
+    check("and the item lands in the group", [it.label for it in pie.items] == ["", "X", "End Group"],
+          str([it.label for it in pie.items]))
+    add(pie, kind=PM.O, idname="object.delete", label="Y")
+    els = [MC.El(0, 0, 40, 100, 50, kind="group"), MC.El(0, 0, 85, 30, 8, kind="grouptag"),
+           MC.El(1, 5, 50, 90, 20), MC.El(3, 0, 10, 100, 20)]
+    st = SimpleNamespace(scene=SimpleNamespace(kind="MENU", els=els), drag={"src": 3})
+    st.drop = MC._drop_target(st, 10, 86)
+    check("dropping under a group's header puts the item in, at the top",
+          st.drop is not None and st.drop[0] == "into", str(st.drop))
+    MC._do_drop(st, 3)
+    check("so Y is the group's first item", [it.label for it in pie.items] == ["", "Y", "X", "End Group"],
+          str([it.label for it in pie.items]))
+    # the + on a gap: between two items, beside one on its row, never on the middle of an item
+    plus = new_menu("MENU", "Plus Test")
+    plus.items.clear()
+    add(plus, kind=PM.O, idname="object.delete", label="A")
+    add(plus, kind=PM.O, idname="object.delete", label="B")
+    prefs().active_pie = list(prefs().pies).index(plus)
+    sc = MC.Scene("MENU")
+    sc.els = [MC.El(0, 0, 100, 100, 20), MC.El(1, 0, 70, 100, 20)]
+    st = SimpleNamespace(scene=sc, drag=None)
+    gap = MC._plus_target(st, 50, 90.3)  # just above B, in the gap under A
+    check("a + shows on the gap between two items", gap is not None and gap[1] == 1 and gap[2] == "", str(gap))
+    check("no + on the middle of an item", MC._plus_target(st, 50, 80) is None)
+    bpy.ops.keyops.menu_item_insert(kind=PM.LABEL, at=gap[1], row=gap[2])
+    check("clicking it adds the item right there", [it.label for it in plus.items] == ["A", "Heading", "B"],
+          str([it.label for it in plus.items]))
+    sc.els = [MC.El(0, 0, 100, 100, 20), MC.El(1, 0, 70, 100, 20), MC.El(2, 0, 40, 100, 20)]
+    side = MC._plus_target(st, 100.2, 50)  # on B's right edge
+    check("a + shows beside an item, on its row", side is not None and side[1] == 3 and side[2] == "AFTER", str(side))
+    bpy.ops.keyops.menu_item_insert(kind=PM.LABEL, at=side[1], row=side[2])
+    check("and the item added there joins that row", plus.items[3].same_row and not plus.items[2].same_row,
+          str([(it.label, it.same_row) for it in plus.items]))
+    # an empty column (after a Next Column): dropping there puts the item in that column
+    plus.items.clear()
+    add(plus, kind=PM.O, idname="object.delete", label="A")
+    add(plus, kind=PM.BREAK, label="Next Column")
+    sc.els = [MC.El(0, 0, 100, 100, 20), MC.El(1, 130, 120, 60, 10, kind="marker")]
+    st = SimpleNamespace(scene=sc, drag={"src": 0})
+    st.drop = MC._drop_target(st, 160, 100)
+    check("dragging onto an empty column targets it", st.drop is not None and st.drop[1].kind == "marker", str(st.drop))
+    MC._do_drop(st, 0)
+    check("and the item becomes that column's first item", [it.kind for it in plus.items] == [PM.BREAK, PM.O],
+          str([it.kind for it in plus.items]))
+    prefs().pies.remove(list(prefs().pies).index(plus))
+    # a sidebar panel's header: In Header items show there in the preview, and items can be dropped in and out
+    pnl = new_menu("PANEL", "Header Drop")
+    pnl.items.clear()
+    add(pnl, kind=PM.O, idname="object.delete", label="Body")
+    add(pnl, kind=PM.O, idname="object.delete", label="Head", in_header=True)
+    prefs().active_pie = list(prefs().pies).index(pnl)
+    sc = MC.build(pnl, prefs())
+    hx, hy, hw, hh = sc.panel_header
+    head = [e for e in sc.els if e.index == 1 and e.kind == "item"]
+    body = [e for e in sc.els if e.index == 0 and e.kind == "item"]
+    check("an In Header item shows in the preview's panel header",
+          head and hy <= head[0].y + head[0].h / 2 <= hy + hh,
+          str((sc.panel_header, [(e.x, e.y, e.w, e.h) for e in head])))
+    check("and not in the panel's body", body and body[0].y + body[0].h <= hy + 1)
+    pnl.items[1].in_header = False
+    sc = MC.build(pnl, prefs())
+    hx, hy, hw, hh = sc.panel_header
+    st = SimpleNamespace(scene=sc, drag={"src": 0})
+    st.drop = MC._drop_target(st, hx + hw * 0.6, hy + hh / 2)
+    check("dragging an item onto the panel header targets the header", st.drop and st.drop[0] == "header", str(st.drop))
+    MC._do_drop(st, 0)
+    check("and drops it in: In Header goes on", pnl.items[0].in_header and not pnl.items[1].in_header)
+    MC._do_drop(SimpleNamespace(drop=("after", MC.El(1, 0, 0, 10, 10), "y")), 0)
+    check("dropping it in the body again takes it out of the header",
+          [it.label for it in pnl.items] == ["Head", "Body"] and not any(it.in_header for it in pnl.items),
+          str([(it.label, it.in_header) for it in pnl.items]))
+    prefs().pies.remove(list(prefs().pies).index(pnl))
     pie2 =next(p for p in prefs().pies if p.menu_type == "PIE")
     prefs().active_pie = list(prefs().pies).index(pie2)
     names = [it.label for it in pie2.items]

@@ -55,11 +55,21 @@ docs section.
 1. **Always make it live in the user's Blender.** The user wants every change in their running
    Blender right away, without asking. Exception: test-only files (`tests/`), throwaway
    experiments and other temporary changes stay out of main. Blender loads the MAIN checkout
-   (`C:/Users/Daniel/Documents/Github/Key-Ops-Toolkit`), never `.claude/worktrees/*`. So in a
-   worktree, after each change: copy each edited file into the main checkout, but only when that
-   file has no uncommitted changes there (`git -C <main> diff --quiet HEAD -- <file>`); for a file
-   main already changed, apply the diff with `git apply --3way` or tell the user which files were
-   skipped. Never commit, stash or revert anything in main. Then reload from main (next step).
+   (`C:/Users/Daniel/Documents/Github/Key-Ops-Toolkit`), never `.claude/worktrees/*`.
+   **Always merge worktree work into local main**, whenever it can be done, after each change and
+   again when the task is done (code, `docs/`, skills, everything except the exceptions above).
+   Never leave finished work stranded in a worktree. Per edited file:
+   - Back up main's copy to the scratchpad first.
+   - Main file has no uncommitted changes (`git -C <main> diff --quiet HEAD -- <file>`): copy
+     the worktree file over, keeping main's line endings.
+   - Main already changed it (other sessions' WIP): three-way merge, base = file at the
+     worktree's base commit, ours = main's working file, theirs = worktree file
+     (`git merge-file -p <main_file> <base> <worktree_file>`), write the result to main.
+     Keep every edit from both sides; never overwrite main wholesale.
+   - New file: copy it. Deleted file: delete in main only if main's copy is unchanged.
+   - Real conflict: leave main's file as it was and tell the user the file and the hunk.
+   File merge only: never commit, merge, stash, add, reset or revert anything in main.
+   Report which files landed in main and which did not. Then reload from main (next step).
    A Blender started by `Key-Ops-Scripts/live_session.py` auto-reloads on save (reload.ps1 then
    says "no VS Code server", which is fine). Report which Blenders now run the change; if none
    do, say so plainly and tell the user how to get it live (start Blender from VS Code or the

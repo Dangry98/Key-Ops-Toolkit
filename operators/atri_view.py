@@ -41,18 +41,49 @@ def _read(mesh, attr):
     if attr.data_type == 'BOOLEAN':
         buf = np.zeros(n, dtype=bool)
     elif attr.data_type in ('INT', 'INT8', 'INT32_2D'):
-        buf = np.zeros(n * size, dtype=np.int32)
+        buf = np.zeros(n * size, dtype=np.intc)  # C int: np.int32 is 'l' on Windows and takes a slow path
     else:
         buf = np.zeros(n * size, dtype=np.float32)
     attr.data.foreach_get(name, buf)
     return buf.reshape(n, size) if size > 1 else buf
 
 
-def _flags(seq, prop, n):
-    buf = np.zeros(n, dtype=bool)
+# Mesh arrays are read from the mesh's own attributes (position, .edge_verts, .corner_vert, .select_*) and the
+# normal arrays, not from vertices / edges / polygons / loops: those compute each item through RNA and are
+# 50 to 200 times slower (half a second each for a million faces). Integer buffers are C ints (np.intc).
+
+def _attr_array(me, name, n, prop, dtype, size=1):
+    """An attribute's values as a flat numpy array, or None when the mesh has no such attribute."""
+    a = me.attributes.get(name)
+    if a is None or len(a.data) != n:
+        return None
+    buf = np.zeros(n * size, dtype=dtype)
     if n:
-        seq.foreach_get(prop, buf)
+        a.data.foreach_get(prop, buf)
     return buf
+
+
+def _take(a, idx):
+    """a[idx] along the first axis: np.take is two to three times faster than fancy indexing."""
+    return np.take(a, idx, axis=0)
+
+
+def _select(me, domain, n):
+    """Selection flags of vertices, edges or faces (a missing selection attribute means nothing selected)."""
+    name = {'POINT': ".select_vert", 'EDGE': ".select_edge", 'FACE': ".select_poly"}[domain]
+    buf = _attr_array(me, name, n, "value", bool)
+    return buf if buf is not None else np.zeros(n, dtype=bool)
+
+
+def _face_sizes(me, nf):
+    """Corners per face, from the triangulation (a face of n corners is n - 2 triangles): much faster than
+    reading each polygon's loop_total."""
+    me.calc_loop_triangles()
+    nt = len(me.loop_triangles)
+    tp = np.zeros(nt, dtype=np.intc)
+    if nt:
+        me.loop_triangle_polygons.foreach_get("value", tp)
+    return np.bincount(tp, minlength=nf).astype(np.intc) + 2, tp
 
 
 def _active_index(obj, domain):
@@ -95,73 +126,97 @@ def _snapshot_of(obj, me, name, positions):
     values = _read(me, attr)
     nv, ne, nf, nl = len(me.vertices), len(me.edges), len(me.polygons), len(me.loops)
     domain = attr.domain
-    if domain == 'POINT':
-        sel = _flags(me.vertices, "select", nv)
-    elif domain == 'EDGE':
-        sel = _flags(me.edges, "select", ne)
-    elif domain == 'FACE':
-        sel = _flags(me.polygons, "select", nf)
-    else:  # corners of selected faces
-        fsel = _flags(me.polygons, "select", nf)
-        totals = np.zeros(nf, dtype=np.int32)
-        me.polygons.foreach_get("loop_total", totals)
-        sel = np.repeat(fsel, totals)
+    if domain == 'CORNER':  # corners of selected faces
+        sel = np.repeat(_select(me, 'FACE', nf), _face_sizes(me, nf)[0])
+    else:
+        sel = _select(me, domain, {'POINT': nv, 'EDGE': ne, 'FACE': nf}[domain])
     data = {"values": values, "sel": sel, "domain": domain, "type": attr.data_type, "name": attr.name,
             "active": _active_index(obj, domain), "pos": None, "tris": None, "edges": None}
     if positions:
-        _add_positions(data, me, domain, nv, ne, nf, nl)
+        _add_positions(data, me, domain, nv, ne, nf, nl, obj.mode == 'EDIT')
         data["matrix"] = np.array(obj.matrix_world, dtype=np.float32)
     return data
 
 
-def _add_positions(data, me, domain, nv, ne, nf, nl):
+def _add_positions(data, me, domain, nv, ne, nf, nl, edit):
     """Geometry for the viewport overlay, in object space: where each element's label goes ("pos"), which way
-    it faces ("nrm", to skip labels on the far side), and the triangles or edges to color."""
-    co = np.zeros(nv * 3, dtype=np.float32)
-    me.vertices.foreach_get("co", co)
-    co = co.reshape(nv, 3)
-    centres = np.zeros(nf * 3, dtype=np.float32)
-    me.polygons.foreach_get("center", centres)
-    centres = centres.reshape(nf, 3)
-    fnrm = np.zeros(nf * 3, dtype=np.float32)
-    me.polygons.foreach_get("normal", fnrm)
-    fnrm = fnrm.reshape(nf, 3)
-    ev = np.zeros(ne * 2, dtype=np.int32)
-    me.edges.foreach_get("vertices", ev)
+    it faces ("nrm", to skip labels on the far side), and the triangles or edges to color. Arrays stay indexed
+    (vertex positions plus index lists) so the GPU batches stay small."""
+    co = _attr_array(me, "position", nv, "vector", np.float32, 3).reshape(nv, 3)
+    ev = _attr_array(me, ".edge_verts", ne, "value", np.intc, 2)
+    if ev is None:  # (always there from Blender 4.0; kept for safety)
+        ev = np.zeros(ne * 2, dtype=np.intc)
+        me.edges.foreach_get("vertices", ev)
     ev = ev.reshape(ne, 2)
+    data["co"], data["ev"] = co, ev
+    # the edit-mode selection, drawn over the colors so it stays visible (only read in Edit Mode)
+    if edit:
+        data["sel_verts"] = co[_select(me, 'POINT', nv)]
+        data["sel_edges"] = _take(co, ev[_select(me, 'EDGE', ne)]).reshape(-1, 3)
     if domain == 'EDGE':
         vnrm = np.zeros(nv * 3, dtype=np.float32)
-        me.vertices.foreach_get("normal", vnrm)
+        me.vertex_normals.foreach_get("vector", vnrm)
+        edges = _take(co, ev)                     # (ne, 2, 3)
+        data["edges"] = edges
+        data["pos"] = (edges[:, 0] + edges[:, 1]) * 0.5
         vnrm = vnrm.reshape(nv, 3)
-        data["edges"] = co[ev]                    # (ne, 2, 3)
-        data["pos"] = data["edges"].mean(axis=1)
-        data["nrm"] = vnrm[ev].sum(axis=1)
+        data["nrm"] = _take(vnrm, ev[:, 0]) + _take(vnrm, ev[:, 1])
         return
-    # every other domain colors the surface: triangles, each corner knowing its vertex, loop and face; the
-    # edges are drawn over it in Edit Mode, since the colored surface covers Blender's own wire
-    data["wire"] = co[ev].reshape(-1, 3)
-    me.calc_loop_triangles()
-    nt = len(me.loop_triangles)
-    tv = np.zeros(nt * 3, dtype=np.int32)
-    tl = np.zeros(nt * 3, dtype=np.int32)
-    tp = np.zeros(nt, dtype=np.int32)
-    me.loop_triangles.foreach_get("vertices", tv)
-    me.loop_triangles.foreach_get("loops", tl)
-    me.loop_triangles.foreach_get("polygon_index", tp)
-    data["tris"] = {"co": co[tv], "vert": tv, "loop": tl, "face": np.repeat(tp, 3)}
+    # every other domain colors the surface: triangles of corners, each corner knowing its vertex and face;
+    # the edges are drawn over it in Edit Mode, since the colored surface covers Blender's own wire
+    cv = _attr_array(me, ".corner_vert", nl, "value", np.intc)
+    if cv is None:
+        cv = np.zeros(nl, dtype=np.intc)
+        me.loops.foreach_get("vertex_index", cv)
+    totals, tp = _face_sizes(me, nf)
+    starts = (np.cumsum(totals) - totals).astype(np.intc)
+    tl = _triangulate(me, co, cv, starts, totals, tp)
+    loop_face = np.repeat(np.arange(nf, dtype=np.intc), totals)
+    tv = _take(cv, tl)
+    data["cv"], data["loop_face"] = cv, loop_face
+    data["tris"] = {"loop": tl, "vert": tv}
+    if edit:
+        fsel = _select(me, 'FACE', nf)
+        if fsel.any():
+            data["sel_tris"] = tv.reshape(-1, 3)[fsel[_take(loop_face, tl[0::3])]]
+    fnrm = np.zeros(nf * 3, dtype=np.float32)
+    me.polygon_normals.foreach_get("vector", fnrm)
+    fnrm = fnrm.reshape(nf, 3)
     if domain == 'POINT':
         vnrm = np.zeros(nv * 3, dtype=np.float32)
-        me.vertices.foreach_get("normal", vnrm)
+        me.vertex_normals.foreach_get("vector", vnrm)
         data["pos"], data["nrm"] = co, vnrm.reshape(nv, 3)
-    elif domain == 'FACE':
+        return
+    corner_co = _take(co, cv)
+    data["corner_co"] = corner_co  # reused by the overlay's batches
+    centres = (np.add.reduceat(corner_co, starts, axis=0) / totals[:, None]).astype(np.float32) if nf \
+        else np.zeros((0, 3), dtype=np.float32)
+    if domain == 'FACE':
         data["pos"], data["nrm"] = centres, fnrm
     else:  # a corner sits a third of the way from its vertex to its face's centre
-        lv = np.zeros(nl, dtype=np.int32)
-        me.loops.foreach_get("vertex_index", lv)
-        totals = np.zeros(nf, dtype=np.int32)
-        me.polygons.foreach_get("loop_total", totals)
-        data["pos"] = co[lv] * 0.67 + np.repeat(centres, totals, axis=0) * 0.33
-        data["nrm"] = np.repeat(fnrm, totals, axis=0)
+        data["pos"] = corner_co * 0.67 + _take(centres, loop_face) * 0.33
+        data["nrm"] = _take(fnrm, loop_face)
+
+
+def _triangulate(me, co, cv, starts, totals, tp):
+    """Corner indices of the triangles, three per triangle. Triangles and quads (nearly every dense mesh) are
+    split in numpy, a quad along its 0-2 diagonal (Blender picks 1-3 only for a concave quad, rare on dense
+    meshes, and the 1-3 test costs more than the rest of the split); a mesh with n-gons uses Blender's own
+    triangulation (slower to read, but right for concave faces)."""
+    nf = len(totals)
+    if nf == 0:
+        return np.zeros(0, dtype=np.intc)
+    if int(totals.max()) > 4:  # n-gons: Blender's own triangles
+        tl = np.zeros(len(tp) * 3, dtype=np.intc)
+        me.loop_triangles.foreach_get("loops", tl)
+        return tl
+    s3 = starts[totals == 3]
+    s4 = starts[totals == 4]
+    tri = (s3[:, None] + np.array([0, 1, 2], dtype=np.intc)).reshape(-1)
+    quad = s4[:, None] + np.array([0, 1, 2, 0, 2, 3], dtype=np.intc)
+    if not len(s3):
+        return quad.reshape(-1)
+    return np.concatenate([tri, quad.reshape(-1)]).astype(np.intc)
 
 
 def snapshot(context, want_positions=False):

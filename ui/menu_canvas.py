@@ -18,7 +18,9 @@ drags on the preview's items: click an item to change it, drag it to move it.
 """
 
 import math
+from types import SimpleNamespace
 import time
+from operator import attrgetter
 
 import blf
 import bpy
@@ -96,48 +98,71 @@ def _text_h():
 
 # ---------------------------------------------------------------- drawing primitives
 
-# Shapes don't go to the GPU one by one: a run of fills (or of lines of one width) is gathered and drawn as
-# one batch, which keeps a big menu cheap to redraw. The order on screen stays the same: anything else that
-# draws (text, icons, another kind of shape) sends the gathered run first (_flush).
-_queue = {"kind": None, "width": 1.0, "pos": [], "col": [], "idx": []}
+# Nothing goes to the GPU one shape at a time. A layer (a whole menu, say) gathers all its fills into one
+# batch, its lines into one batch per width, and its text into a list; _flush then draws the fills, the lines
+# on top and the text on top of those. That's a handful of draw calls for a whole menu instead of several per
+# item, which is what keeps hovering smooth. Within a layer shapes never cover text: things that must draw
+# over a layer's text (the next submenu, the group markers, the hover outline, a dragged item) start a new
+# layer by calling _flush first.
+_fills = {"pos": [], "col": [], "idx": []}
+_lines = {}         # line width -> {"pos": [...], "col": [...]}
+_texts = []         # (x, y, text, colour, font size, rotation, shadow)
+_text_style = {"rotation": 0.0, "shadow": None}  # applied to the text queued while it is set
+_viewport = None    # (width, height) lines are drawn for when not into the region itself (an offscreen image)
 
 
 def _flush():
-    q = _queue
-    if not q["pos"]:
-        q["kind"] = None
-        return
-    gpu.state.blend_set('ALPHA')  # blf.draw turns blending off when it's done
-    if q["kind"] == "fill":
+    """Draw everything gathered for the current layer: fills, then lines, then text."""
+    q = _fills
+    if q["pos"]:
+        gpu.state.blend_set('ALPHA')  # blf.draw turns blending off when it's done
         sh = gpu.shader.from_builtin('SMOOTH_COLOR')
         batch = batch_for_shader(sh, 'TRIS', {"pos": q["pos"], "color": q["col"]}, indices=q["idx"])
         sh.bind()
-    else:
+        batch.draw(sh)
+        q["pos"], q["col"], q["idx"] = [], [], []
+    if _lines:
+        gpu.state.blend_set('ALPHA')
         region = bpy.context.region
         sh = gpu.shader.from_builtin('POLYLINE_FLAT_COLOR')
-        batch = batch_for_shader(sh, 'LINES', {"pos": q["pos"], "color": q["col"]})
-        sh.bind()
-        sh.uniform_float("viewportSize", (region.width, region.height))
-        sh.uniform_float("lineWidth", q["width"])
-    batch.draw(sh)
-    q["kind"] = None
-    q["pos"], q["col"], q["idx"] = [], [], []
-
-
-def _queue_for(kind, width=1.0):
-    q = _queue
-    if q["kind"] != kind or (kind == "line" and q["width"] != width):
-        _flush()
-        q["kind"], q["width"] = kind, width
-    return q
+        for width, q in _lines.items():
+            batch = batch_for_shader(sh, 'LINES', {"pos": q["pos"], "color": q["col"]})
+            sh.bind()
+            sh.uniform_float("viewportSize", _viewport or (region.width, region.height))
+            sh.uniform_float("lineWidth", width)
+            batch.draw(sh)
+        _lines.clear()
+    if _texts:
+        size = None
+        for x, y, text, color, px, rotation, shadow in _texts:
+            if px != size:
+                blf.size(0, px)
+                size = px
+            if rotation:
+                blf.enable(0, blf.ROTATION)
+                blf.rotation(0, rotation)
+            if shadow:
+                blf.enable(0, blf.SHADOW)
+                blf.shadow(0, *shadow[0])
+                blf.shadow_offset(0, *shadow[1])
+            blf.color(0, *color)
+            blf.position(0, round(x), round(y), 0)
+            blf.draw(0, text)
+            if rotation:
+                blf.rotation(0, 0)
+                blf.disable(0, blf.ROTATION)
+            if shadow:
+                blf.disable(0, blf.SHADOW)
+        _texts.clear()
+        blf.size(0, _font_px)  # measuring goes on at the size last set
 
 
 def _fill(verts, indices, color, colors=None):
-    q = _queue_for("fill")
+    q = _fills
     base = len(q["pos"])
     q["pos"].extend(verts)
     q["col"].extend(colors if colors is not None else [tuple(color)] * len(verts))
-    q["idx"].extend((a + base, b + base, c + base) for a, b, c in indices)
+    q["idx"].extend([(a + base, b + base, c + base) for a, b, c in indices])
 
 
 def _rect(x, y, w, h, color):
@@ -161,7 +186,21 @@ def _arc(a0, seg):
     return got
 
 
+_outlines = {}  # (x, y, w, h, r, seg) -> points: a hover redraw draws the same shapes in the same places again
+
+
 def _outline_pts(x, y, w, h, r, seg=8):
+    """The points around a rounded box (never change the list: it's shared)."""
+    key = (x, y, w, h, r, seg)
+    got = _outlines.get(key)
+    if got is None:
+        if len(_outlines) > 20000:
+            _outlines.clear()
+        got = _outlines[key] = _outline_pts_new(x, y, w, h, r, seg)
+    return got
+
+
+def _outline_pts_new(x, y, w, h, r, seg):
     if isinstance(r, tuple):
         lim = min(w / 2, h / 2)
         pts = []
@@ -197,13 +236,15 @@ def _line(pts, color, width=1.0, closed=False):
     pts = list(pts) + ([pts[0]] if closed else [])
     if len(pts) < 2:
         return
-    q = _queue_for("line", width)
-    col = tuple(color)
-    pos = q["pos"]
-    for k in range(len(pts) - 1):  # a strip as separate segments, so runs of lines share one batch
-        pos.append(pts[k])
-        pos.append(pts[k + 1])
-    q["col"].extend([col] * (2 * (len(pts) - 1)))
+    q = _lines.get(width)
+    if q is None:
+        q = _lines[width] = {"pos": [], "col": []}
+    n = len(pts) - 1
+    seg = [None] * (2 * n)  # a strip as separate segments, so all the lines of a layer share one batch
+    seg[0::2] = pts[:-1]
+    seg[1::2] = pts[1:]
+    q["pos"].extend(seg)
+    q["col"].extend([tuple(color)] * (2 * n))
 
 
 def _round_fill(x, y, w, h, r, color):
@@ -285,10 +326,8 @@ def _circle(cx, cy, r, color, seg=40):
 
 
 def _text(x, y, text, color):
-    _flush()
-    blf.color(0, *color)
-    blf.position(0, round(x), round(y), 0)
-    blf.draw(0, text)
+    """Queue text for the current layer (drawn by _flush, over the layer's shapes)."""
+    _texts.append((x, y, text, tuple(color), _font_px, _text_style["rotation"], _text_style["shadow"]))
 
 
 def _text_in(x, y, w, h, text, color, align="LEFT"):
@@ -334,9 +373,11 @@ class IconCache:
 _icons = IconCache()
 
 
-def _capture_icons(fb, vp, names, x0, ytop, u, bg):
+def _capture_icons(fb, vp, names, x0, ytop, u, bg, cache=None):
     """Read the icon row(s) the layout drew under the top marker (cells u wide from x0, top edge ytop) into one
-    texture: mono icons as white with alpha (tinted when drawn), coloured ones in their own colours."""
+    texture: mono icons as white with alpha (tinted when drawn), coloured ones in their own colours.
+    cache: the IconCache to fill (the preview's own when not given)."""
+    cache = _icons if cache is None else cache
     import numpy as np  # bundled with Blender
     rows = (len(names) + ICONS_PER_ROW - 1) // ICONS_PER_ROW
     if not rows:
@@ -356,7 +397,7 @@ def _capture_icons(fb, vp, names, x0, ytop, u, bg):
         d = cell - bgc
         mag = np.abs(d).max(axis=2)
         if mag.max() < 0.02:
-            _icons.tex[name] = None  # nothing drawn there (an unknown icon): don't look again
+            cache.tex[name] = None  # nothing drawn there (an unknown icon): don't look again
             continue
         sat = cell.max(axis=2) - cell.min(axis=2)
         lum = cell.mean(axis=2) - bgc.mean()
@@ -378,9 +419,9 @@ def _capture_icons(fb, vp, names, x0, ytop, u, bg):
         found[name] = ((c * u) / w, y0 / h, ((c + 1) * u) / w, (y0 + u) / h, mono)
     data = gpu.types.Buffer('FLOAT', int(w) * int(h) * 4, out.ravel().tolist())
     tex = gpu.types.GPUTexture((int(w), int(h)), format='RGBA16F', data=data)
-    _icons.atlases.append(tex)
+    cache.atlases.append(tex)
     for name, (u0, v0, u1, v1, mono) in found.items():
-        _icons.tex[name] = (tex, u, (u0, v0, u1, v1), mono)
+        cache.tex[name] = (tex, u, (u0, v0, u1, v1), mono)
 
 
 _icon_queue = []  # icons wait here and are drawn together (see flush_icons)
@@ -491,7 +532,10 @@ class Scene:
         self.radius = self.threshold = 0.0
         self.dirmask = (False, False)  # (has axis aligned, has diagonal) items
         self.marking = None  # marking menu boxes
+        self.marking_icons = {}  # marking menu boxes' icons: {item index: icon name}
+        self.mgroups = []    # marking menu groups (marking_menu.marking_group), each a Maya-style list
         self.panel_header = None
+        self.side_tab = None  # (x, y, w, h) of a sidebar panel's tab, as last drawn
         self.boxes = []      # (x, y, w, h) frames of box groups, drawn behind their items
         self.panels = []     # (x, y, w, h, closed) headers of panel groups
         self.groups = []     # (start index, x, y, w, h, layout) of every group
@@ -527,8 +571,12 @@ class Scene:
         if self.panel_header:
             x, y, w, h = self.panel_header
             self.panel_header = (x + dx, y + dy, w, h)
+        if self.side_tab:  # set when drawn: a preview shown from its image keeps it under the tab
+            x, y, w, h = self.side_tab
+            self.side_tab = (x + dx, y + dy, w, h)
         if self.marking:
             self.marking = [(bx + dx, by + dy) + tuple(rest) for bx, by, *rest in self.marking]
+        self.mgroups = [dict(g, x=g["x"] + dx, y=g["y"] + dy) for g in self.mgroups]
         self.boxes = [(x + dx, y + dy, w, h) for x, y, w, h in self.boxes]
         self.panels = [(x + dx, y + dy, w, h, c) for x, y, w, h, c in self.panels]
         self.groups = [(i, x + dx, y + dy, w, h, t) for i, x, y, w, h, t in self.groups]
@@ -684,7 +732,7 @@ def _item_texts(item):
 
 def _accel_kinds():
     PM = _pm()
-    return (PM.O, PM.M, PM.SUB, PM.SCRIPT, PM.MACRO)  # operator buttons; settings and popovers get no key
+    return (PM.O, PM.M, PM.SUB, PM.MACRO)  # operator buttons; settings and popovers get no key
 
 
 def accelerators(texts):
@@ -897,17 +945,24 @@ def build_marking(pie):
     s = ui_scale()
     k = s * ((pie.radius / max(look.marking_top, 1)) if pie.radius else 1.0)
     slots = [(PM.ORDER[i], i) for i in range(min(8, len(pie.items)))]
-    boxes = MM.marking_boxes(pie, slots, 0.0, 0.0, look, s, k, None, show_empty=True)
+    icons = MM.item_icons(pie) if getattr(look, "marking_show_icons", True) else {}
+    sc.marking_icons = icons
+    groups = []  # groups in a direction: a Maya-style list, as the marking menu draws them
+    boxes = MM.marking_boxes(pie, slots, 0.0, 0.0, look, s, k, None, show_empty=True, icons=icons, cache=_icons,
+                             groups=groups)
     # the extra items after the 8 directions: Maya's list under the menu
+    floor = min((g["y"] for g in groups if g["y"] < 0), default=None)
     boxes += MM.marking_list_boxes(pie, list(range(PM.PIE_SLOTS, len(pie.items))), 0.0, 0.0, look, s, k, None,
-                                   show_empty=True)
+                                   show_empty=True, icons=icons, cache=_icons, floor=floor)
     bh = MM.marking_box_height(look, s)
-    sc.marking = boxes
-    for bx, by, bw, _w, _arrow, label, sub, _sel, index in boxes:
+    sc.marking, sc.mgroups = boxes, groups
+    for bx, by, bw, _w, _arrow, label, sub, _sel, index, *flags in boxes:
         empty = PM._is_empty(pie.items[index])
-        sc.els.append(El(index, bx, by, bw, bh, kind="empty" if empty else "item", text=label, sub=sub, style="MARK"))
-    xs = [abs(v) for b in boxes for v in (b[0], b[0] + b[2])] or [50]
-    ys = [abs(v) for b in boxes for v in (b[1], b[1] + bh)] or [50]
+        sc.els.append(El(index, bx, by, bw, flags[0].get("h", bh) if flags else bh, kind="empty" if empty else "item", text=label, sub=sub, style="MARK"))
+    for g in groups:  # the whole list is the group's item: click it to select it
+        sc.els.append(El(g["index"], g["x"], g["y"], g["w"], g["h"], kind="item", text="", style="MARK"))
+    xs = [abs(v) for b in boxes for v in (b[0], b[0] + b[2])] +          [abs(v) for g in groups for v in (g["x"], g["x"] + g["w"])] or [50]
+    ys = [abs(v) for b in boxes for v in (b[1], b[1] + (b[9].get("h", bh) if len(b) > 9 else bh))] +          [abs(v) for g in groups for v in (g["y"], g["y"] + g["h"])] or [50]
     sc.w, sc.h = 2 * max(xs), 2 * max(ys)
     return sc
 
@@ -974,7 +1029,7 @@ def build_menu(pie, hover=None, sub=False):
             columns[-1].append(("ROW", [i], box_open))
 
     if as_menu:
-        colw = max([9 * u] + [_menu_item_w(texts[i][0] or "Separator", any_icon, u)
+        colw = max([9 * u] + [_menu_item_w(texts[i][0] or "Empty", any_icon, u)
                               for col in columns for r in col if r[0] == "ROW" for i in r[1]])
     elif pie.menu_type == "PANEL":
         colw = 12 * u
@@ -1044,7 +1099,7 @@ def build_menu(pie, hover=None, sub=False):
             if as_menu and len(row_items) == 1 and row_items[0][1] == "sep":
                 sp = items[idxs[0]]
                 h = max(int(4 * s), int(u * 0.5 * sp.sep_factor))
-                sc.els.append(El(idxs[0], x0, y - h, colw, h, kind="sep", text="Separator", col=c,
+                sc.els.append(El(idxs[0], x0, y - h, colw, h, kind="sep", text="Empty", col=c,
                                  style="SEP_SPACE" if sp.sep_type == "SPACE" else "SEP_LINE"))
                 y -= h
                 continue
@@ -1159,7 +1214,7 @@ class _Panel:
         if empty and it.kind == PM.N:  # a separator (the real layout draws layout.separator() here)
             h = max(int(4 * self.s), int(u * 0.5 * it.sep_factor))
             line = it.sep_type == "LINE" or (it.sep_type == "AUTO" and self.menu_look)
-            self.sc.els.append(El(i, int(x), int(y - h), int(w), h, kind="sep", text="Separator",
+            self.sc.els.append(El(i, int(x), int(y - h), int(w), h, kind="sep", text="Empty",
                                   style="SEP_LINE" if line else "SEP_SPACE"))
             return h
         h = int(round(u * it.height * sy))
@@ -1311,6 +1366,8 @@ class _Panel:
         return h
 
 
+SIDEBAR_PANEL_W = 260  # a panel's width in Blender's sidebar (N) at its default size, in pixels at UI scale 1
+
 GROUP_LABEL = {"BOX": "Box", "ROW": "Row", "COLUMN": "Column", "SPLIT": "Split", "GRID": "Grid", "PANEL": "Panel"}
 
 
@@ -1319,10 +1376,14 @@ def _finish_panel(sc, pie, items, texts, keys, hover, s, u, pad, colw, gap, titl
     # a popup menu with rows, boxes or sizes opens as a popup panel: regular (grey) buttons, as drawn here
     lay = _Panel(sc, items, texts, keys, hover, s, u)
     shown = list(enumerate(items))
+    # a sidebar panel's In Header items are drawn in its header, on the right, as Blender does
+    head = [i for i, it in shown if pie.menu_type == "PANEL" and getattr(it, "in_header", False)
+            and it.kind not in PM.LAYOUT_KINDS]
+    shown = [(i, it) for i, it in shown if i not in head]
     if pie.menu_type in ("DIALOG", "PANEL") and not PM._has_layout(items):
         # no layout items: they fill the Columns row by row, like grid_flow
         ncol = max(1, pie.columns)
-        columns = [[["ITEM", i] for i in range(len(items))]]
+        columns = [[["ITEM", i] for i, _it in shown]]
         grid = True
     else:
         columns = PM.layout_tree(items, shown)
@@ -1332,6 +1393,10 @@ def _finish_panel(sc, pie, items, texts, keys, hover, s, u, pad, colw, gap, titl
         total = 180 * s * max(1, pie.columns)
         colw = int((total - gap * (ncol - 1)) / max(1, ncol))
     width = colw * (ncol if not grid else max(1, pie.columns)) + gap * ((ncol if not grid else 1) - 1)
+    if pie.menu_type == "PANEL":  # the sidebar has its own width: more columns make narrower buttons, as in Blender
+        width = SIDEBAR_PANEL_W * s
+        if not grid:
+            colw = int((width - gap * (ncol - 1)) / max(1, ncol))
     heights = []
     y0 = -(pad + title_h + header_h)
     if grid:
@@ -1356,9 +1421,13 @@ def _finish_panel(sc, pie, items, texts, keys, hover, s, u, pad, colw, gap, titl
                 th = int(0.62 * u)
                 lay.late.append(El(breaks[c - 1], int(x0 + colw / 2 - bw / 2), int(y0 + th / 2), int(bw), th,
                                    kind="marker", text="Next Column"))
-    sc.els.extend(lay.late)
     content_h = max(heights + [title_h + header_h + pad + u]) + pad
     w = pad * 2 + width
+    if head and header_h:  # right aligned, left of the drag dots, after the panel's name
+        sy = 0.85
+        left = min(w * 0.45, 1.1 * u + _text_w(pie.name) + 0.5 * u)
+        lay.row([["ITEM", i] for i in head], left, -(header_h - u * sy) / 2, w - 1.2 * u - left, sy, True, "RIGHT")
+    sc.els.extend(lay.late)
     sc.frame = (0, -content_h, w, content_h)
     if sc.title:
         sc.title_rect = (pad, -(pad + u), w - 2 * pad, u)
@@ -1400,6 +1469,8 @@ def _menu_sub_target(p, index):
         return None
     it = p.items[index]
     if it.kind != PM.SUB or PM.popup_menu_look(it) != "SUBMENU":
+        return None
+    if PM.preview_hidden(it, p.uid):  # hidden by Preview In: not drawn, so nothing opens its submenu
         return None
     return PM.find_pie(it.idname)
 
@@ -1590,14 +1661,14 @@ def chain_item(index):
 
 
 def edit_chain_menu(index):
-    """Make the popup menu of a preview item shown beside the edited one the edited menu, its item selected.
-    True when it switched."""
+    """Make the menu of a preview item shown beside the edited one (a popup submenu, or a sub-pie of a marking
+    menu) the edited menu, its item selected. True when it switched."""
     found = chain_item(index)
     if found is None:
         return False
     p, i = found
     prefs = _prefs()
-    if p.menu_type != "MENU" or p.uid not in _chain:
+    if p.menu_type not in ("MENU", "PIE") or p.uid not in _chain:  # popup menus, and sub-pies of a marking menu
         return False
     prefs.active_pie = list(prefs.pies).index(p)
     prefs.pie_slot = max(0, min(i, len(p.items) - 1))
@@ -1630,35 +1701,64 @@ def move_item_to_menu(src_pie, src, dst_pie, pos):
 
 
 def build_marking_chain(pie, prefs):
+    # a lone menu goes through here too: build_marking sizes it mirrored around its centre, so a long list of
+    # extra items below reserved that height again above it as empty space; this measures what is really drawn
     pies = marking_chain(pie, prefs)
-    if len(pies) == 1:
-        return build_marking(pie)
+    PM = _pm()
     u = unit()
     active = pies.index(pie)
     out = Scene("MARKING")
-    out.marking, out.centres, out.links = [], [], []
+    out.marking, out.centres, out.links, out.mgroups = [], [], [], []
     prev = None
     for k, p in enumerate(pies):
         sc = build_marking(p)
         if prev is not None:  # beside the item that opens it, to the right of the menu before
             opener = next((e for e in prev.els
                            if getattr(_sub_target(pies[k - 1], e.index % SUB_STRIDE), "uid", None) == p.uid), None)
-            ax = max(e.x + e.w for e in prev.els) if prev.els else prev.cx
-            ay = opener.y + opener.h / 2 if opener is not None else prev.cy
-            left = min((e.x for e in sc.els), default=0.0)
-            sc.offset(ax + 2 * u - left, ay)
+            # on the side of the menu before that its item points to: left items open it on the left, top items
+            # above, and so on (corners go to their side; the extra items listed below open it below)
+            i = opener.index % SUB_STRIDE if opener is not None else 1
+            side = PM.ORDER[i] if i < PM.PIE_SLOTS else "S"
+            side = "E" if "E" in side else ("W" if "W" in side else side)
+            ox = opener.x + opener.w / 2 if opener is not None else prev.cx
+            oy = opener.y + opener.h / 2 if opener is not None else prev.cy
+            px0, px1 = min((e.x for e in prev.els), default=prev.cx), max((e.x + e.w for e in prev.els), default=prev.cx)
+            py0, py1 = min((e.y for e in prev.els), default=prev.cy), max((e.y + e.h for e in prev.els), default=prev.cy)
+            sx0, sx1 = min((e.x for e in sc.els), default=0.0), max((e.x + e.w for e in sc.els), default=0.0)
+            sy0, sy1 = min((e.y for e in sc.els), default=0.0), max((e.y + e.h for e in sc.els), default=0.0)
+            gap = 2 * u
+            if side == "E":
+                sc.offset(px1 + gap - sx0, oy)
+            elif side == "W":
+                sc.offset(px0 - gap - sx1, oy)
+            elif side == "N":
+                sc.offset(ox, py1 + gap - sy0)
+            else:
+                sc.offset(ox, py0 - gap - sy1)
             if opener is not None:
-                start = (opener.x + opener.w, opener.y + opener.h / 2)
-                # up to the sub-menu's first item in the way (its left one), else its centre
-                hits = [e.x for e in sc.els if e.y <= start[1] <= e.y + e.h and start[0] < e.x < sc.cx]
-                out.links.append((start, (min(hits), start[1]) if hits else (sc.cx, sc.cy)))
+                # from the item's edge facing the sub-menu, up to its first item in the way, else its centre
+                if side in ("E", "W"):
+                    start = (opener.x + opener.w if side == "E" else opener.x, oy)
+                    hits = [e.x if side == "E" else e.x + e.w for e in sc.els if e.y <= oy <= e.y + e.h
+                            and min(start[0], sc.cx) < (e.x if side == "E" else e.x + e.w) < max(start[0], sc.cx)]
+                    end = ((min(hits) if side == "E" else max(hits)), oy) if hits else (sc.cx, sc.cy)
+                else:
+                    start = (ox, opener.y + opener.h if side == "N" else opener.y)
+                    hits = [e.y if side == "N" else e.y + e.h for e in sc.els if e.x <= ox <= e.x + e.w
+                            and min(start[1], sc.cy) < (e.y if side == "N" else e.y + e.h) < max(start[1], sc.cy)]
+                    end = (ox, (min(hits) if side == "N" else max(hits))) if hits else (sc.cx, sc.cy)
+                out.links.append((start, end))
         if k != active:  # the other menus' items get indices of their own
             base = (k + 1) * SUB_STRIDE
             for e in sc.els:
                 e.index += base
-            sc.marking = [tuple(b[:8]) + (b[8] + base,) for b in sc.marking]
+            sc.marking = [tuple(b[:8]) + (b[8] + base,) + tuple(b[9:]) for b in sc.marking]
+            sc.marking_icons = {i + base: n for i, n in sc.marking_icons.items()}
+            sc.mgroups = [dict(g, index=g["index"] + base) for g in sc.mgroups]
         out.els.extend(sc.els)
         out.marking.extend(sc.marking)
+        out.marking_icons.update(sc.marking_icons)
+        out.mgroups.extend(sc.mgroups)
         out.centres.append((sc.cx, sc.cy, k == active))
         prev = sc
     xs = [v for e in out.els for v in (e.x, e.x + e.w)] or [0.0]
@@ -1667,6 +1767,7 @@ def build_marking_chain(pie, prefs):
     for e in out.els:
         e.moved(-mx, -my)
     out.marking = [(b[0] - mx, b[1] - my) + tuple(b[2:]) for b in out.marking]
+    out.mgroups = [dict(g, x=g["x"] - mx, y=g["y"] - my) for g in out.mgroups]
     out.centres = [(x - mx, y - my, a) for x, y, a in out.centres]
     out.links = [((a[0] - mx, a[1] - my), (b[0] - mx, b[1] - my)) for a, b in out.links]
     acx, acy, _a = out.centres[active]
@@ -1692,6 +1793,8 @@ def icons_needed(pie):
         for name in [icon] + [i for _t, i, _c in (_segments(it) or [])]:
             if name and name not in names:
                 names.append(name)
+    if pie.menu_type != "PIE" and "ADD" not in names:
+        names.append("ADD")  # the + that adds an item on a gap (see _draw_plus)
     return names
 
 
@@ -1712,12 +1815,19 @@ def draw_scene(sc, st, prefs):
         _draw_marking(sc, st, hover, src, selected, accent, s)
     elif sc.subs:  # a popup menu with its submenus open beside it
         for sub in sc.subs:
+            # the edited menu's group tags and End Group / Next Column markers show (and are clickable) as without
+            # submenus open; the other menus' markers stay hidden
+            sub.show_markers = sc.show_markers and sub.frame == sc.frame
             _draw_menu(sub, st, th, s, u, hover, src, selected, accent)
+            flush_icons()  # one layer each: a submenu covers the menu it opens from, text and icons too
     else:
         _draw_menu(sc, st, th, s, u, hover, src, selected, accent)
     flush_icons()
     if not drag:
         _draw_hover_zone(sc, st, accent, s, u)
+        if st.plus is not None:
+            _draw_plus(sc, st, accent, s, u)
+            flush_icons()
     if drag:
         _draw_drop(sc, st, accent, s, u)
         _draw_ghost(sc, st, th, s, u)
@@ -1776,7 +1886,7 @@ def hover_hint(region):
         if chain_item(el.index) is None:
             return "The setting's choices, as the menu shows them"
         sub = chain_item(el.index)[0]
-        return f"Part of \"{sub.name}\": to edit it, click its button in the Submenus row above"
+        return f"Part of \"{sub.name}\": click to edit that menu, with this item selected"
     if el.kind != "item":
         return "Click to select it. Drag to move it. Right-click for more"
     if st.hover_zone == "icon":
@@ -1957,11 +2067,9 @@ def _draw_blender_pie(sc, st, th, s, u, hover, src, selected, accent):
     # title: a label above the centre
     if sc.title_rect:
         x, y, w, h = sc.title_rect
-        blf.enable(0, blf.SHADOW)  # the pie title is a label drawn with a soft shadow
-        blf.shadow(0, 3, 0.0, 0.0, 0.0, 0.5)
-        blf.shadow_offset(0, 1, -1)
+        _text_style["shadow"] = ((3, 0.0, 0.0, 0.0, 0.5), (1, -1))  # the pie title is a label with a soft shadow
         _text_in(x, y, w, h, sc.title, _rgba(th.wcol_menu_back.text), "CENTER")
-        blf.disable(0, blf.SHADOW)
+        _text_style["shadow"] = None
     # centre ring (ui_draw_pie_center)
     r0, r1 = sc.threshold, sc.threshold + 7 * s
     _disk(sc.cx, sc.cy, r0, r1, 0.0, 2 * math.pi, _rgba(wcol.inner))
@@ -1975,23 +2083,21 @@ def _draw_marking(sc, st, hover, src, selected, accent, s):
     look = MM._look()
     colours = MM.marking_colours(look)
     MM._smooth = look.marking_antialias
-    boxes = [tuple(b[:7]) + (b[8] == hover and src is None, b[8]) for b in sc.marking]
+    boxes = [tuple(b[:7]) + (b[8] == hover and src is None, b[8]) + tuple(b[9:]) for b in sc.marking]
     empties = {el.index for el in sc.els if el.kind == "empty"}
     faded = empties | ({src} if src is not None else set())
     centres = sc.centres or [(sc.cx, sc.cy, True)]
     for a, b in sc.links:  # a sub-menu item and the menu it opens
         MM._poly([a, b], colours[5][:3] + (colours[5][3] * 0.6,), max(1.0, look.marking_line_width) * s)
-    if st.mouse is not None and hover is not None and look.marking_line_width > 0 and src is None:
-        k = hover // SUB_STRIDE  # from the centre of the menu the mouse is on (0: the edited one)
-        hx, hy = centres[k - 1][:2] if 0 < k <= len(centres) else (sc.cx, sc.cy)
-        MM._poly([(hx, hy), st.mouse], colours[5], look.marking_line_width * s)
+    # no line from the centre to the mouse: in the editor it only follows the mouse and distracts
     for x, y, _a in centres:
         MM.draw_marking_centre(x, y, look, s, colours)
-    MM.draw_marking_boxes(boxes, look, s, colours, dim=faded)
+    MM.draw_marking_boxes(boxes, look, s, colours, dim=faded, icons=sc.marking_icons, cache=_icons)
+    MM.draw_marking_groups(sc.mgroups, look, s, colours, dim=faded)
     if selected is not None:
         for el in sc.els:
             if el.index == selected:
-                _selection(el, accent, s, unit(), MM.marking_corner(look, el.h, s))
+                _selection(el, accent, s, unit(), MM.marking_corner(look, min(el.h, MM.marking_box_height(look, s)), s))
 
 
 def _draw_menu(sc, st, th, s, u, hover, src, selected, accent):
@@ -2012,7 +2118,9 @@ def _draw_menu(sc, st, th, s, u, hover, src, selected, accent):
                 ly = ty - 0.15 * u
                 _rect(x + 0.25 * u, ly, w - 0.5 * u, 1 * pixel(), _rgba(back.text, 0.15))
     # boxes behind their items
-    for bx, by, bw, bh in sc.boxes:
+    for n, (bx, by, bw, bh) in enumerate(sc.boxes):
+        if n:
+            _flush()  # boxes stack in their own order (a group's box covers the outline of one listed before it)
         widget_box(bx, by, bw, bh, th.wcol_box.roundness * u * 0.5, _rgba(th.wcol_box.inner), _rgba(th.wcol_box.outline))
     item_col = th.wcol_menu_item
     any_icon = any(el.icon and el.icon != ADD_ICON for el in sc.els if el.kind == "item")
@@ -2021,36 +2129,105 @@ def _draw_menu(sc, st, th, s, u, hover, src, selected, accent):
         alpha = 0.35 if el.index == src else 1.0
         if el.kind in ("group", "grouptag", "marker"):
             continue  # drawn on top, below
-        if el.kind == "sep":
-            mid = el.y + el.h / 2
-            if hovered:
-                _round_fill(el.x + 0.15 * u, el.y + 1, el.w - 0.3 * u, el.h - 2, 0.15 * u, _rgba(item_col.inner_sel, 0.35))
-            if hovered:  # an empty item: click to pick an action
-                tw = _text_w("Empty")
-                _text_in(el.x + (el.w - tw) / 2 - 0.3 * u, el.y, tw + 0.6 * u, el.h, "Empty", _rgba(back.text, 0.6), "CENTER")
-                _rect(el.x + 0.25 * u, mid, (el.w - tw) / 2 - 0.6 * u, pixel(), _rgba(back.text, 0.4))
-                _rect(el.x + (el.w + tw) / 2 + 0.35 * u, mid, (el.w - tw) / 2 - 0.6 * u, pixel(), _rgba(back.text, 0.4))
-            elif el.style != "SEP_SPACE":
-                _rect(el.x + 0.25 * u, mid, el.w - 0.5 * u, pixel(), _rgba(back.text, 0.15 * alpha))
-        elif el.kind == "boxhead" and el.style.startswith("PANEL"):
-            _panel_header(el, th, u, s, hovered, alpha)
-        elif el.kind == "boxhead":
-            col = _rgba(th.wcol_box.text, alpha)
-            if hovered:
-                _round_fill(el.x + 2, el.y + 2, el.w - 4, el.h - 4, 0.2 * u, _rgba(th.wcol_box.item, 0.6))
-            if el.icon:
-                draw_icon(el.icon, el.x + 0.4 * u + 8 * s, el.y + el.h / 2, col, alpha)
-                _text_in(el.x + 0.4 * u + 16 * s + 0.4 * u, el.y, el.w, el.h, el.text, col, "LEFT")
-            else:
-                _text_in(el.x + 0.4 * u, el.y, el.w, el.h, el.text, col, "LEFT")
-        elif (menu or el.style.startswith("MENU")) and not el.segs:
-            _menu_item(el, item_col, th, u, s, hovered, alpha, any_icon)
-        else:
-            _panel_item(el, th, u, s, hovered, alpha)
+        key = _el_key(el, hovered, alpha, menu, any_icon) if getattr(el, "look", "") != "CHECKBOX" else None  # a checkbox shows a live value
+        if key is None or not _replay(key):
+            mark = _mark() if key is not None else None
+            _menu_el(el, th, u, s, hovered, alpha, menu, back, item_col, any_icon)
+            if mark is not None:
+                _record(key, mark)
         if selected is not None and el.index == selected:
             _selection(el, accent, s, u, 0.2 * u)
     if sc.show_markers or selected is not None:
+        flush_icons()  # the markers go on top of the menu's text and icons
         _draw_layout_marks(sc, th, s, u, hover, selected, accent)
+
+
+# ---------------------------------------------------------------- drawn items kept for the next redraw
+#
+# A hover redraw draws every item of the menu again, though only the one the mouse left and the one it's on
+# look different. So what each item queues (shapes, text, icons) is kept, keyed by everything that decides how
+# it looks, and put straight back into the queues the next time. Kept only while nothing but the view and the
+# hover changed: any other redraw (an edit, the theme) starts afresh.
+
+_el_cache = {}
+_EL_FIELDS = tuple(n for n in El.__slots__ if n != "show")
+
+
+def _frozen(v):
+    if isinstance(v, (list, tuple)):
+        return tuple(_frozen(x) for x in v)
+    if isinstance(v, (set, frozenset)):
+        return frozenset(v)
+    return v
+
+
+def _el_key(el, *extra):
+    return tuple(_frozen(getattr(el, n, None)) for n in _EL_FIELDS) + extra + (_font_px,)
+
+
+def _mark():
+    return (len(_fills["pos"]), len(_fills["idx"]), {w: len(q["pos"]) for w, q in _lines.items()}, len(_texts),
+            len(_icon_queue))
+
+
+def _record(key, mark):
+    p0, i0, lines0, t0, c0 = mark
+    lines = {w: (q["pos"][lines0.get(w, 0):], q["col"][lines0.get(w, 0):]) for w, q in _lines.items()
+             if len(q["pos"]) > lines0.get(w, 0)}
+    if len(_el_cache) > 5000:
+        _el_cache.clear()
+    _el_cache[key] = (_fills["pos"][p0:], _fills["col"][p0:], [(a - p0, b - p0, c - p0) for a, b, c in _fills["idx"][i0:]],
+                      lines, _texts[t0:], _icon_queue[c0:])
+
+
+def _replay(key):
+    got = _el_cache.get(key)
+    if got is None:
+        return False
+    pos, col, idx, lines, texts, icons = got
+    base = len(_fills["pos"])
+    _fills["pos"].extend(pos)
+    _fills["col"].extend(col)
+    _fills["idx"].extend([(a + base, b + base, c + base) for a, b, c in idx])
+    for w, (lp, lc) in lines.items():
+        q = _lines.get(w)
+        if q is None:
+            q = _lines[w] = {"pos": [], "col": []}
+        q["pos"].extend(lp)
+        q["col"].extend(lc)
+    _texts.extend(texts)
+    _icon_queue.extend(icons)
+    return True
+
+
+def _menu_el(el, th, u, s, hovered, alpha, menu, back, item_col, any_icon):
+    """One element of a popup menu, dialog or panel (not its selection ring or the layout markers)."""
+    if el.kind == "sep":
+        mid = el.y + el.h / 2
+        if hovered:
+            _round_fill(el.x + 0.15 * u, el.y + 1, el.w - 0.3 * u, el.h - 2, 0.15 * u, _rgba(item_col.inner_sel, 0.35))
+        if hovered:  # an empty item: click to pick an action
+            tw = _text_w("Empty")
+            _text_in(el.x + (el.w - tw) / 2 - 0.3 * u, el.y, tw + 0.6 * u, el.h, "Empty", _rgba(back.text, 0.6), "CENTER")
+            _rect(el.x + 0.25 * u, mid, (el.w - tw) / 2 - 0.6 * u, pixel(), _rgba(back.text, 0.4))
+            _rect(el.x + (el.w + tw) / 2 + 0.35 * u, mid, (el.w - tw) / 2 - 0.6 * u, pixel(), _rgba(back.text, 0.4))
+        elif el.style != "SEP_SPACE":
+            _rect(el.x + 0.25 * u, mid, el.w - 0.5 * u, pixel(), _rgba(back.text, 0.15 * alpha))
+    elif el.kind == "boxhead" and el.style.startswith("PANEL"):
+        _panel_header(el, th, u, s, hovered, alpha)
+    elif el.kind == "boxhead":
+        col = _rgba(th.wcol_box.text, alpha)
+        if hovered:
+            _round_fill(el.x + 2, el.y + 2, el.w - 4, el.h - 4, 0.2 * u, _rgba(th.wcol_box.item, 0.6))
+        if el.icon:
+            draw_icon(el.icon, el.x + 0.4 * u + 8 * s, el.y + el.h / 2, col, alpha)
+            _text_in(el.x + 0.4 * u + 16 * s + 0.4 * u, el.y, el.w, el.h, el.text, col, "LEFT")
+        else:
+            _text_in(el.x + 0.4 * u, el.y, el.w, el.h, el.text, col, "LEFT")
+    elif (menu or el.style.startswith("MENU")) and not el.segs:
+        _menu_item(el, item_col, th, u, s, hovered, alpha, any_icon)
+    else:
+        _panel_item(el, th, u, s, hovered, alpha)
 
 
 def _panel_header(el, th, u, s, hovered, alpha):
@@ -2124,12 +2301,11 @@ def _draw_sidebar(sc, pie, th, s, u, x, y, w, h):
     th_ = tw + 0.8 * u
     ty = y + h - th_ - 0.2 * u + margin
     _round_fill(tx + 2 * s, ty, tab_w - 3 * s, th_, 3 * s, c["tab_active"])
-    blf.enable(0, blf.ROTATION)
-    blf.rotation(0, -math.pi / 2)  # sidebar tabs read top to bottom
+    sc.side_tab = (tx, ty, tab_w, th_)  # click it to rename the tab
+    _text_style["rotation"] = -math.pi / 2  # sidebar tabs read top to bottom
     # turned a quarter clockwise the glyphs grow to the right of the baseline, so it sits left of the middle
     _text(tx + (tab_w - _text_h()) / 2 + pixel(), ty + th_ - 0.4 * u, name, c["title"])
-    blf.rotation(0, 0)
-    blf.disable(0, blf.ROTATION)
+    _text_style["rotation"] = 0.0
     # the panel: header with its arrow and name, then the body
     r = 4 * s
     _round_fill(x, y, w, h, r, c["body"])
@@ -2309,6 +2485,14 @@ def _draw_drop(sc, st, accent, s, u):
     kind, el, axis = tgt
     if el is None:
         return
+    if kind in ("into", "header"):  # the group (or the panel header) it goes into lights up
+        _selection(el, accent, s, u, 0.3 * u)
+        return
+    if kind in ("before", "after") and el.kind == "group":  # a whole group: a line just outside its frame
+        y = el.y + el.h + 0.25 * u if kind == "before" else el.y - 0.25 * u
+        _rect(el.x, y - 1 * s, el.w, 2 * s, accent)
+        _round_fill(el.x - 3 * s, y - 3 * s, 6 * s, 6 * s, 3 * s, accent)
+        return
     if axis == "x":  # a line on the item's left or right edge
         x = el.x if kind.endswith("before") else el.x + el.w
         _rect(x - 1 * s, el.y, 2 * s, el.h, accent)
@@ -2317,6 +2501,94 @@ def _draw_drop(sc, st, accent, s, u):
     y = el.y + el.h if kind == "before" else el.y
     _rect(el.x, y - 1 * s, el.w, 2 * s, accent)
     _round_fill(el.x - 3 * s, y - 3 * s, 6 * s, 6 * s, 3 * s, accent)
+
+
+PLUS_DELAY = 0.05  # seconds the mouse stays on a gap before its + shows
+
+
+def _plus_due():
+    """Show the + of a gap the mouse has stayed on for PLUS_DELAY."""
+    shown = False
+    for c in list(_canvases.values()):
+        w = getattr(c, "plus_wait", None)
+        if w is not None and c.plus is None and time.time() - w[1] >= PLUS_DELAY - 0.02 and c.drag is None:
+            c.plus, c.plus_wait = w[2], None
+            c.hover, c.hover_zone = None, ""
+            shown = True
+    if shown:
+        try:
+            _redraw_prefs(bpy.context)
+        except (AttributeError, ReferenceError):
+            pass
+    return None
+
+
+def _plus_target(st, mx, my, keep=None):
+    """The gap under the mouse where a + adds an item, as (target, position, row, badge x, badge y) or None.
+    Shown right on a gap (between items, beside one on its row, an empty group, or empty space just past an
+    item). Inside an item only its outer edge counts, so items click and drag as before; in a gap or empty
+    space the zone is wider. keep: the + shown now: it holds a bit further out, so it doesn't flicker while
+    the mouse goes for it. The badge follows the mouse along the gap line, to click right where the mouse is.
+    row: "" a line of its own, "AFTER" on the row of the item before, "BEFORE" first on the row of the item after."""
+    sc, pie = st.scene, _cur_pie()
+    PM = _pm()
+    if sc is None or pie is None or pie.menu_type == "PIE" or sc.kind in ("BLENDER_PIE", "MARKING"):
+        return None
+    tgt = _gap_target(st, mx, my, -1)
+    if not isinstance(tgt, tuple):
+        return None
+    kind, el, axis = tgt
+    if kind == "header" or el is None or el.index < 0 or el.index >= min(SUB_STRIDE, len(pie.items)):
+        return None
+    items = list(pie.items)
+    if kind in ("before", "beside_before"):
+        pos = el.index
+    elif kind == "into":
+        pos = el.index + 1
+    elif items[el.index].kind == PM.BOX and el.kind in ("grouptag", "boxhead", "group"):
+        pos = (PM.group_end(items, el.index) or el.index) + 1
+    else:
+        pos = el.index + 1
+    row = ("BEFORE" if kind.endswith("before") else "AFTER") if axis == "x" else ""
+    u = unit()
+    held = keep is not None and keep[1] == pos and keep[2] == row
+    on = _item_under(st, mx, my)
+    on_item = on is not None and on.kind not in ("group", "grouptag")
+    inner = (0.3 if held else 0.15) * u      # inside an item: only its edge
+    outer = (0.7 if held else 0.4) * u       # in a gap or empty space
+    r = 0.4 * u
+    if kind == "into":
+        if on_item:
+            return None
+        bx, by = min(max(mx, el.x + r), el.x + el.w - r), min(max(my, el.y + r), el.y + el.h - r)
+    elif axis == "x":
+        x = el.x if kind.endswith("before") else el.x + el.w
+        if abs(mx - x) > (inner if on_item else outer) or not el.y - inner <= my <= el.y + el.h + inner:
+            return None
+        bx, by = x, min(max(my, el.y + r), el.y + el.h - r)
+    else:
+        y = el.y + el.h if kind == "before" else el.y
+        if el.kind == "group":  # before or after a whole group: just outside its frame
+            y += 0.25 * u if kind == "before" else -0.25 * u
+        if not el.x - outer <= mx <= el.x + el.w + outer:
+            return None
+        if abs(my - y) > (inner if on_item else max(outer, 1.0 * u if on is None else 0)):
+            return None
+        bx, by = min(max(mx, el.x + r), el.x + el.w - r), y
+    return (tgt, pos, row, bx, by)
+
+
+def _draw_plus(sc, st, accent, s, u):
+    """The gap line where the + adds an item, and a + badge on it under the mouse."""
+    tgt, _pos, _row, cx, cy = st.plus
+    _draw_drop(sc, SimpleNamespace(drop=tgt), accent[:3] + (0.7,), s, u)
+    cx, cy = round(cx), round(cy)
+    box = round(0.8 * u)
+    _round_fill(cx - box / 2, cy - box / 2, box, box, 0.25 * box, accent[:3] + (1.0,))
+    if _icons.get("ADD") is not None:  # Blender's own + icon, crisp like the other icons in the preview
+        draw_icon("ADD", cx, cy, (1, 1, 1, 1))
+    else:  # not picked up yet: a plus drawn on whole pixels
+        _add_icon(cx, cy, (1, 1, 1, 1 / 0.7))
 
 
 def _draw_ghost(sc, st, th, s, u):
@@ -2335,8 +2607,14 @@ def _draw_ghost(sc, st, th, s, u):
     elif sc.kind == "MARKING":
         MM = _mm()
         look = MM._look()
-        b = next(b for b in sc.marking if b[8] == el.index)
-        MM.draw_marking_boxes([(gx, gy) + tuple(b[2:7]) + (True, b[8])], look, s, MM.marking_colours(look))
+        b = next((b for b in sc.marking if b[8] == el.index), None)
+        if b is not None:
+            MM.draw_marking_boxes([(gx, gy) + tuple(b[2:7]) + (True, b[8]) + tuple(dict(f, list=False) for f in b[9:])],
+                                  look, s, MM.marking_colours(look), icons=sc.marking_icons, cache=_icons)
+        else:  # a group: its whole list moves
+            g = next((g for g in sc.mgroups if g["index"] == el.index), None)
+            if g is not None:
+                MM.draw_marking_groups([dict(g, x=gx, y=gy)], look, s, MM.marking_colours(look))
     else:
         r = 0.2 * u
         widget_box(gx, gy, el.w, el.h, r, _rgba(th.wcol_menu_back.inner, 0.6), _rgba(accent_of(th), 0.7))
@@ -2372,6 +2650,9 @@ class Canvas:
         self.drag = None          # {"src", "start", "grab", "active"}
         self.drop = None
         self.show_remove = False
+        self.plus = None     # the + shown on a gap: (target, position, row, badge x, badge y)
+        self.plus_wait = None  # a gap under the mouse, waiting for PLUS_DELAY: ((position, row), since, plus)
+        self.plus_press = None  # the + pressed and not yet released: its menu opens on release (see modal)
         self.icons = []           # icon names the layout draws in the row under the top marker
         self.wanted = False       # the layout drew the markers since the last time they couldn't be found
         self.misses = 0
@@ -2384,6 +2665,17 @@ class Canvas:
         self.pan = (0.0, 0.0)     # how far the preview was dragged (empty space or middle mouse)
         self.pan_root = None      # the menu the pan belongs to: another one starts in the middle again
         self.can_pan = False      # the menu is bigger than the preview: only then can the view be dragged
+        # A redraw asked for by the preview itself (hover, drag, pan) changes nothing in the layout, so the area
+        # is where it was: the layout reuses its size and the draw callback skips reading the screen (each
+        # read waits for the GPU to finish the frame, by far the slowest part of a redraw).
+        self.view_only = False
+        self.layout_key = None    # what the layout's size was worked out for, and that size (see draw_layout)
+        self.layout_need = None
+        self.layout_scene = None  # the scene the layout just built, for the draw callback when nothing is hovered
+        self.cache = None         # the preview drawn into an image, moved instead of drawn again (pan, scroll)
+        self.last_view = None     # (scroll, width, height) of the region at the last draw
+        self.data = None          # what the shown menus are made of at the last layout draw (see _fingerprint)
+        self.same_data = False    # ...and it was the same as the time before
 
 
 _canvases = {}       # region pointer -> Canvas
@@ -2412,19 +2704,39 @@ def draw_layout(layout, context, pie, prefs):
     st = _canvas(region)
     st.wanted = True
     st.misses = 0
-    st.icons = icons_needed(pie)
-    for uid in _chain:  # the submenus open beside it show their icons too
-        other = _pm().find_pie(uid)
-        if other is not None and other.uid != pie.uid:
-            st.icons += [n for n in icons_needed(other) if n not in st.icons]
     u = unit()
-    try:
-        sc = build(pie, prefs)
-        st.base_w = sc.w  # its width without hover effects: the scale follows this, so hovering never resizes it
-        k = min(1.0, max(0.4, (st.last_w - u) / max(sc.w, 1.0))) if st.last_w else 1.0
-        need = int(sc.h * k + 2.2 * u)
-    except Exception:  # noqa: BLE001  never break the preferences over the preview
-        need = 12 * u
+    key = (pie.as_pointer(), len(pie.items), prefs.pie_slot, tuple(_chain), _choice, u, st.last_w)
+    if st.layout_key is not None and st.layout_key[0] != key[0]:
+        st.pan = (0.0, 0.0)  # another menu: back to the middle (a big menu's pan could leave a small one out of view)
+    st.layout_scene = None
+    moved = _moved_only(st, region)
+    if not moved:  # Blender redraws the Preferences for many reasons: most of the time the menus didn't change
+        data = _fingerprint(pie, prefs)
+        st.same_data = data == st.data
+        st.data = data
+    if (moved or st.same_data) and st.layout_key == key and st.layout_need is not None:
+        need = st.layout_need  # a hover or drag redraw: same menu, same size, nothing to work out again
+    else:
+        st.icons = icons_needed(pie)
+        for uid in _chain:  # the submenus open beside it show their icons too
+            other = _pm().find_pie(uid)
+            if other is not None and other.uid != pie.uid:
+                st.icons += [n for n in icons_needed(other) if n not in st.icons]
+        try:
+            sc = build(pie, prefs)
+            st.base_w = sc.w  # its width without hover effects: the scale follows this, so hovering never resizes it
+            k = min(1.0, max(0.4, (st.last_w - u) / max(sc.w, 1.0))) if st.last_w else 1.0
+            need = int(sc.h * k + 2.2 * u)
+            st.layout_scene = sc
+        except Exception:  # noqa: BLE001  never break the preferences over the preview
+            need = 12 * u
+        # the key again: building can open or close a submenu (the selection changed)
+        st.layout_key = (pie.as_pointer(), len(pie.items), prefs.pie_slot, tuple(_chain), _choice, u, st.last_w)
+        if need != st.layout_need and not bpy.app.timers.is_registered(_redraw_prefs_soon):
+            # a new height: the preview draws into the area it found on screen in the frame before, so draw once
+            # more after this layout, or it draws too big for the area until the window is resized
+            bpy.app.timers.register(_redraw_prefs_soon, first_interval=0.0)
+        st.layout_need = need
     wm = context.window_manager
     col = layout.column(align=True)
     top = col.row(align=True)
@@ -2500,8 +2812,21 @@ def _still_there(st, region, fb, vp):
     c = st.found
     if c is None or c["size"] != (region.width, region.height):
         return None
-    top, bottom, x, sy = c["top"], c["bottom"], c["x"], c["sy"]
+    view = _view_of(region)
+    if st.view_only and c.get("view") == view:
+        return c["rect"], (fb, vp, c["top"], c["bottom"], c["mt"]), c["bg"]  # nothing in the layout moved
     h = region.height
+    if c.get("view") is not None and view != c["view"]:
+        # scrolled: everything moved by the scroll, so look for it there (the checks below still decide)
+        dx, dy = round(c["view"][0] - view[0]), round(c["view"][1] - view[1])
+        if dx:
+            return None
+        move = lambda r: (r[0] + dy, r[1] + dy) if r else r
+        x0, y0, x1, y1 = c["rect"]
+        c = dict(c, top=move(c["top"]), bottom=move(c["bottom"]), sy=c["sy"] + dy, rect=(x0, y0 + dy, x1, y1 + dy))
+        if not 0 <= c["sy"] < h or any(r and not (0 <= r[0] and r[1] < h) for r in (c["top"], c["bottom"])):
+            return None
+    top, bottom, x, sy = c["top"], c["bottom"], c["x"], c["sy"]
     lo = max(0, min([sy] + [r[0] - 1 for r in (top, bottom) if r]))
     hi = min(h - 1, max([sy] + [r[1] + 1 for r in (top, bottom) if r]))
     col = _read_col_span(fb, vp, x, lo, hi - lo + 1)
@@ -2518,21 +2843,39 @@ def _still_there(st, region, fb, vp):
     run, ref = (top, MARK_TOP) if top else (bottom, MARK_BOTTOM)
     ym = (run[0] + run[1]) // 2
     x0, _y0, x1, _y1 = c["rect"]
+    if not (0 <= x0 and x1 < region.width):
+        return None
+    row = fb.read_color(vp[0] + x0, vp[1] + ym, x1 - x0 + 1, 1, 4, 0, 'FLOAT')[0]  # one read for both ends
     for xa, inside_first in ((x0, False), (x1 - 1, True)):
-        if not 0 <= xa < region.width - 1:
-            return None
-        pair = fb.read_color(vp[0] + xa, vp[1] + ym, 2, 1, 4, 0, 'FLOAT')[0]
-        if _is(pair[0], ref) != inside_first or _is(pair[1], ref) == inside_first:
+        a, b = row[xa - x0], row[xa + 1 - x0]
+        if _is(a, ref) != inside_first or _is(b, ref) == inside_first:
             return None
     bg = tuple(col[sy - lo])
     if any(abs(bg[k] - c["bg"][k]) > 1e-3 for k in range(3)):
         return None  # the theme changed: search again, so the icons are picked up again too
+    c["view"] = view
+    st.found = c
     return c["rect"], (fb, vp, top, bottom, c["mt"]), c["bg"]
 
 
+def _view_of(region):
+    """Where the region is scrolled to: any scrolling moves the preview."""
+    return tuple(region.view2d.region_to_view(0, 0))
+
+
+class _Column:
+    """A column of pixels read from the screen, converted only where it's looked at."""
+    __slots__ = ("buf",)
+
+    def __init__(self, buf):
+        self.buf = buf
+
+    def __getitem__(self, i):
+        return self.buf[i][0]
+
+
 def _read_col_span(fb, vp, x, y, n):
-    buf = fb.read_color(vp[0] + x, vp[1] + y, 1, n, 4, 0, 'FLOAT')
-    return [buf[i][0] for i in range(n)]
+    return _Column(fb.read_color(vp[0] + x, vp[1] + y, 1, n, 4, 0, 'FLOAT'))
 
 
 def _locate(st, region):
@@ -2577,7 +2920,7 @@ def _locate(st, region):
     rect = (x0, y0, x1, y1)
     if 0 <= st.x_hint < w:
         st.found = {"size": (w, h), "top": top, "bottom": bottom, "x": st.x_hint, "sy": sy, "bg": bg,
-                    "rect": rect, "mt": mt}
+                    "rect": rect, "mt": mt, "view": _view_of(region)}
     return rect, (fb, vp, top, bottom, mt), bg
 
 
@@ -2588,14 +2931,20 @@ def _sample(fb, vp, x, y):
 
 # ---------------------------------------------------------------- the draw callback
 
+_draw_errors = set()  # preview errors already printed
+
+
 def _draw_callback():
     try:
         _draw()
     except ReferenceError:
         pass
-    except Exception:  # noqa: BLE001  a broken preview must never spam or break the preferences
-        import traceback
-        traceback.print_exc()
+    except Exception as e:  # noqa: BLE001  a broken preview must never spam or break the preferences
+        msg = f"{type(e).__name__}: {e}"
+        if msg not in _draw_errors:  # each error printed once, not again on every redraw
+            _draw_errors.add(msg)
+            import traceback
+            traceback.print_exc()
         st = _canvases.get(bpy.context.region.as_pointer()) if bpy.context.region else None
         if st is not None:
             st.wanted = False
@@ -2609,7 +2958,13 @@ def _draw():
     st = _canvases.get(region.as_pointer())
     if st is None or not st.wanted:
         return
+    moved_only = _moved_only(st, region) or st.same_data
+    st.same_data = False
+    if not moved_only:
+        _el_cache.clear()  # anything may look different now (an edit, the theme)
+    st.last_view = (_view_of(region), region.width, region.height)
     found = _locate(st, region)
+    st.view_only = False  # until the preview asks for the next redraw of its own
     if found is None:
         st.misses += 1
         st.rect = None
@@ -2631,6 +2986,7 @@ def _draw():
         want = list(st.icons)
     if want and top:
         _capture_icons(fb, vp, list(st.icons), x0, y1, u, bg)
+        _el_cache.clear()  # items kept from before were drawn without these icons
     st.rect = (x0, y0, x1, y1)
     st.window_ptr = context.window.as_pointer() if context.window else 0
     # paint over the markers, the icon row and the area
@@ -2645,7 +3001,16 @@ def _draw():
     if pie is None or not supported(pie):
         gpu.state.blend_set('NONE')
         return
-    sc = build(pie, prefs, st.hover if not st.drag else None)
+    if _blit_cached(st, pie, prefs, moved_only, (x0, y0, x1, y1), vp, pad, bg):
+        st.layout_scene = None
+        gpu.state.blend_set('NONE')
+        _ensure_modal(st, region)
+        return
+    if st.layout_scene is not None and st.hover is None and not st.drag:
+        sc = st.layout_scene  # the layout just built exactly this (nothing hovered): no need to build it twice
+    else:
+        sc = build(pie, prefs, st.hover if not st.drag else None)
+    st.layout_scene = None
     root = _chain[0] if sc.kind in ("MARKING", "MENU") and _chain else pie.uid  # a submenu keeps its menu's view
     if st.pan_root != root:
         st.pan, st.pan_root = (0.0, 0.0), root
@@ -2654,6 +3019,11 @@ def _draw():
     st.k = min(1.0, max(0.4, (x1 - x0 - unit()) / max(st.base_w or sc.w, 1.0)))
     # the view only moves when the menu doesn't fit, e.g. a big marking menu with many submenus open
     cx, cy = round((x0 + x1) / 2), round((y0 + y1) / 2)
+    if sc.kind == "MARKING" and sc.els:
+        # a marking menu hangs from the top of the area: its list grows downwards and the pie keeps its place,
+        # however many extra items are added (centred, every item would push the pie down by half a row)
+        top = max(el.y + el.h for el in sc.els)
+        cy = round(y1 - unit() - top * st.k)
     # the view stays where it was put while submenus open and close under the mouse (a jump would move the
     # items away from it); it only goes back to the middle for another menu or a double-click on empty space
     st.can_pan = st.pan != (0.0, 0.0) or _overflows(sc, st.k, x0, y0, x1, y1, cx, cy)
@@ -2679,18 +3049,207 @@ def _draw():
         el.show = inside(st.hover) or inside(sel) or dragging
     st.scene = sc
     st.show_remove = pie.menu_type != "PIE" and len(pie.items) > _pm().ITEM_MIN.get(pie.menu_type, 0)
+    if not _draw_cached(st, sc, prefs, pie, (x0, y0, x1, y1), vp, pad, bg, cx, cy):
+        if st.cache is not None:
+            st.cache["ofs"].free()
+            st.cache = None
+        gpu.state.scissor_test_set(True)
+        gpu.state.scissor_set(int(vp[0] + x0), int(vp[1] + y0 - pad), int(x1 - x0), int(y1 - y0 + 2 * pad))
+        gpu.matrix.push()
+        if st.k < 1.0:
+            gpu.matrix.translate((cx, cy))
+            gpu.matrix.scale((st.k, st.k))
+            gpu.matrix.translate((-cx, -cy))
+        draw_scene(sc, st, prefs)
+        gpu.matrix.pop()
+        gpu.state.scissor_test_set(False)
+    gpu.state.blend_set('NONE')
+    _ensure_modal(st, region)
+
+
+# ---------------------------------------------------------------- the preview as one image
+#
+# Drawing a big menu (or a marking menu with many submenus open) takes a while, far too long to do again for
+# every mouse move while its view is dragged or the Preferences are scrolled. So the preview is drawn into an
+# image of its own, on the preview's background, and a redraw that only moves it (a pan or a scroll) shows that
+# image moved. Anything else (hovering another item, a click, an edit) draws it again.
+
+def _moved_only(st, region):
+    """True when this redraw can only have moved the preview: the preview asked for it (hover, pan), or the
+    region was scrolled. Nothing in the menu itself changed, so its size and its image can be used again."""
+    if st.view_only:
+        return True
+    last = st.last_view
+    return last is not None and last[1:] == (region.width, region.height) and last[0] != _view_of(region)
+
+
+_look_names = None  # the preferences that change how marking menus look
+_field_getters = None  # (menu fields, item fields, macro step fields) read in one call each
+
+
+def _plain_value(v):
+    return v if isinstance(v, (str, int, float, bool)) or v is None else tuple(v)
+
+
+def _getters(PM):
+    """attrgetters for the menu, item and step fields: one call per menu or item instead of one per field.
+    Menu and item fields are all plain values (strings, numbers, booleans), so the tuples compare as they are."""
+    global _field_getters
+    if _field_getters is None:
+        from operator import attrgetter
+        _field_getters = (attrgetter(*PM.PIE_FIELDS), attrgetter(*PM.ITEM_FIELDS), attrgetter(*PM.STEP_FIELDS))
+    return _field_getters
+
+
+def _fingerprint(pie, prefs):
+    """Everything the shown menus are drawn from: their settings and items, the marking menu look and the
+    Preview In mode. Far quicker to read than building the menus again."""
+    global _look_names
+    PM = _pm()
+    if _look_names is None:
+        _look_names = [p.identifier for p in prefs.bl_rna.properties if p.identifier.startswith("marking_")]
+    parts = [getattr(bpy.context.window_manager.keyops, "keyops_preview_mode", ""), ui_scale()]
+    parts += [_plain_value(getattr(prefs, n, None)) for n in _look_names]
+    pie_get, item_get, step_get = _getters(PM)
+    macro = PM.MACRO
+    for uid in [pie.uid] + [u for u in _chain if u != pie.uid]:
+        p = PM.find_pie(uid)
+        if p is None:
+            parts.append(None)
+            continue
+        parts.append(pie_get(p))
+        for it in p.items:
+            got = item_get(it)
+            parts.append(got)
+            if got[0] == macro:  # "kind" is the first item field
+                parts.append(tuple(map(step_get, it.steps)))
+    return tuple(parts)
+
+
+def _cache_key(st, pie, prefs, rect, bg):
+    if st.drag and not st.drag.get("pan"):
+        return None  # an item being dragged follows the mouse
+    return (pie.as_pointer(), st.layout_key, st.hover, st.hover_zone, prefs.pie_slot, tuple(_chain), _choice, st.k,
+            st.drop is None, (rect[2] - rect[0], rect[3] - rect[1]), tuple(round(c, 4) for c in bg[:3]),
+            st.mouse if pie.menu_type == "PIE" else st.mouse is None)
+
+
+def _scene_bounds(sc, k, cx, cy):
+    """(x, y, w, h) in region pixels of everything the scene draws, with room for shadows and rings."""
+    u, s = unit(), ui_scale()
+    rects = [(e.x, e.y, e.w, e.h) for e in sc.els] + list(sc.boxes)
+    rects += [f for f in [sc.frame, sc.title_rect] + [sub.frame for sub in sc.subs] if f]
+    r = (sc.threshold or 0.0) + 10 * s
+    rects += [(x - r, y - r, 2 * r, 2 * r) for x, y, _a in (sc.centres or [(sc.cx, sc.cy, True)])]
+    m = 2 * u  # shadows, selection rings, a panel's sidebar and tab
+    left = min(x for x, _y, _w, _h in rects) - m
+    bottom = min(y for _x, y, _w, _h in rects) - m
+    right = max(x + w for x, _y, w, _h in rects) + m
+    top = max(y + h for _x, y, _w, h in rects) + m
+    x0, y0 = math.floor(cx + (left - cx) * k), math.floor(cy + (bottom - cy) * k)
+    x1, y1 = math.ceil(cx + (right - cx) * k), math.ceil(cy + (top - cy) * k)
+    return x0, y0, x1 - x0, y1 - y0
+
+
+def _ortho(x, y, w, h):
+    """A projection that maps region pixels x..x+w, y..y+h onto a whole image."""
+    from mathutils import Matrix
+    return Matrix(((2 / w, 0, 0, -(2 * x / w + 1)), (0, 2 / h, 0, -(2 * y / h + 1)), (0, 0, -1, 0), (0, 0, 0, 1)))
+
+
+# Off: drawing into an offscreen image from inside the Preferences' draw callback and showing it in the same
+# frame made the whole preview vanish for a frame now and then while hovering it (seen with the Vulkan backend
+# on Windows; a read of the screen, as the tests do, hides it because it waits for the GPU). The preview is
+# drawn directly instead, every time.
+USE_IMAGE_CACHE = False
+
+
+def _draw_cached(st, sc, prefs, pie, rect, vp, pad, bg, cx, cy):
+    """Draw the scene into an image and show it. False when it can't be (then it's drawn as usual)."""
+    global _viewport
+    if not USE_IMAGE_CACHE:
+        return False
+    key = _cache_key(st, pie, prefs, rect, bg)
+    b = _scene_bounds(sc, st.k, cx, cy) if key is not None else None
+    if b is None or b[2] <= 0 or b[3] <= 0 or b[2] > 8192 or b[3] > 8192:
+        return False
+    ox, oy, w, h = b
+    old = st.cache
+    ofs = old["ofs"] if old is not None and old["size"] == (w, h) else None
+    if ofs is None:
+        if old is not None:
+            old["ofs"].free()
+            st.cache = None
+        try:
+            ofs = gpu.types.GPUOffScreen(w, h)
+        except Exception:  # noqa: BLE001  out of GPU memory: draw it the usual way
+            return False
+    mm = _mm()
+    with ofs.bind():
+        gpu.state.active_framebuffer_get().clear(color=(bg[0], bg[1], bg[2], 1.0))
+        with gpu.matrix.push_pop(), gpu.matrix.push_pop_projection():
+            gpu.matrix.load_identity()
+            gpu.matrix.load_projection_matrix(_ortho(ox, oy, w, h))
+            if st.k < 1.0:
+                gpu.matrix.translate((cx, cy))
+                gpu.matrix.scale((st.k, st.k))
+                gpu.matrix.translate((-cx, -cy))
+            _viewport = mm._viewport = (w, h)
+            try:
+                draw_scene(sc, st, prefs)
+            finally:
+                _viewport = mm._viewport = None
+    st.cache = {"key": key, "sc": sc, "ofs": ofs, "size": (w, h), "at": (ox, oy), "pan0": st.pan, "pan": st.pan,
+                "c0": (cx, cy), "c": (cx, cy)}
+    _blit(rect, vp, pad, ofs, ox, oy, w, h)
+    return True
+
+
+def _blit(rect, vp, pad, ofs, x, y, w, h):
+    """Show the preview's image at x, y, inside the preview area."""
+    x0, y0, x1, y1 = rect
     gpu.state.scissor_test_set(True)
     gpu.state.scissor_set(int(vp[0] + x0), int(vp[1] + y0 - pad), int(x1 - x0), int(y1 - y0 + 2 * pad))
-    gpu.matrix.push()
-    if st.k < 1.0:
-        gpu.matrix.translate((cx, cy))
-        gpu.matrix.scale((st.k, st.k))
-        gpu.matrix.translate((-cx, -cy))
-    draw_scene(sc, st, prefs)
-    gpu.matrix.pop()
+    gpu.state.blend_set('NONE')  # the background is in the image: copied as it is
+    sh = gpu.shader.from_builtin('IMAGE')
+    batch = batch_for_shader(sh, 'TRI_FAN', {"pos": ((x, y), (x + w, y), (x + w, y + h), (x, y + h)),
+                                             "texCoord": ((0, 0), (1, 0), (1, 1), (0, 1))})
+    sh.bind()
+    sh.uniform_sampler("image", ofs.texture_color)
+    batch.draw(sh)
     gpu.state.scissor_test_set(False)
-    gpu.state.blend_set('NONE')
-    # make sure the modal that handles clicks and drags is running for this window
+
+
+def _blit_cached(st, pie, prefs, moved_only, rect, vp, pad, bg):
+    """A redraw that only moved the preview: show the image drawn before, moved. False when it must be drawn."""
+    c = st.cache
+    if c is None or not USE_IMAGE_CACHE:
+        return False
+    key = _cache_key(st, pie, prefs, rect, bg)
+    if not moved_only or key is None or key != c["key"]:
+        return False  # drawn again (into the same image when it's the same size)
+    x0, y0, x1, y1 = rect
+    cx, cy = round((x0 + x1) / 2), round((y0 + y1) / 2)
+    sc = c["sc"]
+    # the scene follows, so clicks keep landing on what's under the mouse: a scroll moves it on screen, a pan
+    # moves it in its own (unscaled) units
+    dx = cx - c["c"][0] + st.pan[0] - c["pan"][0]
+    dy = cy - c["c"][1] + st.pan[1] - c["pan"][1]
+    if dx or dy:
+        sc.offset(dx, dy)
+        c["pan"], c["c"] = st.pan, (cx, cy)
+    st.scene = sc
+    st.kc = (cx, cy)
+    st.last_w = x1 - x0
+    sx = cx - c["c0"][0] + round((st.pan[0] - c["pan0"][0]) * st.k)
+    sy = cy - c["c0"][1] + round((st.pan[1] - c["pan0"][1]) * st.k)
+    w, h = c["size"]
+    _blit(rect, vp, pad, c["ofs"], c["at"][0] + sx, c["at"][1] + sy, w, h)
+    return True
+
+
+def _ensure_modal(st, region):
+    """Make sure the modal that handles clicks and drags is running for this window."""
     wp = st.window_ptr
     if wp and wp not in _running and time.time() - _last_exit.get(wp, 0.0) > 0.3 and not _stop:
         _running.add(wp)  # claimed now, so only one start is scheduled
@@ -2758,8 +3317,46 @@ def _item_under(st, mx, my):
 
 
 def _drop_target(st, mx, my):
+    return _gap_target(st, mx, my, st.drag["src"])
+
+
+def _gap_target(st, mx, my, src):
+    """Where something would go at the mouse: a pie slot (pies), or (kind, element, axis) in other menus.
+    src: the item being moved (-1: none, for the + that adds an item there).
+    With the mouse outside a group that the nearest item is in, it goes before or after that whole group:
+    an item lands in a group only when the mouse is on that group."""
+    tgt = _gap_target_near(st, mx, my, src)
+    if not isinstance(tgt, tuple) or tgt[0] in ("into", "header"):
+        return tgt
+    kind, el, axis = tgt
+    pie = _cur_pie()
+    PM = _pm()
+    if pie is None or not 0 <= el.index < min(SUB_STRIDE, len(pie.items)):
+        return tgt
+    items = list(pie.items)
+    out = []
+    for g in st.scene.els:
+        if g.kind != "group" or g.index == src or g.index >= len(items) or items[g.index].kind != PM.BOX:
+            continue
+        end = PM.group_end(items, g.index)
+        member = g.index < el.index < (len(items) if end is None else end) or (g.index == el.index and el is not g)
+        if member and not g.contains(mx, my):
+            out.append(g)
+    if not out:
+        return tgt
+    g = max(out, key=lambda e: e.w * e.h)  # the outermost group the mouse is outside of
+    if my > g.y + g.h:
+        before = True
+    elif my < g.y:
+        before = False
+    else:
+        before = mx < g.x + g.w / 2
+    return ("before" if before else "after", g, "y")
+
+
+def _gap_target_near(st, mx, my, src):
+    """_gap_target before the group check: the gap at the item nearest the mouse."""
     sc = st.scene
-    src = st.drag["src"]
     if sc.kind in ("BLENDER_PIE", "MARKING"):
         el = sc.hit(mx, my)
         if el is None:  # nearest slot, by direction from the centre
@@ -2773,6 +3370,47 @@ def _drop_target(st, mx, my):
     # menus: the gap before or after the item nearest the mouse in the same column
     cands = [e for e in sc.els if e.kind in ("item", "empty", "sep", "label", "boxhead", "grouptag")
              and e.index != src]
+    PM = _pm()
+    pie = _cur_pie()
+    items = list(pie.items) if pie is not None else []
+    frames = {e.index: e for e in sc.els if e.kind == "group" and e.index < min(SUB_STRIDE, len(items))
+              and items[e.index].kind == PM.BOX}
+
+    def inside(g, e):  # e is an item of group g (up to its End Group)
+        end = PM.group_end(items, g.index)
+        return g.index < e.index < (len(items) if end is None else end)
+
+    # a sidebar panel's header: In Header items sit there, on the right
+    hdr = getattr(sc, "panel_header", None)
+    hdr = hdr if isinstance(hdr, tuple) else None
+    if hdr and hdr[3] > 0 and pie is not None and pie.menu_type == "PANEL" and 0 <= src < len(items):
+        hx, hy, hw, hh = hdr
+        if hx <= mx <= hx + hw and hy <= my <= hy + hh:
+            if items[src].kind in PM.LAYOUT_KINDS:
+                return None  # groups and columns can't go in a header
+            heads = [e for e in cands if e.kind == "item" and hy <= e.y + e.h / 2 <= hy + hh]
+            if heads:
+                best = min(heads, key=lambda e: abs(e.x + e.w / 2 - mx))
+                return ("before" if mx < best.x + best.w / 2 else "after", best, "x")
+            return ("header", El(-1, int(hx), int(hy), int(hw), int(hh), kind="header"), "x")
+    # into a group: an empty one has no item to drop beside, so the mouse anywhere on it puts the item in it
+    over = [g for g in frames.values() if g.index != src and g.contains(mx, my)]
+    if over:
+        g = min(over, key=lambda e: e.w * e.h)  # the innermost
+        if not any(inside(g, e) for e in cands):
+            return ("into", g, "y")
+    # an empty column (after a Next Column) has no item to drop beside: its Next Column marker takes it
+    breaks = sorted(e.index for e in sc.els if e.kind == "marker" and e.index < len(items)
+                    and items[e.index].kind == PM.BREAK)
+    for m in sc.els:
+        if m.kind != "marker" or m.index == src or m.index not in breaks:
+            continue
+        nxt = next((b for b in breaks if b > m.index), len(items))
+        if any(m.index < e.index < nxt for e in cands):
+            continue  # the column has items: drop beside them as usual
+        half = max(m.w, 6 * unit()) / 2
+        if abs(mx - (m.x + m.w / 2)) <= half and my <= m.y + m.h + unit():
+            return ("after", m, "y")
     if not cands:
         return None
     best, bd = None, 1e9
@@ -2785,12 +3423,16 @@ def _drop_target(st, mx, my):
     if best is None:
         return None
     # side by side (a row, split or grid): before or after by the mouse's x; stacked: by its y
-    beside = any(e is not best and abs(e.y - best.y) < 2 and abs(e.h - best.h) < 2 and e.kind == best.kind
+    # (only items of the same menu: a submenu's rows sit right next to the menu that opens it)
+    flat = ("item", "label", "empty")  # a row can mix buttons, labels and empty slots
+    beside = any(e is not best and abs(e.y - best.y) < 2 and abs(e.h - best.h) < 2
+                 and (e.kind == best.kind or (e.kind in flat and best.kind in flat))
+                 and e.index // SUB_STRIDE == best.index // SUB_STRIDE
                  and (abs(e.x + e.w - best.x) < 8 or abs(best.x + best.w - e.x) < 8) for e in cands)
     if beside:
         return ("before" if mx < best.x + best.w / 2 else "after", best, "x")
     # near the left or right end of a stacked item: put it beside that one, on the same row
-    edge = min(best.w * 0.25, 3 * unit())
+    edge = min(best.w * 0.35, 4 * unit())
     if best.kind in ("item", "label") and _pm().items_can_share_row(_cur_pie(), best.index) \
             and _pm().pie_items_kind(_cur_pie(), src) not in ("BOX", "BOX_END", "BREAK"):
         if mx < best.x + edge:
@@ -2798,6 +3440,12 @@ def _drop_target(st, mx, my):
         if mx > best.x + best.w - edge:
             return ("beside_after", best, "x")
     before = my > best.y + best.h / 2
+    if best.kind in ("grouptag", "boxhead") and best.index in frames and not before             and (frames[best.index].contains(mx, my) or best.contains(mx, my)):
+        return ("into", frames[best.index], "y")  # under a group's header: in at its top
+    if not before:  # below a group's frame (its last item is nearest): after the whole group
+        out = [g for g in frames.values() if inside(g, best) and not g.contains(mx, my) and my < g.y]
+        if out:
+            return ("after", max(out, key=lambda e: e.w * e.h), "y")
     return ("before" if before else "after", best, "y")
 
 
@@ -2822,13 +3470,21 @@ def _do_drop(st, src):
                 pos = i if kind in ("before", "beside_before") else i + 1
                 move_item_to_menu(pie, src, dst, pos)
             return
+        if kind == "header":  # into the panel's header: it stays where it is in the list
+            pie.items[src].in_header = True
+            prefs.pie_slot = src
+            PM._changed()
+            return
         items = list(pie.items)
+        to_head = items[el.index].in_header  # dropped beside a header item: in the header too
         moved_row = items[src].same_row
         if src + 1 < len(items) and items[src + 1].same_row and not moved_row:
             items[src + 1].same_row = False  # the item after it starts the row it leaves
         if kind in ("before", "beside_before"):
             pos = el.index
-        elif items[el.index].kind == PM.BOX and el.kind in ("grouptag", "boxhead"):
+        elif kind == "into":  # in a group, as its first item
+            pos = el.index + 1
+        elif items[el.index].kind == PM.BOX and el.kind in ("grouptag", "boxhead", "group"):
             pos = (PM.group_end(items, el.index) or el.index) + 1  # after the whole group
         else:
             pos = el.index + 1
@@ -2838,6 +3494,18 @@ def _do_drop(st, src):
         n = end - src + 1
         if src <= pos <= end + 1:
             return  # dropped on itself
+        if items[src].kind == PM.BOX_END:  # an End Group resizes its group: it never moves above the group's start
+            depth, head = 0, None
+            for j in range(src - 1, -1, -1):
+                if items[j].kind == PM.BOX_END:
+                    depth += 1
+                elif items[j].kind == PM.BOX:
+                    if not depth:
+                        head = j
+                        break
+                    depth -= 1
+            if head is not None and pos <= head:
+                return
         if pos > end:
             for _k in range(n):
                 pie.items.move(src, pos - 1)
@@ -2847,6 +3515,8 @@ def _do_drop(st, src):
                 pie.items.move(src + k, pos + k)
             prefs.pie_slot = pos
         new = pie.items[prefs.pie_slot]
+        if n == 1:
+            new.in_header = to_head and new.kind not in PM.LAYOUT_KINDS
         if kind == "beside_after":  # on the row of the one before it
             new.same_row = True
         elif kind == "beside_before":  # it takes the row's start, the other one sits beside it
@@ -2889,6 +3559,151 @@ def _zone(st, el, mx, my):
             if x <= mx <= x + w and y <= my <= y + h:
                 return "icon"
     return "item"
+
+
+# ---------------------------------------------------------------- keyboard
+
+NAV_KINDS = ("item", "empty", "label", "boxhead", "sep", "group")  # what the arrow keys can land on
+ARROWS = {'UP_ARROW': (0, 1), 'DOWN_ARROW': (0, -1), 'LEFT_ARROW': (-1, 0), 'RIGHT_ARROW': (1, 0)}
+
+
+def _nav_els(st):
+    """The edited menu's items as drawn, one per item (the first drawn shape of each)."""
+    seen, out = set(), []
+    for el in (st.scene.els if st.scene else ()):
+        if el.index >= SUB_STRIDE or el.index in seen or el.kind not in NAV_KINDS:
+            continue
+        seen.add(el.index)
+        out.append(el)
+    return out
+
+
+def _neighbour(st, slot, direction):
+    """The item the arrow key points to from this one: the nearest in that direction, straight lines first."""
+    els = _nav_els(st)
+    if not els:
+        return None
+    cur = next((e for e in els if e.index == slot), None)
+    if cur is None:
+        return min(e.index for e in els)
+    cx, cy = cur.x + cur.w / 2, cur.y + cur.h / 2
+    dx, dy = direction
+    best, best_score = None, None
+    for e in els:
+        if e.index == slot:
+            continue
+        ex, ey = e.x + e.w / 2 - cx, e.y + e.h / 2 - cy
+        along = ex * dx + ey * dy
+        across = abs(ex * dy) + abs(ey * dx)
+        if along <= 1.0:
+            continue
+        score = along + 2.0 * across
+        if best_score is None or score < best_score:
+            best, best_score = e.index, score
+    return best
+
+
+def _step(st, slot, delta):
+    """Tab / Shift+Tab: the next or previous item in the menu's own order, wrapping round."""
+    order = sorted(e.index for e in _nav_els(st))
+    if not order:
+        return None
+    if slot not in order:
+        return order[0]
+    return order[(order.index(slot) + delta) % len(order)]
+
+
+def _move_selected(st, target):
+    """Ctrl + arrow: move the selected item to where the arrow points. Pie directions swap places."""
+    PM = _pm()
+    prefs = _prefs()
+    pie = PM._active_pie(prefs)
+    src = prefs.pie_slot
+    if pie is None or target is None or not (0 <= src < len(pie.items) and 0 <= target < len(pie.items)):
+        return False
+    if pie.menu_type == "PIE" and (src < PM.PIE_SLOTS or target < PM.PIE_SLOTS):
+        a, b = PM._item_to_data(pie.items[src]), PM._item_to_data(pie.items[target])
+        PM._item_from_data(pie.items[src], b)
+        PM._item_from_data(pie.items[target], a)
+    else:
+        pie.items.move(src, target)
+    prefs.pie_slot = target
+    PM._changed()
+    return True
+
+
+def _keys(context, event, st, area, reg, inside):
+    """The editor's keyboard shortcuts while the mouse is over the Custom Menus editor.
+    Returns True when the key was used."""
+    if event.value != 'PRESS':
+        return False
+    t = event.type
+    ctrl, shift, alt = event.ctrl or event.oskey, event.shift, event.alt
+    prefs = _prefs()
+    PM = _pm()
+    pie = PM._active_pie(prefs)
+    if pie is None:
+        return False
+
+    def run(op, *args, **kw):
+        with context.temp_override(window=context.window, area=area, region=reg):
+            op(*args, **kw)
+
+    if t == 'F2' and not (ctrl or shift or alt):
+        # over the preview: the item under the mouse (or the selected one); elsewhere: the menu itself
+        if inside and st.hover is not None and st.hover < SUB_STRIDE:
+            prefs.pie_slot = st.hover
+        PM.KEYOPS_PT_rename.target = "ITEM" if inside and 0 <= prefs.pie_slot < len(pie.items) else "MENU"
+        run(bpy.ops.wm.call_panel, name="KEYOPS_PT_rename", keep_open=False)
+        return True
+    if not inside:
+        return False
+    slot = prefs.pie_slot
+    if t in ARROWS and not (shift or alt):
+        target = _neighbour(st, slot, ARROWS[t])
+        if target is None:
+            return True  # nothing that way: keep the key from scrolling the preferences
+        if ctrl:
+            _move_selected(st, target)
+        else:
+            prefs.pie_slot = target
+            if pie.menu_type == "MENU":
+                close_submenus_after(pie)
+        st.picked = (pie.uid, prefs.pie_slot)
+        return True
+    if t == 'TAB' and not (ctrl or alt):
+        target = _step(st, slot, -1 if shift else 1)
+        if target is not None:
+            prefs.pie_slot = target
+            st.picked = (pie.uid, target)
+        return True
+    if not 0 <= slot < len(pie.items):
+        return False
+    if t in {'RET', 'NUMPAD_ENTER'} and not (ctrl or shift or alt):
+        run(bpy.ops.keyops.pie_slot_search, 'INVOKE_DEFAULT', slot=slot, scope="ALL")
+        return True
+    if t in {'DEL', 'X', 'BACK_SPACE'} and not (ctrl or shift or alt):
+        target = st.hover if st.hover is not None and st.hover < SUB_STRIDE else slot
+        # a pie's extra items (after its 8 directions) can go too; its directions stay (Remove skips them)
+        if st.show_remove or (pie.menu_type == "PIE" and target >= _pm().PIE_SLOTS):
+            run(bpy.ops.keyops.menu_item_remove, slot=target)
+            st.hover = None
+            return True
+    if ctrl and not (shift or alt):
+        if t == 'C':
+            run(bpy.ops.keyops.slot_copy)
+            return True
+        if t == 'V':
+            if PM._item_clipboard is not None:
+                run(bpy.ops.keyops.slot_paste)
+            return True
+        if t == 'D':
+            run(bpy.ops.keyops.slot_duplicate)
+            return True
+    if t == 'D' and shift and not (ctrl or alt):
+        run(bpy.ops.keyops.slot_duplicate)
+        return True
+    return False
 
 
 class KEYOPS_OT_menu_canvas(bpy.types.Operator):
@@ -2955,7 +3770,13 @@ class KEYOPS_OT_menu_canvas(bpy.types.Operator):
         if event.type == 'WINDOW_DEACTIVATE':
             self._end(context)
             return {'FINISHED', 'PASS_THROUGH'}
-        # still on screen somewhere in this window?
+        # still on screen somewhere in this window? A preview whose Preferences area was closed or
+        # switched to another editor draws no more, so its last position no longer counts
+        live = {reg.as_pointer() for area in context.window.screen.areas if area.type == 'PREFERENCES'
+                for reg in area.regions if reg.type == 'WINDOW'}
+        for ptr, c in _canvases.items():
+            if c.window_ptr == self.window_ptr and ptr not in live:
+                c.rect = None
         if not any(c.rect is not None and c.window_ptr == self.window_ptr for c in _canvases.values()):
             self._end(context)
             return {'FINISHED', 'PASS_THROUGH'}
@@ -2996,6 +3817,24 @@ class KEYOPS_OT_menu_canvas(bpy.types.Operator):
             changed = (new != st.hover) or (zone != st.hover_zone) or (st.scene and st.scene.kind in ("BLENDER_PIE", "MARKING") and new is not None)
             if (st.mouse is None) != (mouse is None):
                 changed = True
+            plus = _plus_target(st, mx, my, st.plus) if inside and st.show_remove else None
+            if plus is not None and not (st.plus is not None and plus[1:3] == st.plus[1:3]):
+                # a new gap: the + shows once the mouse has stayed on it a moment (_plus_due), so moving
+                # across the menu never flashes it
+                key = plus[1:3]
+                if st.plus_wait is None or st.plus_wait[0] != key:
+                    st.plus_wait = (key, time.time(), plus)
+                    bpy.app.timers.register(_plus_due, first_interval=PLUS_DELAY)
+                else:
+                    st.plus_wait = (key, st.plus_wait[1], plus)
+                plus = None
+            elif plus is None:
+                st.plus_wait = None
+            if (plus is None) != (st.plus is None) or (plus is not None and plus[1:] != st.plus[1:]):
+                changed = True
+            st.plus = plus
+            if plus is not None:  # the click adds an item: no item lit up under it
+                new, zone = None, ""
             st.hover, st.hover_zone, st.mouse = new, zone, mouse
             if st.scene is not None and st.scene.frame and mouse is not None:
                 fx, fy, fw, fh = st.scene.frame
@@ -3003,9 +3842,12 @@ class KEYOPS_OT_menu_canvas(bpy.types.Operator):
                 on_menu = fx - pad <= mx <= fx + fw + pad and fy - pad <= my <= fy + fh + pad
                 changed = changed or on_menu != st.scene.show_markers
             if changed:
+                st.view_only = True
                 reg.tag_redraw()
                 try:
-                    if new is not None:
+                    if plus is not None:
+                        context.window.cursor_modal_restore()
+                    elif new is not None:
                         context.window.cursor_modal_set('HAND')
                     else:
                         context.window.cursor_modal_restore()
@@ -3013,10 +3855,28 @@ class KEYOPS_OT_menu_canvas(bpy.types.Operator):
                     pass
             return {'PASS_THROUGH'}
 
+        pressed = getattr(st, "plus_press", None)
+        if pressed is not None and event.type == 'LEFTMOUSE' and event.value == 'RELEASE':
+            st.plus_press = None
+            if math.hypot(mx - pressed[3], my - pressed[4]) <= 0.55 * unit():  # released on the + badge
+                _tgt, pos, row, _bx, _by = pressed  # the + on a gap: add an item right there
+                wm = context.window_manager
+                wm.keyops.keyops_insert_at, wm.keyops.keyops_insert_row = pos, row
+                st.plus = None
+                with context.temp_override(window=context.window, area=area, region=reg):
+                    bpy.ops.wm.call_menu(name="KEYOPS_MT_item_insert_at")
+                reg.tag_redraw()
+            return {'RUNNING_MODAL'}
+
+        if _keys(context, event, st, area, reg, inside):
+            _pm()._redraw_all(context)
+            reg.tag_redraw()
+            return {'RUNNING_MODAL'}
         if not inside:
             return {'PASS_THROUGH'}
         if st.can_pan and ((event.type == 'MIDDLEMOUSE' and event.value == 'PRESS') or
-                           (event.type == 'LEFTMOUSE' and event.value == 'PRESS' and _item_under(st, mx, my) is None)):
+                           (event.type == 'LEFTMOUSE' and event.value == 'PRESS' and _item_under(st, mx, my) is None
+                            and st.plus is None)):
             st.drag = {"pan": True, "start": (rmx, rmy), "from": st.pan, "active": True, "src": None}
             try:
                 context.window.cursor_modal_set('SCROLL_XY')
@@ -3032,6 +3892,7 @@ class KEYOPS_OT_menu_canvas(bpy.types.Operator):
                 step = 2.5 * unit() * (1 if event.type == 'WHEELUPMOUSE' else -1)
                 dx, dy = (step, 0.0) if (event.shift or event.ctrl) else (0.0, -step)
             st.pan = (st.pan[0] + dx / k, st.pan[1] + dy / k)
+            st.view_only = True
             reg.tag_redraw()
             return {'RUNNING_MODAL'}
         if event.type == 'HOME' and event.value == 'PRESS':
@@ -3039,6 +3900,17 @@ class KEYOPS_OT_menu_canvas(bpy.types.Operator):
             reg.tag_redraw()
             return {'RUNNING_MODAL'}
         if event.type == 'LEFTMOUSE' and event.value in {'PRESS', 'DOUBLE_CLICK'}:
+            tab = st.scene.side_tab if st.scene is not None else None
+            if inside and tab and tab[0] <= mx <= tab[0] + tab[2] and tab[1] <= my <= tab[1] + tab[3]:
+                with context.temp_override(window=context.window, area=area, region=reg):
+                    bpy.ops.keyops.panel_tab_rename('INVOKE_DEFAULT')  # a sidebar panel's tab: rename it
+                return {'RUNNING_MODAL'}
+            if inside and st.plus is not None and st.show_remove and event.value == 'PRESS' \
+                    and math.hypot(mx - st.plus[3], my - st.plus[4]) <= 0.55 * unit():  # on the + badge itself
+                # only remember it here: the menu opens on release, so the release never lands in the
+                # menu just opened (that closed it at once and picked the entry under the mouse)
+                st.plus_press = st.plus
+                return {'RUNNING_MODAL'}
             el = _item_under(st, mx, my)
             if el is None:
                 return {'PASS_THROUGH'}
@@ -3059,18 +3931,13 @@ class KEYOPS_OT_menu_canvas(bpy.types.Operator):
             if el is None:
                 return {'PASS_THROUGH'}
             slot = el.index
-            if slot >= SUB_STRIDE:  # a submenu shown beside it: never switch menus from the preview
-                return {'RUNNING_MODAL'}
+            if slot >= SUB_STRIDE:  # a menu shown beside it: edit that one, then its item's options
+                if not edit_chain_menu(slot):
+                    return {'RUNNING_MODAL'}
+                _pm()._redraw_all(context)
+                slot = _prefs().pie_slot
             with context.temp_override(window=context.window, area=area, region=reg):
                 bpy.ops.keyops.item_options('INVOKE_DEFAULT', slot=slot)
-            reg.tag_redraw()
-            return {'RUNNING_MODAL'}
-        if event.type in {'DEL', 'X'} and event.value == 'PRESS' and st.hover is not None and st.show_remove \
-                and st.hover < SUB_STRIDE \
-                and not (event.ctrl or event.alt or event.shift):
-            with context.temp_override(window=context.window, area=area, region=reg):
-                bpy.ops.keyops.menu_item_remove(slot=st.hover)
-            st.hover = None
             reg.tag_redraw()
             return {'RUNNING_MODAL'}
         return {'PASS_THROUGH'}
@@ -3082,6 +3949,7 @@ class KEYOPS_OT_menu_canvas(bpy.types.Operator):
                 rx, ry = event.mouse_region_x, event.mouse_region_y
                 k = st.k or 1.0
                 st.pan = (d["from"][0] + (rx - d["start"][0]) / k, d["from"][1] + (ry - d["start"][1]) / k)
+                st.view_only = True
                 reg.tag_redraw()
             elif event.value == 'RELEASE' and event.type in {'LEFTMOUSE', 'MIDDLEMOUSE'}:
                 st.drag = None
@@ -3101,6 +3969,7 @@ class KEYOPS_OT_menu_canvas(bpy.types.Operator):
                         pass
             if d["active"]:
                 st.drop = _drop_target(st, mx, my)
+                st.view_only = True
                 reg.tag_redraw()
             return {'RUNNING_MODAL'}
         if event.type == 'LEFTMOUSE' and event.value == 'RELEASE':
@@ -3131,6 +4000,12 @@ def _redraw_prefs(context):
                 area.tag_redraw()
 
 
+def _redraw_prefs_soon():
+    """A timer: redraw the Preferences once (after the preview's height changed). Never repeats."""
+    _redraw_prefs(bpy.context)
+    return None
+
+
 # ---------------------------------------------------------------- registration
 
 def register():
@@ -3149,6 +4024,8 @@ def register():
 def unregister():
     global _handle, _stop
     _stop = True
+    if bpy.app.timers.is_registered(_redraw_prefs_soon):
+        bpy.app.timers.unregister(_redraw_prefs_soon)
     if _handle is not None:
         try:
             bpy.types.SpacePreferences.draw_handler_remove(_handle, 'WINDOW')

@@ -33,10 +33,9 @@ Navigation and selection that work like Maya.
 | Feature | Key | |
 |---|---|---|
 | Alt Navigation | `Alt` + mouse | Orbit, pan and zoom like Maya. Works in the 3D Viewport, UV, Image and 2D editors. Optional tablet mode. |
-| Double Click Select Island | Double-click | Select an island or edge loop. `Shift` adds, `Ctrl` deselects. Works on meshes, UVs and curves. |
+| Double Click Select Island | Double-click | Select an island, or in edge mode a full edge loop or ring that carries on through poles, triangles and n-gons. `Shift` adds, `Ctrl` deselects. Works on meshes, UVs and curves. |
 | Auto Delete | `Delete` | Delete without the menu, with optional dissolve in edge mode. |
 | Maya Pivot | `D` | Move and rotate the pivot in place. Hold or toggle. |
-| Toggle Retopology | `5` | One key for a full retopology setup (tool, theme, snapping). Press again to go back. |
 
 ### Modeling Tools
 Fast, interactive tools. While a tool runs, its keys are listed in the status bar.
@@ -45,11 +44,16 @@ Fast, interactive tools. While a tool runs, its keys are listed in the status ba
 
 - **Merge Tool** – drag a vertex or edge onto another to merge them.
 - **Fast Loop Cut** (`Alt R`) – hover to preview, click to cut. No slide step. Even, center and edge-flow modes.
-- **Cutter** – draw a box, circle or ngon to boolean-cut (difference, union, intersect, slice) or add new geometry. The boolean is only added on release, so drawing stays fast on heavy meshes.
+- **Cutter** – draw a box, circle or ngon to cut (difference, union, intersect, slice) or add geometry, with bevelled boxes and mirroring. Works in Object Mode and Edit Mode.
 - **Fast Mirror** (`Alt X`) – click a block to mirror on that axis; hold a modifier key to bisect, symmetrize or flip instead.
 - **Fast Bevel / Array / Solidify** – drag and scroll to set up modifiers interactively from the Add Modifier pie.
 - **Booleans** (`Ctrl Numpad - + * /`) – difference, union, intersect and slice on the selection.
-- **Snap to Floor** (`Alt 3`), **Select Similar**, **X-Ray Select**.
+- **Slide Scale** – scale or rotate with every vertex sliding along its edges.
+- **Re-Bevel** – change a bevel that's already in the mesh (segments, width, profile).
+- **Make Edge Trim / Make Face Trim** – trim strips with trim-sheet UVs from edges, or a live trim over selected faces.
+- **Snap to Floor** (`Alt 3`) – drop the selection onto the grid floor as one group, or each object on its own.
+- **Select Similar**, **X-Ray Select**.
+- **Push / Pull**, **Decal Tool** *(experimental)* – CAD-style push / pull on faces; place and slide decals on surfaces and edit their UVs in the viewport.
 
 ### Pie Menus
 
@@ -67,7 +71,10 @@ Fast, interactive tools. While a tool runs, its keys are listed in the status ba
 | Flatten – flatten the selection from the view | `Alt 3` (Edit Mode) |
 | Workspace | `Shift \` *(off by default)* |
 | View Camera | `Space` (via Rebind tab) |
+| Q Menu – tools that fit your selection | `Q` *(off by default)* |
 | Utility / UV Pies | `U` / `Space` · `Q` *(experimental)* |
+
+Every menu can be edited in **Custom Menus**, and you can make your own. Each pie opens as a Blender pie or a Maya-style marking menu.
 
 ### Toolkit Panel
 Everything lives in the **Toolkit** tab of the 3D Viewport sidebar (`N`).
@@ -79,7 +86,8 @@ Everything lives in the **Toolkit** tab of the 3D Viewport sidebar (`N`).
 </p>
 
 - **Object Toolkit** – combine/separate keeping normals and UVs, fast apply modifiers (`Alt C`), freeze scale, parent used objects, duplicate linked modifiers.
-- **Edit Toolkit** – subdivide / un-subdivide cylinder, set flow, offset extrude edge, LoopTools integration.
+- **Edit Toolkit** – change the number of sides on round shapes, subdivide / un-subdivide cylinder, set flow, offset extrude edge, edges to curve, LoopTools integration.
+- **Modifier Toolkit** – fast modifiers, lattices and UV modifiers in one place.
 - **CAD Decimate** – decimate huge scenes without crashing (tested on 330 million triangles).
 - **Auto LOD** – generate LODs in one click with normal transfer and weighted normals.
 - **Polycount List** – live triangle count per object.

@@ -312,14 +312,77 @@ classes = (
 )
 
 
+# ---------------------------------------------------------------------------
+# Scene values saved by Key Ops 0.2
+# ---------------------------------------------------------------------------
+# 0.2 put each setting straight on the Scene (scene.decimation_ratio). 0.3 keeps the same names in
+# scene.keyops. A .blend saved with 0.2 still holds the old values as raw ID properties, so copy each one
+# into scene.keyops the first time the file is opened, then remove the old copy so it is done only once.
+
+def _id_store(owner, create=False):
+    """Where Blender keeps the saved values of Python-defined properties: bl_system_properties_get()
+    from Blender 5.0, the ID properties of the owner itself before that."""
+    system = getattr(owner, "bl_system_properties_get", None)
+    if system is not None:
+        return system(do_create=create)
+    return owner
+
+
+def migrate_scene_values(scene):
+    """Copy 0.2 Scene values into scene.keyops, unless the new property is already set. Returns the count."""
+    old = _id_store(scene)
+    if old is None:
+        return 0
+    names = [n for n in KeyOpsSceneProperties.__annotations__ if n in old.keys()]
+    if not names:
+        return 0
+    new = _id_store(scene.keyops, create=True)
+    copied = 0
+    for name in names:
+        value = old[name]
+        if name not in new.keys():
+            # Raw copy: same storage as Blender's own (enums as their index), and no update callbacks
+            new[name] = value.to_dict() if hasattr(value, "to_dict") else value
+            copied += 1
+        del old[name]
+    return copied
+
+
+def migrate_all_scenes():
+    copied = 0
+    for scene in bpy.data.scenes:
+        try:
+            copied += migrate_scene_values(scene)
+        except (TypeError, KeyError, AttributeError) as e:
+            print(f"Key Ops: could not carry over 0.2 settings of scene {scene.name!r}: {e}")
+    return copied
+
+
+@bpy.app.handlers.persistent
+def _on_load_post(*_args):
+    migrate_all_scenes()
+
+
+def _migrate_open_file():
+    migrate_all_scenes()  # the file open when the add-on is enabled (bpy.data is not ready in register)
+    return None
+
+
 def register_properties():
     for cls in classes:
         bpy.utils.register_class(cls)
     bpy.types.Scene.keyops = PointerProperty(type=KeyOpsSceneProperties)
     bpy.types.WindowManager.keyops = PointerProperty(type=KeyOpsWindowProperties)
+    if _on_load_post not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(_on_load_post)
+    bpy.app.timers.register(_migrate_open_file, first_interval=0.0)
 
 
 def unregister_properties():
+    if _on_load_post in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_on_load_post)
+    if bpy.app.timers.is_registered(_migrate_open_file):
+        bpy.app.timers.unregister(_migrate_open_file)
     if hasattr(bpy.types.WindowManager, "keyops"):
         del bpy.types.WindowManager.keyops
     if hasattr(bpy.types.Scene, "keyops"):

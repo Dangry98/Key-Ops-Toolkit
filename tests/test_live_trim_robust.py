@@ -411,7 +411,7 @@ def make_live(src, mode, **kw):
     activate(src)
     before = set(bpy.data.objects)
     if mode == 'ANGLE':
-        res = bpy.ops.keyops.edge_trim_live(offset=OFFSET, **kw)
+        res = bpy.ops.keyops.edge_trim_live(offset=OFFSET, exact=True, **kw)
     else:
         me = src.data
         flags = [False] * len(me.edges)
@@ -427,7 +427,7 @@ def make_live(src, mode, **kw):
                     me.vertices[i].select = True
         bpy.ops.object.mode_set(mode='EDIT')
         bpy.ops.mesh.select_mode(type='EDGE')
-        res = bpy.ops.keyops.edge_trim_live(offset=OFFSET, by_angle=False, **kw)
+        res = bpy.ops.keyops.edge_trim_live(offset=OFFSET, exact=True, by_angle=False, **kw)
         bpy.ops.object.mode_set(mode='OBJECT')
     new = [o for o in bpy.data.objects if o not in before]
     return res, (new[0] if len(new) == 1 else None)
@@ -478,7 +478,7 @@ def make_static(src, mode, **kw):
     activate(src)
     before = set(bpy.data.objects)
     if mode == 'ANGLE':
-        res = bpy.ops.keyops.edge_trim(offset=OFFSET, **kw)
+        res = bpy.ops.keyops.edge_trim(offset=OFFSET, exact=True, **kw)
     else:
         me = src.data
         flags = [False] * len(me.edges)
@@ -494,7 +494,7 @@ def make_static(src, mode, **kw):
                     me.vertices[i].select = True
         bpy.ops.object.mode_set(mode='EDIT')
         bpy.ops.mesh.select_mode(type='EDGE')
-        res = bpy.ops.keyops.edge_trim(offset=OFFSET, by_angle=False, **kw)
+        res = bpy.ops.keyops.edge_trim(offset=OFFSET, exact=True, by_angle=False, **kw)
         bpy.ops.object.mode_set(mode='OBJECT')
     new = [o for o in bpy.data.objects if o not in before]
     return res, (new[0] if len(new) == 1 else None)

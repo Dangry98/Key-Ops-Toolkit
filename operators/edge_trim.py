@@ -18,13 +18,15 @@ import bmesh
 import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
 
+from ..utils.node_groups import load_before_redo
+
 LIVE_GROUP = "Edge Trim"
 LIVE_MOD = "Edge Trim"
 # The node group's version, "major.minor", stored on it as the "keyops_version" custom property (groups from before
 # versions were stored are 1.0). Raise it in small steps (1.1, 1.2...) with EDGE_TRIM_VERSION in
 # scripts/build_node_groups.py whenever the group changes: files whose trims use an older build are then asked to
 # update them (upgrade_modifier keeps every setting the new group still has).
-LIVE_VERSION = (1, 5)
+LIVE_VERSION = (1, 6)
 
 
 # ---------------------------------------------------------------- versions and updates
@@ -44,7 +46,8 @@ def live_version(group):
 def _shipped_build():
     """The fingerprint of the Edge Trim modifier group this add-on ships (resources/edge_trim_build.txt), or None."""
     import os
-    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "resources", "edge_trim_build.txt")
+    from ..utils.node_groups import RESOURCES
+    path = os.path.join(RESOURCES, "edge_trim_build.txt")
     try:
         with open(path, encoding="utf-8") as f:
             return f.read().strip() or None
@@ -279,10 +282,14 @@ class TrimSettings:
                             description="Move the trim's UVs left and right on the sheet") # type: ignore
     offset_y: FloatProperty(name="Offset Y", default=0.0, soft_min=-1.0, soft_max=1.0,
                             description="Move the trim's UVs up and down on the sheet") # type: ignore
+    exact: BoolProperty(name="Exact", default=False,
+                        description="Run the passes that follow the surface over bends and keep every point above it: "
+                                    "the exact trim, about twice as slow. Off: quicker, but on curved or uneven "
+                                    "surfaces a flange may stand off or clip into the surface a little") # type: ignore
     uv_rotation: BoolProperty(name="Rotate 90°", default=False,
                                description="Turn the UVs (90 degrees for a sheet with vertical strips)") # type: ignore
 
-    SHARED = ("by_angle", "angle", "width", "offset", "mitre", "fit", "tolerance", "connect", "edge_loops", "material", "strips", "strip", "uv_width", "u_mode",
+    SHARED = ("by_angle", "angle", "width", "offset", "mitre", "fit", "tolerance", "connect", "edge_loops", "material", "exact", "strips", "strip", "uv_width", "u_mode",
               "uv_scale", "offset_x", "offset_y", "uv_rotation")
 
     def draw_settings(self, layout, context, preview=False, extra=None):
@@ -299,6 +306,7 @@ class TrimSettings:
         col.prop(self, "width")
         col.prop(self, "offset")
         col.prop_search(self, "material", bpy.data, "materials")
+        col.prop(self, "exact")
         box = layout.box()
         col = box.column()
         col.label(text="Trim Sheet")
@@ -354,7 +362,7 @@ def new_trim(src, group, name, settings, attribute=None, parent=True, collection
                        ("Stick Out Tolerance", s.tolerance), ("Connect Distance", s.connect),
                        ("Extra Edge Loops", s.edge_loops), ("Trim Count", s.strips), ("Trim Index", s.strip), ("UV Width", s.uv_width),
                        ("UV per Metre", s.uv_scale), ("Offset X", s.offset_x), ("Offset Y", s.offset_y),
-                       ("Rotate 90°", s.uv_rotation)):
+                       ("Rotate 90°", s.uv_rotation), ("Exact", s.exact)):
         set_gn_input(mod, key, value)
     set_live_menu(mod, "Length", ("Per Metre", "Fit to Sheet", "Keep Aspect"), LENGTH_MODES[s.u_mode])
     mat = bpy.data.materials.get(s.material) if s.material else None
@@ -459,6 +467,7 @@ class KEYOPS_OT_edge_trim_live(TrimSettings, bpy.types.Operator):
 
     def invoke(self, context, event):
         self.pick_edges(context)
+        load_before_redo(LIVE_GROUP, latest_live_group)
         return self.execute(context)
 
     def draw(self, context):
@@ -523,6 +532,7 @@ class KEYOPS_OT_edge_trim(TrimSettings, bpy.types.Operator):
 
     def invoke(self, context, event):
         self.pick_edges(context)
+        load_before_redo(LIVE_GROUP, latest_live_group)
         return self.execute(context)
 
     def draw(self, context):
@@ -698,7 +708,7 @@ def other_copies():
     found = []
     for name, mod in list(sys.modules.items()):
         if name.endswith(".operators.edge_trim") and name.rsplit(".", 2)[0] != this:
-            found.append((name.rsplit(".", 2)[0], os.path.dirname(os.path.dirname(getattr(mod, "__file__", "") or ""))))
+            found.append((name.rsplit(".", 2)[0], os.path.dirname(os.path.dirname(getattr(getattr(mod, "__spec__", None), "origin", None) or ""))))
     return found
 
 

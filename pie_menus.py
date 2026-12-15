@@ -9,13 +9,15 @@ keymap item in keyconfigs.addon. The user's keymap is never edited.
 import ast
 import json
 import re
+import textwrap
+import sys
 import time
 import uuid
 
 import re
 import bpy
 from .properties import KeyOpsWindowProperties
-from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
+from bpy.props import BoolProperty, BoolVectorProperty, CollectionProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
 from bpy.types import Operator, PropertyGroup
 
 from .utils.pref_utils import get_keyops_prefs, get_icon, icons_directory
@@ -55,21 +57,28 @@ MENU_TYPES = (
     ("STICKY", "Sticky Key", "One action while the key is held, another when it's released", 'keyops:menu_sticky', 5),
     ("MODAL", "Modal Value", "Move the mouse or scroll to change a setting, click to confirm", 'keyops:menu_modal', 6),
     ("MACRO_OP", "Macro Operator", "A shortcut that runs several actions one after another", 'keyops:menu_macro', 7),
+    ("HIDE_UI", "Hide Blender UI", "A key that hides some of Blender's own panels, menus or headers, and shows them "
+                                   "again on the next press", 'HIDE_ON', 8),
 )
+EXPERIMENTAL_TYPES = {"STACK", "STICKY", "MODAL"}  # in New only with Experimental on
 TYPE_ICON = {t[0]: t[3] for t in MENU_TYPES}  # "keyops:<name>" is Key Ops' own icon: draw it with icon_kw()
 _menu_type_items_cache = []
 
 
 def _menu_type_items(_self=None, _context=None):
-    """MENU_TYPES with Key Ops' own icons as icon ids, which enum items need (a callback, so the icons load late)."""
-    if not _menu_type_items_cache:
-        _menu_type_items_cache.extend((t, n, d, enum_icon(i), x) for t, n, d, i, x in MENU_TYPES)
+    """MENU_TYPES with Key Ops' own icons as icon ids, which enum items need (a callback, so the icons load late).
+    Checked on every call: icon ids change when the icons are loaded again (a reload), and a stale id draws as
+    a missing icon. The strings are MENU_TYPES' own, so Blender's references to them stay valid."""
+    items = [(t, n, d, enum_icon(i), x) for t, n, d, i, x in MENU_TYPES]
+    if items != _menu_type_items_cache:
+        _menu_type_items_cache[:] = items
     return _menu_type_items_cache
-ITEM_LIMIT = {"PIE": 24, "STICKY": 2, "MODAL": 1}  # others: up to LIST_LIMIT. Pies: 8 directions + 16 extra items
+ITEM_LIMIT = {"PIE": 48, "STICKY": 2, "MODAL": 1}  # others: up to LIST_LIMIT. Pies: 8 directions + 40 extra items
 LIST_LIMIT = 1024  # popup menus, dialogs and panels: room to rebuild a whole add-on panel
 PIE_SLOTS = 8  # a pie's first 8 items are its directions; the rest are extra items (a list, like Maya's)
-ITEM_MIN = {"PIE": 8, "STICKY": 2, "MODAL": 1, "MACRO_OP": 1}
-RUN_TYPES = {"MACRO_OP"}  # a key that runs its items instead of opening a menu
+ITEM_MIN = {"PIE": 8, "STICKY": 2, "MODAL": 1, "MACRO_OP": 1, "HIDE_UI": 1}
+RUN_TYPES = {"MACRO_OP", "HIDE_UI"}  # a key that runs its items instead of opening a menu
+HIDE_OP = "keyops.toggle_ui_element"  # what each item of a Hide Blender UI key runs
 
 ONLY_MODES = (
     ("ANY", "Any Mode", "Works in every mode of that editor"),
@@ -133,9 +142,7 @@ HOLD_TIME = 0.3  # seconds a key must be held for a Hold menu to open
 O, M, P, N, MACRO, SUB = "OPERATOR", "MENU", "PROPERTY", "NONE", "MACRO", "SUBMENU"
 # How an operator item is called. Popup menus invoke by default (as Blender's own menus
 # do): Blender's popup menus would otherwise execute, which skips invoke, so modal tools never start.
-CALL_MODES = (
-    ("DEFAULT", "As the Menu Does", "Pies and popup menus invoke the operator in the editor under the mouse, "
-                                    "like a key press"),
+CALL_MODES = (  # a saved "DEFAULT" (As the Menu Does, older versions) reads as Invoke, the enum's default
     ("INVOKE_REGION_WIN", "Invoke", "Like a key press in the editor under the mouse: tools that follow the mouse "
                                     "and operators that ask first work"),
     ("INVOKE_DEFAULT", "Invoke (Here)", "Like a key press, where the button is"),
@@ -145,7 +152,6 @@ CALL_MODES = (
 )
 SCRIPT, PANEL_ITEM, LABEL = "SCRIPT", "POPOVER", "LABEL"
 DRAW = "DRAW"  # Python that draws into the layout itself, for what items can't build (lists, templates, loops)
-DRAW_DEFAULT = "# layout, context (C), bpy and D are ready to use\nlayout.label(text=\"Hello\")\n"
 BREAK = "BREAK"  # dialogs and panels: start the next column
 BOX, BOX_END = "BOX", "BOX_END"  # popup menus, dialogs and panels: a framed group of items
 LAYOUT_KINDS = (BREAK, BOX, BOX_END)  # items that shape the layout instead of being buttons
@@ -214,9 +220,8 @@ _ = (N, "", "", "", "")
 
 
 def _orient(label, icon, value):
-    """A preset item that sets the transform orientation."""
-    return (O, label, icon, "wm.context_set_enum",
-            f"data_path='scene.transform_orientation_slots[0].type', value='{value}'")
+    """A preset item that sets the transform orientation (lit, or checked in a marking menu, while it's set)."""
+    return (P, label, icon, "scene.transform_orientation_slots[0].type", value, "", "VALUE")
 
 
 def _pivot(label, icon, value):
@@ -355,14 +360,80 @@ def _q_columns_items():
 def _q_submenu_presets():
     """The one-column Q Menu's submenus: hidden presets, added with the Q Menu."""
     items, _shows = _q_sections()
-    return tuple(dict(id=f"q_{key}", name=f"Q Menu: {title}", editor="Object Mode, Mesh, Curve", key="NONE",
+    return tuple(dict(id=f"q_{key}", name=f"Q Context Menu: {title}", editor="Object Mode, Mesh, Curve", key="NONE",
                       menu_type="MENU", optional=True, sub=True, styles=set(), items=tuple(items[key]))
                  for key, title, _icon in Q_SECTIONS[1:])
 
 
+# ---- building blocks of the Maya marking menu presets
+def _mm(w=_, e=_, s=_, n=_, nw=_, ne=_, sw=_, se=_, extra=()):
+    """A marking menu's items by direction (Maya's radial positions), then the items listed under it."""
+    return (w, e, s, n, nw, ne, sw, se) + tuple(extra)
+
+
+def _macro(label, icon, *steps):
+    """A preset item that runs several operators in turn: steps are (idname, options, interactive)."""
+    return (MACRO, label, icon, "", tuple(steps))
+
+
+def _to(mode):
+    """A macro step: Edit Mode with this select mode (VERT, EDGE, FACE), or back to Object Mode (OBJECT)."""
+    return ("keyops.component_mode", f"mode='{mode}'", False)
+
+
+def _whole_mesh(step):
+    """Macro steps that run one Edit Mode operator on the whole mesh from Object Mode, as Maya's object tools do."""
+    return (("object.mode_set", "mode='EDIT'", False), ("mesh.select_all", "action='SELECT'", False), step,
+            ("object.mode_set", "mode='OBJECT'", False))
+
+
+def _uv_sync(on):
+    """A macro step: UV Sync Selection on (select mesh vertices, edges, faces) or off (select UVs)."""
+    return ("wm.context_set_boolean", f"data_path='tool_settings.use_uv_select_sync', value={on}", False)
+
+
+# Blender 5.0 made island selection a toggle of its own; before, it was one of the UV select modes
+_UV_ISLAND_TOGGLE = "use_uv_select_island" in bpy.types.ToolSettings.bl_rna.properties
+
+
+def _uv_mode(mode):
+    """Macro steps: the UV Editor's select mode (VERTEX, EDGE, FACE, or ISLAND for whole islands)."""
+    if not _UV_ISLAND_TOGGLE:
+        return (("wm.context_set_enum", f"data_path='tool_settings.uv_select_mode', value='{mode}'", False),)
+    island = mode == "ISLAND"
+    return (("wm.context_set_enum", f"data_path='tool_settings.uv_select_mode', value='{'FACE' if island else mode}'",
+             False),
+            ("wm.context_set_boolean", f"data_path='tool_settings.use_uv_select_island', value={island}", False))
+
+
+def _PAINT_SELECT(label, icon="BRUSH_DATA"):
+    return _op(label, icon, "wm.tool_set_by_id", "name='builtin.select_circle'")
+
+
+def _maya_sub(sub_id, name, editor, items):
+    """A Maya menu's submenu: opened by dragging through its item, never on a key of its own."""
+    return dict(id=sub_id, name=name, editor=editor, key="NONE", optional=True, sub=True, styles=set(), items=items)
+
+
+_MERGE_TOOL = ("wm.tool_set_by_id", "name='edit_mesh.merge_tool_workspace_tool'", False)
+_LOOP = (("mesh.select_edge_loop_multi", "", False) if bpy.app.version >= (5, 1, 0)
+         else ("mesh.loop_multi_select", "ring=False", False))
+_RING = (("mesh.select_edge_ring_multi", "", False) if bpy.app.version >= (5, 1, 0)
+         else ("mesh.loop_multi_select", "ring=True", False))
+# Maya's Face Center snap: Blender has it from 4.5 (Face Center), before that the nearest thing is Face
+_SNAP_FACE = ("FACE_MIDPOINT" if "FACE_MIDPOINT" in bpy.types.ToolSettings.bl_rna.properties["snap_elements"].enum_items
+              else "FACE_PROJECT")
+# Which Shift + right-click menu Maya shows: Create with no mesh selected, else the tools for what's selected
+_NO_MESH = "not (sel > 0 and obj and obj.type == 'MESH')"
+_EDGES = "tool.mesh_select_mode[1] and not tool.mesh_select_mode[0] and not tool.mesh_select_mode[2]"
+_FACES = "tool.mesh_select_mode[2] and not tool.mesh_select_mode[0] and not tool.mesh_select_mode[1]"
+_TRANSFORM_LIST = ((P, "Preserve UVs", "", "tool_settings.use_transform_correct_face_attributes", ""),
+                   (P, "Preserve Children", "", "tool_settings.use_transform_skip_children", ""))
+
+
 PRESETS = (
     dict(id="add_objects", name="Add Objects", editor="3D View Generic", key="A", shift=True, alt=True,
-         styles={"BLENDER_PLUS", "INDUSTRY"}, items=(
+         styles={"INDUSTRY", "PRO"}, items=(
              _op("UV Sphere", "SHADING_WIRE", "keyops.add_mesh", "mesh_type='UVSPHERE'"),
              _op("Cube", "MESH_CUBE", "keyops.add_mesh", "mesh_type='CUBE'"),
              # Blender's own cylinder: its Adjust Last Operation panel (vertices, cap fill, align...) shows;
@@ -374,7 +445,7 @@ PRESETS = (
              _op("Quad Sphere", "MESH_UVSPHERE", "keyops.add_mesh", "mesh_type='QUADSPHERE'"),
              _op("Circle", "MESH_CIRCLE", "keyops.add_mesh", "mesh_type='CIRCLE'"))),
     dict(id="add_modifier", name="Add Modifier", editor="3D View Generic", key="Q", shift=True,
-         styles={"BLENDER_PLUS", "INDUSTRY"}, items=(
+         styles={"INDUSTRY", "PRO"}, items=(
              _op("Array", "MOD_ARRAY", "keyops.fast_array"),
              _op("Solidify", "MOD_SOLIDIFY", "keyops.fast_solidify"),
              _op("Bevel", "MOD_BEVEL", "keyops.fast_bevel"),
@@ -384,13 +455,13 @@ PRESETS = (
              _op("Triangulate", "MOD_TRIANGULATE", "keyops.add_modifier", "type='TRIANGULATE'"),
              _op("Shrinkwrap", "MOD_SHRINKWRAP", "keyops.add_modifier", "type='SHRINKWRAP'"))),
     dict(id="flatten", name="Flatten", editor="Mesh, UV Editor", key="THREE", alt=True,
-         styles={"BLENDER_PLUS", "INDUSTRY"}, items=(
+         styles={"INDUSTRY", "PRO"}, items=(
              _op("Left", "TRIA_LEFT", "keyops.flatten", "direction='LEFT'"),
              _op("Right", "TRIA_RIGHT", "keyops.flatten", "direction='RIGHT'"),
              _op("Bottom", "TRIA_DOWN", "keyops.flatten", "direction='BOTTOM'"),
              _op("Top", "TRIA_UP", "keyops.flatten", "direction='TOP'"), _, _, _, _)),
     dict(id="cursor", name="Cursor & Origin", editor="3D View Generic", key="S", shift=True,
-         styles={"INDUSTRY"}, items=(
+         styles={"INDUSTRY", "PRO"}, items=(
              _op("Origin to 3D Cursor", "LAYER_USED", "keyops.origin_to_selection", "type='origin_to_3d_cursor'"),
              _op("Origin to Selection", "LAYER_USED", "keyops.origin_to_selection", "type='origin_to_geometry'"),
              _op("Cursor to Selection", "CURSOR", "view3d.snap_cursor_to_selected"),
@@ -444,110 +515,349 @@ PRESETS = (
     # two or more meshes are selected, then submenus for the modifiers, the active modifier, mesh and
     # object tools. Each item's Show If does the picking. Q Menu (Columns) shows it all side by side. In the list on new installs, switched off,
     # since it takes Blender's Quick Favorites key.
-    dict(id="q_menu", name="Q Menu", editor="Object Mode, Mesh, Curve", key="Q", menu_type="MENU",
+    dict(id="q_menu", name="Q Context Menu", editor="Object Mode, Mesh, Curve", key="Q", menu_type="MENU",
          styles=set(), items=_q_menu_items()),
+    # not offered in Add Preset any more; copies already in a list keep working
     dict(id="q_menu_columns", name="Q Menu (Columns)", editor="Object Mode, Mesh, Curve", key="Q", menu_type="MENU",
-         optional=True, styles=set(), items=_q_columns_items()),
+         optional=True, unlisted=True, styles=set(), items=_q_columns_items()),
     *_q_submenu_presets(),
 ) + (
-    # ---- Marking menus: optional presets (Add Preset only), opened by holding a right mouse button combo.
-    # Hold opens the menu; a quick click still does what Blender does with that click.
-    # Slot order: left, right, bottom, top, top left, top right, bottom left, bottom right.
+    # ---- Maya marking menus: optional presets (Add Preset only), laid out like Maya 2022's own.
+    # Every direction matches Maya's; items Blender has no counterpart for leave their direction empty.
+    # The items under each menu are Maya's list, in Maya's order. A hold opens the menu; a quick tap
+    # still does what Blender does with that key. Several menus share Shift + right-click: each one's
+    # Show When picks the menu Maya would show (nothing selected, an object, vertices, edges or faces).
     dict(id="marking_select", name="Selection Modes", editor="Object Mode, Mesh", key="RIGHTMOUSE", key_event="HOLD",
-         optional=True, styles=set(), items=(
-             _op("Vertex", "VERTEXSEL", "keyops.component_mode", "mode='VERT'"),
-             _op("Face", "FACESEL", "keyops.component_mode", "mode='FACE'"),
-             _op("Object Mode", "OBJECT_DATAMODE", "keyops.component_mode", "mode='OBJECT'"),
-             _op("Edge", "EDGESEL", "keyops.component_mode", "mode='EDGE'"),
-             _,
-             _op("UV Editing", "UV", "keyops.switch_workspace", "workspace_name='UV Editing'"),
-             _,
-             _op("All Modes", "SELECT_SET", "keyops.component_mode", "mode='MULTI'"))),
-    # Shift + right-click in Object Mode: add primitives
-    dict(id="marking_create", name="Add Primitives", editor="Object Mode", key="RIGHTMOUSE", shift=True, key_event="HOLD",
-         optional=True, styles=set(), items=(
-             _op("Sphere", "MESH_UVSPHERE", "mesh.primitive_uv_sphere_add"),
-             _op("Cube", "MESH_CUBE", "mesh.primitive_cube_add"),
-             _op("Plane", "MESH_PLANE", "mesh.primitive_plane_add"),
-             _op("Cylinder", "MESH_CYLINDER", "mesh.primitive_cylinder_add"),
-             _op("Cone", "MESH_CONE", "mesh.primitive_cone_add"),
-             _op("Torus", "MESH_TORUS", "mesh.primitive_torus_add"),
-             _op("Disc", "MESH_CIRCLE", "mesh.primitive_circle_add", "fill_type='NGON'"),
-             _op("Platonic", "MESH_ICOSPHERE", "mesh.primitive_ico_sphere_add"))),
-    # Shift + right-click in Edit Mode: the most used modeling tools, the rest one flick further
-    dict(id="marking_poly_tools", name="Modeling Tools", editor="Mesh", key="RIGHTMOUSE", shift=True, key_event="HOLD",
-         optional=True, styles=set(), items=(
-             _op("Merge Tool", "AUTOMERGE_OFF", "wm.tool_set_by_id", "name='edit_mesh.merge_tool_workspace_tool'"),
-             _op("Knife", "MOD_EDGESPLIT", "mesh.knife_tool"),
-             _op("Bevel", "MOD_BEVEL", "mesh.bevel", "affect='EDGES'"),
-             _op("Extrude", "EXTRUDE_REGION", "view3d.edit_mesh_extrude_move_normal"),
-             _op("Loop Cut", "MOD_SUBSURF", "mesh.loopcut_slide"),
-             _op("Offset Edge Loop", "MOD_OFFSET", "mesh.offset_edge_loops_slide"),
-             _op("Connect", "SNAP_EDGE", "mesh.vert_connect_path"),
-             (SUB, "More Tools", "", "preset:marking_mesh_tools", ""))),
-    dict(id="marking_mesh_tools", name="More Modeling Tools", editor="Mesh", key="NONE", optional=True, styles=set(), items=(
-             _op("Fill Holes", "OUTLINER_OB_SURFACE", "mesh.fill_holes"),
-             _op("Mirror", "MOD_MIRROR", "mesh.symmetrize"),
-             (M, "Cleanup", "BRUSH_DATA", "VIEW3D_MT_edit_mesh_clean", ""),
-             _op("Smooth", "MOD_SMOOTH", "mesh.subdivide", "smoothness=1.0"),
-             _op("Triangulate", "MOD_TRIANGULATE", "mesh.quads_convert_to_tris"),
-             _op("Quadrangulate", "MESH_GRID", "mesh.tris_convert_to_quads"),
-             _op("Separate", "UNLINKED", "mesh.separate", "type='SELECTED'"),
-             (M, "Mapping", "UV", "VIEW3D_MT_uv_map", ""))),
-    # Ctrl + right-click in Edit Mode: convert the selection
+         optional=True, styles=set(), items=_mm(
+             w=_op("Vertex", "", "keyops.component_mode", "mode='VERT'"),
+             e=_op("UV", "", "keyops.switch_workspace", "workspace_name='UV Editing'"),
+             s=_op("Face", "", "keyops.component_mode", "mode='FACE'"),
+             n=_op("Edge", "", "keyops.component_mode", "mode='EDGE'"),
+             ne=_op("Object Mode", "", "keyops.component_mode", "mode='OBJECT'"),
+             se=_op("Multi", "", "keyops.component_mode", "mode='MULTI'"),
+             extra=(
+                 _op("Select All", "", "keyops.select_all_here", "action='SELECT'"),
+                 _op("Deselect", "", "keyops.select_all_here", "action='DESELECT'"),
+                 (O, "Select Hierarchy", "", "object.select_grouped", "type='CHILDREN_RECURSIVE', extend=True",
+                  "mode == 'OBJECT'"),
+                 _op("Invert Selection", "", "keyops.select_all_here", "action='INVERT'"),
+                 _,
+                 _op("Select Similar", "", "keyops.select_similar")))),
+    # Right-click in the UV Editor: Maya's UV Editor selection modes (no list under it, as in Maya)
+    dict(id="marking_select_uv", name="UV Selection Modes", editor="UV Editor", key="RIGHTMOUSE", key_event="HOLD",
+         optional=True, styles=set(), items=_mm(
+             w=_macro("Vertex", "", _uv_sync(True), ("mesh.select_mode", "type='VERT'", False)),
+             e=_macro("UV", "", _uv_sync(False), *_uv_mode("VERTEX")),
+             s=_macro("Face", "", _uv_sync(False), *_uv_mode("FACE")),
+             n=_macro("Edge", "", _uv_sync(False), *_uv_mode("EDGE")),
+             nw=_macro("UV Shell", "", _uv_sync(False), *_uv_mode("ISLAND")))),
+    # Shift + right-click with no mesh selected: create primitives
+    dict(id="marking_create", name="Create Polygons", editor="Object Mode", key="RIGHTMOUSE", shift=True,
+         key_event="HOLD", condition=_NO_MESH, optional=True, styles=set(), items=_mm(
+             w=_op("Cylinder", "MESH_CYLINDER", "mesh.primitive_cylinder_add"),
+             e=_op("Sphere", "MESH_UVSPHERE", "mesh.primitive_uv_sphere_add"),
+             s=_op("Cube", "MESH_CUBE", "mesh.primitive_cube_add"),
+             n=_op("Create Polygon Tool", "MESH_PLANE", "wm.tool_set_by_id", "name='builtin.primitive_plane_add'"),
+             nw=_op("Plane", "MESH_PLANE", "mesh.primitive_plane_add"),
+             ne=_op("Disc", "MESH_CIRCLE", "mesh.primitive_circle_add", "fill_type='NGON'"),
+             sw=_op("Cone", "MESH_CONE", "mesh.primitive_cone_add"),
+             se=_op("Torus", "MESH_TORUS", "mesh.primitive_torus_add"),
+             extra=(
+                 _op("Platonic Solids", "MESH_ICOSPHERE", "mesh.primitive_ico_sphere_add", "subdivisions=1"),
+                 _op("Pyramid", "MESH_CONE", "mesh.primitive_cone_add", "vertices=4"),
+                 _op("Prism", "MESH_CYLINDER", "mesh.primitive_cylinder_add", "vertices=3"),
+                 _op("Pipe", "MESH_CYLINDER", "mesh.primitive_cylinder_add", "end_fill_type='NOTHING'"),
+                 _,
+                 _op("Type", "OUTLINER_OB_FONT", "object.text_add"),
+                 _,
+                 (SUB, "Polygon Display All", "", "preset:marking_sub_display", "")))),
+    # Shift + right-click with a mesh selected in Object Mode: the modeling tools. Tools that need
+    # Edit Mode switch to it first, as Maya does
+    dict(id="marking_poly_tools", name="Modeling Tools", editor="Object Mode", key="RIGHTMOUSE", shift=True,
+         key_event="HOLD", condition=f"not ({_NO_MESH})", optional=True, styles=set(), items=_mm(
+             w=_macro("Multi-Cut", "MOD_EDGESPLIT", _to("EDGE"), ("mesh.knife_tool", "", True)),
+             e=_macro("Append to Polygon Tool", "MESH_DATA", _to("VERT"),
+                      ("wm.tool_set_by_id", "name='builtin.poly_build'", False)),
+             s=_macro("Extrude", "EXTRUDE_REGION", _to("FACE"), ("mesh.select_all", "action='SELECT'", False),
+                      ("view3d.edit_mesh_extrude_move_normal", "", True)),
+             n=_macro("Target Weld Tool", "AUTOMERGE_OFF", _to("VERT"), _MERGE_TOOL),
+             nw=_op("Sculpt Tool", "SCULPTMODE_HLT", "object.mode_set", "mode='SCULPT'"),
+             ne=_macro("Fill Holes", "OUTLINER_OB_SURFACE", *_whole_mesh(("mesh.fill_holes", "sides=0", False))),
+             sw=_macro("Insert Edge Loop Tool", "MOD_SUBSURF", _to("EDGE"), ("mesh.loopcut_slide", "", True)),
+             se=(SUB, "Soften/Harden Edges", "", "preset:marking_sub_soften_object", ""),
+             extra=(
+                 _macro("Offset Edge Loop Tool", "MOD_OFFSET", _to("EDGE"), ("mesh.offset_edge_loops_slide", "", True)),
+                 _macro("Smooth", "MOD_SMOOTH", *_whole_mesh(("mesh.subdivide", "smoothness=1.0", False))),
+                 _op("Subdiv Proxy", "MOD_SUBSURF", "object.subdivision_set", "level=2, relative=False"),
+                 _macro("Crease Tool", "MOD_EDGESPLIT", _to("EDGE"), ("transform.edge_crease", "", True)),
+                 _,
+                 _op("Mirror", "MOD_MIRROR", "keyops.fast_mirror"),
+                 _,
+                 _macro("Triangulate", "MOD_TRIANGULATE", *_whole_mesh(("mesh.quads_convert_to_tris", "", False))),
+                 _macro("Quadrangulate", "MESH_GRID", *_whole_mesh(("mesh.tris_convert_to_quads", "", False))),
+                 _op("Reduce", "MOD_DECIM", "keyops.add_modifier", "type='DECIMATE'"),
+                 _op("Remesh", "MOD_REMESH", "keyops.add_modifier", "type='REMESH'"),
+                 _op("Retopologize", "MOD_REMESH", "object.quadriflow_remesh"),
+                 _,
+                 _macro("Separate", "UNLINKED", *_whole_mesh(("mesh.separate", "type='LOOSE'", False))),
+                 _op("Combine", "AUTOMERGE_ON", "object.join"),
+                 (SUB, "Booleans", "", "preset:marking_sub_booleans", ""),
+                 _,
+                 _op("Cleanup...", "BRUSH_DATA", "keyops.mesh_cleanup"),
+                 _,
+                 (SUB, "Polygon Display", "", "preset:marking_sub_display", "")))),
+    dict(id="marking_vertex_tools", name="Vertex Tools", editor="Mesh", key="RIGHTMOUSE", shift=True, key_event="HOLD",
+         condition=f"not ({_EDGES}) and not ({_FACES})", optional=True, styles=set(), items=_mm(
+             w=_op("Multi-Cut", "", "mesh.knife_tool"),
+             e=_op("Chamfer Vertex", "MOD_BEVEL", "mesh.bevel", "affect='VERTICES'"),
+             s=_op("Extrude Vertex", "EXTRUDE_REGION", "mesh.extrude_vertices_move"),
+             n=(SUB, "Merge Vertices", "", "preset:marking_sub_merge_verts", ""),
+             nw=_PAINT_SELECT("Paint Select Vertices"),
+             ne=_op("Average Vertices", "MOD_SMOOTH", "mesh.vertices_smooth"),
+             sw=_op("Delete Vertex", "X", "mesh.dissolve_verts"),
+             se=(SUB, "Vertex Normals", "", "preset:marking_sub_vertex_normals", ""),
+             extra=(
+                 _op("Crease Tool", "MOD_EDGESPLIT", "transform.vert_crease"),
+                 _op("Connect Components", "SNAP_EDGE", "mesh.vert_connect"),
+                 _op("Detach Components", "MOD_EDGESPLIT", "mesh.rip_move"),
+                 _,
+                 _op("Circularize Vertices", "MESH_CIRCLE", "transform.tosphere", "value=1.0"),
+                 _,
+                 (SUB, "Polygon Display", "", "preset:marking_sub_display", "")))),
+    dict(id="marking_edge_tools", name="Edge Tools", editor="Mesh", key="RIGHTMOUSE", shift=True, key_event="HOLD",
+         condition=_EDGES, optional=True, styles=set(), items=_mm(
+             w=_op("Multi-Cut", "MOD_EDGESPLIT", "mesh.knife_tool"),
+             e=_op("Bevel Edge", "MOD_BEVEL", "mesh.bevel", "affect='EDGES'"),
+             s=_op("Extrude Edge", "EXTRUDE_REGION", "mesh.extrude_edges_move"),
+             n=(SUB, "Merge/Collapse Edges", "", "preset:marking_sub_merge_edges", ""),
+             nw=_PAINT_SELECT("Paint Select Edges"),
+             ne=(SUB, "Flip/Spin Edge", "", "preset:marking_sub_spin", ""),
+             sw=_op("Delete Edge", "X", "mesh.dissolve_edges"),
+             se=(SUB, "Soften/Harden Edges", "", "preset:marking_sub_soften_edges", ""),
+             extra=(
+                 _op("Crease Tool", "MOD_EDGESPLIT", "transform.edge_crease"),
+                 _op("Offset Edge Loop Tool", "MOD_OFFSET", "mesh.offset_edge_loops_slide"),
+                 _op("Insert Edge Loop Tool", "MOD_SUBSURF", "mesh.loopcut_slide"),
+                 _op("Slide Edge Tool", "OPTIONS", "transform.edge_slide"),
+                 _op("Circularize Components", "MESH_CIRCLE", "transform.tosphere", "value=1.0"),
+                 _op("Edit Edge Flow", "MOD_SMOOTH", "mesh.set_mesh_edge_flow"),
+                 _,
+                 _op("Add Divisions To Edge", "MESH_GRID", "mesh.subdivide"),
+                 _op("Bridge", "MOD_BUILD", "mesh.bridge_edge_loops"),
+                 _op("Fill Hole", "OUTLINER_OB_SURFACE", "mesh.fill"),
+                 _,
+                 _op("Detach Components", "MOD_EDGESPLIT", "mesh.edge_split", "type='EDGE'"),
+                 _,
+                 (SUB, "Polygon Display", "", "preset:marking_sub_display", "")))),
+    dict(id="marking_face_tools", name="Face Tools", editor="Mesh", key="RIGHTMOUSE", shift=True, key_event="HOLD",
+         condition=_FACES, optional=True, styles=set(), items=_mm(
+             w=_op("Multi-Cut", "", "mesh.knife_tool"),
+             e=_op("Bevel Face", "MOD_BEVEL", "mesh.bevel", "affect='EDGES'"),
+             s=_op("Extrude Face", "EXTRUDE_REGION", "view3d.edit_mesh_extrude_move_normal"),
+             n=_op("Merge Faces To Center", "", "mesh.merge", "type='CENTER'"),
+             nw=_PAINT_SELECT("Paint Select Faces"),
+             ne=_op("Poke Face", "DECORATE", "mesh.poke"),
+             se=(SUB, "Face Normals", "", "preset:marking_sub_face_normals", ""),
+             extra=(
+                 _op("Smooth Faces", "", "mesh.subdivide", "smoothness=1.0"),
+                 _op("Add Divisions To Faces", "MESH_GRID", "mesh.subdivide"),
+                 _op("Circularize Components", "MESH_CIRCLE", "transform.tosphere", "value=1.0"),
+                 _op("Detach Components", "MOD_EDGESPLIT", "mesh.split"),
+                 _op("Triangulate Faces", "MOD_TRIANGULATE", "mesh.quads_convert_to_tris"),
+                 _op("Quadrangulate Faces", "MESH_GRID", "mesh.tris_convert_to_quads"),
+                 _op("Reduce Faces", "MOD_DECIM", "mesh.decimate", "ratio=0.5"),
+                 _op("Bridge Faces", "", "mesh.bridge_edge_loops"),
+                 _,
+                 _op("Mirror", "MOD_MIRROR", "mesh.symmetrize"),
+                 _op("Extract Faces", "DUPLICATE", "keyops.extract_geometry"),
+                 _op("Duplicate Face", "DUPLICATE", "mesh.duplicate_move"),
+                 _macro("Target Weld Tool", "", _MERGE_TOOL),
+                 _,
+                 (SUB, "Polygon Display", "", "preset:marking_sub_display", "")))),
+    # Ctrl + right-click in Edit Mode: convert the selection. Drag on through Grow, Shrink and the loop and
+    # ring utilities to their own menus, as in Maya
     dict(id="marking_convert", name="Convert Selection", editor="Mesh", key="RIGHTMOUSE", ctrl=True, key_event="HOLD",
-         optional=True, styles=set(), items=(
-             _op("To Vertices", "VERTEXSEL", "mesh.select_mode", "type='VERT', use_expand=True"),
-             _op("To Faces", "FACESEL", "mesh.select_mode", "type='FACE', use_expand=True"),
-             _op("To Shell", "SNAP_VOLUME", "mesh.select_linked"),
-             _op("To Edges", "EDGESEL", "mesh.select_mode", "type='EDGE', use_expand=True"),
-             _op("To Edge Loop", "MESH_CIRCLE",
-                 *(("mesh.select_edge_loop_multi",) if bpy.app.version >= (5, 1, 0) else ("mesh.loop_multi_select", "ring=False"))),
-             _op("To Edge Ring", "MESH_GRID",
-                 *(("mesh.select_edge_ring_multi",) if bpy.app.version >= (5, 1, 0) else ("mesh.loop_multi_select", "ring=True"))),
-             _op("To Inner Region", "SNAP_FACE", "mesh.loop_to_region"),
-             _op("To Edge Perimeter", "MESH_CAPSULE", "mesh.region_to_loop"))),
-    # Maya's tool marking menus: hold W, E or R and click (drag to pick)
+         optional=True, styles=set(), items=_mm(
+             w=_op("To Vertices", "", "mesh.select_mode", "type='VERT', use_expand=True"),
+             e=_op("To UVs", "", "keyops.switch_workspace", "workspace_name='UV Editing'"),
+             s=_op("To Faces", "", "mesh.select_mode", "type='FACE', use_expand=True"),
+             n=_op("To Edges", "", "mesh.select_mode", "type='EDGE', use_expand=True"),
+             nw=(SUB, "Shrink Selection", "", "preset:marking_sub_shrink", ""),
+             ne=(SUB, "Grow Selection", "", "preset:marking_sub_grow", ""),
+             sw=(SUB, "Edge Ring Utilities", "", "preset:marking_sub_ring", ""),
+             se=(SUB, "Edge Loop Utilities", "", "preset:marking_sub_loop", ""),
+             extra=(
+                 _op("To Face Path", "", "mesh.shortest_path_select"),
+                 _op("To Shell", "", "mesh.select_linked"),
+                 _macro("To Shell Border", "", ("mesh.select_linked", "", False),
+                        ("mesh.region_to_loop", "", False)),
+                 _,
+                 _op("Select Border Edges", "", "mesh.select_non_manifold",
+                     "extend=False, use_wire=False, use_boundary=True, use_multi_face=False, "
+                     "use_non_contiguous=False, use_verts=False"),
+                 _,
+                 _op("Selection Boundary", "", "mesh.region_to_loop")))),
+    # Maya's tool marking menus: hold W, E, R or Q and click (drag to pick)
     dict(id="marking_move", name="Move Options", editor="Object Mode, Mesh", key="LEFTMOUSE", key_mod="W",
-         optional=True, styles=set(), items=(
-             _orient("Object", "ORIENTATION_LOCAL", "LOCAL"),
-             _orient("Component", "ORIENTATION_NORMAL", "NORMAL"),
-             _op("Move Tool", "CON_LOCLIKE", "wm.tool_set_by_id", "name='builtin.move'"),
-             _orient("World", "ORIENTATION_GLOBAL", "GLOBAL"),
-             _orient("View", "ORIENTATION_VIEW", "VIEW"),
-             _orient("Gimbal", "ORIENTATION_GIMBAL", "GIMBAL"),
-             _orient("Cursor", "ORIENTATION_CURSOR", "CURSOR"),
-             _orient("Parent", "ORIENTATION_PARENT", "PARENT"))),
+         optional=True, styles=set(), items=_mm(
+             w=_orient("World", "", "GLOBAL"),
+             e=(SUB, "Snap", "", "preset:marking_sub_snap", ""),
+             nw=_orient("Object", "", "LOCAL"),
+             ne=_orient("Component", "", "NORMAL"),
+             sw=(SUB, "Axis", "", "preset:marking_sub_axis", ""),
+             extra=_TRANSFORM_LIST + (_, _op("Move Options", "", "wm.tool_set_by_id", "name='builtin.move'"),))),
     dict(id="marking_rotate", name="Rotate Options", editor="Object Mode, Mesh", key="LEFTMOUSE", key_mod="E",
-         optional=True, styles=set(), items=(
-             _pivot("Individual Origins", "PIVOT_INDIVIDUAL", "INDIVIDUAL_ORIGINS"),
-             _pivot("Active Element", "PIVOT_ACTIVE", "ACTIVE_ELEMENT"),
-             _op("Rotate Tool", "CON_ROTLIKE", "wm.tool_set_by_id", "name='builtin.rotate'"),
-             _pivot("Median Point", "PIVOT_MEDIAN", "MEDIAN_POINT"),
-             _pivot("Bounding Box", "PIVOT_BOUNDBOX", "BOUNDING_BOX_CENTER"),
-             _pivot("3D Cursor", "PIVOT_CURSOR", "CURSOR"),
-             (P, "Snap", "SNAP_ON", "tool_settings.use_snap", ""),
-             (P, "Affect Only Origins", "OBJECT_ORIGIN", "tool_settings.use_transform_data_origin", ""))),
+         optional=True, styles=set(), items=_mm(
+             w=_orient("World", "", "GLOBAL"),
+             e=_orient("Gimbal", "", "GIMBAL"),
+             nw=_orient("Object", "", "LOCAL"),
+             ne=_orient("Component", "", "NORMAL"),
+             sw=_orient("Custom", "", "CURSOR"),
+             se=(P, "Discrete Rotate", "", "tool_settings.use_snap", ""),
+             extra=_TRANSFORM_LIST + (_, _op("Rotate Options", "", "wm.tool_set_by_id", "name='builtin.rotate'"),))),
     dict(id="marking_scale", name="Scale Options", editor="Object Mode, Mesh", key="LEFTMOUSE", key_mod="R",
-         optional=True, styles=set(), items=(
-             (P, "Soft Select", "PROP_ON", "tool_settings.use_proportional_edit", ""),
-             (P, "Connected Only", "PROP_CON", "tool_settings.use_proportional_connected", ""),
-             _op("Scale Tool", "CON_SIZELIKE", "wm.tool_set_by_id", "name='builtin.scale'"),
-             _pivot("Median Point", "PIVOT_MEDIAN", "MEDIAN_POINT"),
-             _pivot("Individual Origins", "PIVOT_INDIVIDUAL", "INDIVIDUAL_ORIGINS"),
-             _pivot("3D Cursor", "PIVOT_CURSOR", "CURSOR"),
-             (P, "Snap", "SNAP_ON", "tool_settings.use_snap", ""),
-             _op("Apply Scale", "CON_SIZELIKE", "object.transform_apply", "location=False, rotation=False, scale=True"))),
+         optional=True, styles=set(), items=_mm(
+             w=_orient("World", "", "GLOBAL"),
+             e=(P, "Snap Scale", "", "tool_settings.use_snap", ""),
+             nw=_orient("Object", "", "LOCAL"),
+             ne=_orient("Component", "", "NORMAL"),
+             sw=(SUB, "Axis", "", "preset:marking_sub_axis", ""),
+             extra=_TRANSFORM_LIST + (_, _op("Scale Options", "", "wm.tool_set_by_id", "name='builtin.scale'"),))),
+    dict(id="marking_select_tool", name="Select Options", editor="Object Mode, Mesh", key="LEFTMOUSE", key_mod="Q",
+         optional=True, styles=set(), items=_mm(
+             w=_PAINT_SELECT("Paint Select", ""),
+             e=_op("Camera-Based Selection", "", "view3d.toggle_xray"),
+             nw=_op("Marquee", "", "wm.tool_set_by_id", "name='builtin.select_box'"),
+             ne=_op("Drag", "", "wm.tool_set_by_id", "name='builtin.select'"),
+             sw=_op("Lasso", "", "wm.tool_set_by_id", "name='builtin.select_lasso'"),
+             se=_op("Clear Selection", "", "keyops.select_all_here", "action='DESELECT'"))),
+    # Maya's hotbox centre: hold Space for the views (a quick tap still plays the animation)
+    dict(id="marking_views", name="Hotbox Views", editor="3D View Generic", key="SPACE", key_event="HOLD",
+         optional=True, styles=set(), items=_mm(
+             w=_op("Top View", "", "view3d.view_axis", "type='TOP'"),
+             e=_op("Side View", "", "view3d.view_axis", "type='RIGHT'"),
+             s=_op("Front View", "", "view3d.view_axis", "type='FRONT'"),
+             n=(P, "Perspective View", "", "space_data.region_3d.view_perspective", "PERSP", "",
+                "VALUE"),
+             nw=_op("Left View", "", "view3d.view_axis", "type='LEFT'"),
+             sw=_op("Back View", "", "view3d.view_axis", "type='BACK'"),
+             se=_op("Bottom View", "", "view3d.view_axis", "type='BOTTOM'"))),
+    # ---- the Maya menus' own submenus: added along with the menu that opens them
+    _maya_sub("marking_sub_soften_object", "Soften/Harden Edges", "Object Mode", _mm(
+        e=_op("Soften/Harden", "MOD_SMOOTH", "object.shade_smooth_by_angle"),
+        ne=_op("Soften Edge", "SHADING_RENDERED", "object.shade_smooth"),
+        se=_op("Harden Edge", "SHADING_SOLID", "object.shade_flat"))),
+    _maya_sub("marking_sub_soften_edges", "Soften/Harden Edges", "Mesh", _mm(
+        e=_op("Soften/Harden", "MOD_SMOOTH", "mesh.set_sharpness_by_angle"),
+        ne=_op("Soften Edge", "SMOOTHCURVE", "mesh.mark_sharp", "clear=True"),
+        se=_op("Harden Edge", "SHARPCURVE", "mesh.mark_sharp"),
+        extra=((P, "Toggle Soft Edge Display", "", "space_data.overlay.show_edge_sharp", ""),))),
+    _maya_sub("marking_sub_booleans", "Booleans", "Object Mode", _mm(extra=(
+        _op("Union", "keyops:union", "object.add_boolean_modifier_operator", "type='UNION'"),
+        _op("Difference", "keyops:difference", "object.add_boolean_modifier_operator", "type='DIFFERENCE'"),
+        _op("Intersection", "keyops:intersect", "object.add_boolean_modifier_operator", "type='INTERSECT'")))),
+    _maya_sub("marking_sub_display", "Polygon Display", "Object Mode, Mesh", _mm(extra=(
+        (P, "Toggle Backface Culling", "", "space_data.shading.show_backface_culling", ""),
+        _,
+        (P, "Toggle Face Normals", "NORMALS_FACE", "space_data.overlay.show_face_normals", ""),
+        (P, "Toggle Vertex Normals", "NORMALS_VERTEX", "space_data.overlay.show_vertex_normals", ""),
+        _,
+        (P, "Toggle Face Centers", "DECORATE", "space_data.overlay.show_face_center", ""),
+        _,
+        (P, "Toggle Soft Edge Display", "", "space_data.overlay.show_edge_sharp", "")))),
+    _maya_sub("marking_sub_merge_verts", "Merge Vertices", "Mesh", _mm(
+        s=_macro("Target Weld Tool", "AUTOMERGE_OFF", _MERGE_TOOL),
+        n=_op("Merge Vertices To Center", "", "mesh.merge", "type='CENTER'"),
+        ne=_op("Merge Vertices", "AUTOMERGE_ON", "mesh.remove_doubles"))),
+    _maya_sub("marking_sub_vertex_normals", "Vertex Normals", "Mesh", _mm(
+        e=_op("Vertex Normal Edit Tool", "NORMALS_VERTEX", "mesh.point_normals"),
+        s=(P, "Toggle Vertex Normal Display", "NORMALS_VERTEX", "space_data.overlay.show_vertex_normals", ""),
+        ne=_op("Average Normals", "NORMALS_VERTEX_FACE", "mesh.average_normals", "average_type='FACE_AREA'"),
+        se=_op("Set Normals to Face", "NORMALS_FACE", "mesh.set_normals_from_faces"))),
+    _maya_sub("marking_sub_merge_edges", "Merge/Collapse Edges", "Mesh", _mm(
+        e=_op("Collapse Edge", "AUTOMERGE_OFF", "mesh.edge_collapse"),
+        s=_macro("Target Weld Tool", "AUTOMERGE_OFF", _MERGE_TOOL),
+        ne=_op("Merge Border Edges", "AUTOMERGE_ON", "mesh.remove_doubles"),
+        extra=(_op("Merge Edges To Center", "AUTOMERGE_OFF", "mesh.merge", "type='CENTER'"),))),
+    _maya_sub("marking_sub_spin", "Flip/Spin Edge", "Mesh", _mm(
+        w=_op("Spin Backward", "LOOP_BACK", "mesh.edge_rotate", "use_ccw=True"),
+        e=_op("Spin Forward", "LOOP_FORWARDS", "mesh.edge_rotate", "use_ccw=False"),
+        n=_op("Flip Triangle Edge", "FILE_REFRESH", "mesh.edge_rotate", "use_ccw=False"))),
+    _maya_sub("marking_sub_face_normals", "Face Normals", "Mesh", _mm(
+        e=_op("Reverse Normals", "NORMALS_FACE", "mesh.flip_normals"),
+        s=(P, "Toggle Face Normal Display", "NORMALS_FACE", "space_data.overlay.show_face_normals", ""),
+        se=_op("Conform Normals", "NORMALS_FACE", "mesh.normals_make_consistent", "inside=False"))),
+    _maya_sub("marking_sub_grow", "Grow Selection", "Mesh", _mm(
+        n=_op("Grow Along Loop", "", "mesh.select_next_item"),
+        ne=_op("Grow", "", "mesh.select_more"))),
+    _maya_sub("marking_sub_shrink", "Shrink Selection", "Mesh", _mm(
+        n=_op("Shrink Selection Along Loop", "", "mesh.select_prev_item"),
+        nw=_op("Shrink", "", "mesh.select_less"))),
+    _maya_sub("marking_sub_loop", "Edge Loop Utilities", "Mesh", _mm(
+        sw=_macro("To Edge Loop and Duplicate", "", _LOOP, ("mesh.duplicate_move", "", True)),
+        se=_macro("To Edge Loop", "", _LOOP),
+        extra=(_macro("To Edge Loop and Delete", "", _LOOP, ("mesh.dissolve_edges", "", False)),))),
+    _maya_sub("marking_sub_ring", "Edge Ring Utilities", "Mesh", _mm(
+        sw=_macro("To Edge Ring", "", _RING),
+        se=_macro("To Edge Ring and Split", "", _RING, ("mesh.subdivide", "number_cuts=1", False)),
+        extra=(_macro("To Edge Ring and Collapse", "", _RING, ("mesh.edge_collapse", "", False)),))),
+    _maya_sub("marking_sub_snap", "Snap", "Object Mode, Mesh", _mm(
+        e=(P, "Discrete Move", "", "tool_settings.use_snap", ""),
+        sw=(P, "Face Center" if _SNAP_FACE == "FACE_MIDPOINT" else "Face", "SNAP_FACE", "tool_settings.snap_elements", _SNAP_FACE, "", "VALUE"),
+        se=(P, "Vertex", "", "tool_settings.snap_elements", "VERTEX", "", "VALUE"))),
+    _maya_sub("marking_sub_axis", "Axis", "Object Mode, Mesh", _mm(
+        w=_orient("Parent", "", "PARENT"),
+        nw=_orient("Normal", "", "NORMAL"),
+        ne=_orient("Along Rotation Axis", "", "GIMBAL"),
+        extra=(_orient("View", "", "VIEW"), _orient("Cursor", "", "CURSOR")))),
 )
 MAYA_PRESETS = {p["id"] for p in PRESETS if p["id"].startswith("marking_")}  # need the Marking style
+MAYA_ALL = "maya_all"  # Add Preset's Add All: every Maya marking menu at once
 PRESET_BY_ID = {p["id"]: p for p in PRESETS}
 # The presets that existed before files recorded which presets they had seen
 FIRST_PRESETS = ("add_objects", "add_modifier", "flatten", "cursor", "workspace", "utility", "uv_space", "uv_islands")
 
 _ICONS = set(bpy.types.UILayout.bl_rna.functions["prop"].parameters["icon"].enum_items.keys())
+HAS_TEXTBOX = "textbox" in bpy.types.UILayout.bl_rna.functions  # multi-line text box (newer Blender)
 _KEY_NAMES = {i.identifier: i.name for i in bpy.types.KeyMapItem.bl_rna.properties["type"].enum_items}
 _KEY_NAMES.update({f"BUTTON{n}MOUSE": f"Mouse {n}" for n in range(4, 8)})
 _MODIFIER_KEYS = {"LEFT_CTRL", "RIGHT_CTRL", "LEFT_SHIFT", "RIGHT_SHIFT", "LEFT_ALT", "RIGHT_ALT", "OSKEY"}
+_MOD_NAMES = ("Ctrl", "Shift", "Alt", "Cmd" if sys.platform == "darwin" else "Win")
+# Events the shortcut button records as a menu key: every keymap key type except modifiers on their own
+# and events that are not a deliberate press (mouse moves, trackpad and NDOF motion, timers, window events).
+_NOT_BINDABLE_PREFIXES = ("TIMER", "NDOF", "EVT_", "XR_", "ACTIONZONE", "TRACKPAD")
+BINDABLE_KEYS = {t for t in _KEY_NAMES
+                 if t not in _MODIFIER_KEYS and not t.startswith(_NOT_BINDABLE_PREFIXES)
+                 and t not in {"NONE", "MOUSEMOVE", "INBETWEEN_MOUSEMOVE", "MOUSEROTATE", "MOUSESMARTZOOM",
+                               "WINDOW_DEACTIVATE", "TEXTINPUT", "KM_TEXTINPUT"}}
+# The Advanced "Key" dropdown: every recordable key, in Blender's own order (keyboard, then mouse, ...)
+_KEY_TYPE_ITEMS = [("NONE", "No Key", "The menu has no shortcut", 0)] + [
+    (i.identifier, _KEY_NAMES.get(i.identifier, i.name), "", n)
+    for n, i in enumerate(bpy.types.KeyMapItem.bl_rna.properties["type"].enum_items, 1)
+    if i.identifier in BINDABLE_KEYS]
+_KEY_TYPE_VALUES = {item[0]: item[3] for item in _KEY_TYPE_ITEMS}
+_KEY_TYPE_IDS = {item[3]: item[0] for item in _KEY_TYPE_ITEMS}
+
+
+def _key_type_get(self):
+    return _KEY_TYPE_VALUES.get(self.key, 0)
+
+
+def _key_type_set(self, value):
+    self.key = _KEY_TYPE_IDS.get(value, "NONE")
+    if self.key != "NONE" and not self.enabled:
+        self.enabled = True  # this also rebuilds the keymap
+    else:
+        sync_keymaps()
+
+
+def _key_mods_get(self):
+    return (self.ctrl, self.shift, self.alt, self.oskey)
+
+
+def _key_mods_set(self, values):
+    self.ctrl, self.shift, self.alt, self.oskey = (bool(v) for v in values)
+    sync_keymaps()
 # Keys offered for "While Holding". Blender only remembers a held key for ordinary keyboard keys:
 # mouse buttons, Ctrl/Shift/Alt (their own checkboxes) and window events never count as held.
 HOLD_KEYS = ({"NONE", "SPACE", "TAB", "LEFT_ARROW", "RIGHT_ARROW", "UP_ARROW", "DOWN_ARROW",
@@ -592,8 +902,10 @@ def _build_catalog():
     seen, out = set(), []
     for preset in PRESETS:
         for kind, label, icon, idname, props, *_show_if in preset["items"]:
-            if kind in (N, SUB, LABEL) or (kind, idname, props) in seen:
+            if kind in (N, SUB, LABEL, MACRO) or (kind, idname, props) in seen:
                 continue
+            if kind == P and preset["id"].startswith("marking_"):
+                continue  # Maya's names for settings (Discrete Rotate): elsewhere a setting keeps Blender's name
             seen.add((kind, idname, props))
             out.append((preset["name"], kind, label, icon, idname, props))
     return out
@@ -644,12 +956,9 @@ ITEM_TYPES = (  # the Type dropdown: what an item is (groups, columns and ends a
     (P, "Setting", "Toggle or change a setting, e.g. scene.tool_settings.use_snap", 'PROPERTIES', 2),
     (SUB, "Key Ops Menu", "Open another of your Key Ops menus", 'MENU_PANEL', 3),
     (PANEL_ITEM, "Panel", "Open one of Blender's panels, e.g. VIEW3D_PT_overlay", 'WINDOW', 4),
-    (SCRIPT, "Python", "Run Python, the same way Blender's Text Editor runs a script", 'SCRIPT', 5),
     (MACRO, "Macro", "Run several operators one after another", 'SEQUENCE', 6),
     (LABEL, "Label", "A heading (popup menus, dialogs and panels)", 'FONT_DATA', 7),
-    (N, "Empty", "Nothing (a separator in popup menus)", 'BLANK1', 8),
-    (DRAW, "Draw Code", "Python that draws into the menu itself, like an add-on's draw(): lists, templates, "
-                        "loops over objects. Popup menus, dialogs and panels", 'CONSOLE', 9),
+    (N, "Empty", "Nothing (a separator in popup menus, a divider line in a marking menu's list)", 'BLANK1', 8),
 )
 _ITEM_TYPE_VALUE = {t[0]: t[4] for t in ITEM_TYPES}
 
@@ -683,13 +992,8 @@ def _item_type_set(self, value):
     if old != MACRO:  # its command was for the old type
         self.idname, self.props = "", ""
     self.kind = new
-    if new == SCRIPT and not self.script:
-        self.script = "import bpy\n"
-        self.label = self.label or "Python"
     if new == LABEL:
         self.label = self.label or "Heading"
-    if new == DRAW and not self.script.strip():
-        self.script = DRAW_DEFAULT
 
 
 class KeyOpsMacroStep(PropertyGroup):
@@ -705,7 +1009,7 @@ VALUE_OWNERS = (
     ("OBJECT", "Object", "A real property of each object, saved in the .blend. Use it as object.keyops_name "
                          "(the active object)", 'OBJECT_DATA', 2),
     ("WINDOW_MANAGER", "Window Manager", "A real property for this session only, not saved. Use it as "
-                                         "window_manager.keyops_name", 'WINDOW', 3),
+                                         "window_manager.keyops.keyops_name", 'WINDOW', 3),
 )
 # where each owner's real property lives, and how an item's setting path reaches it
 _OWNER_TYPES = {"SCENE": ("Scene", "scene"), "OBJECT": ("Object", "object"),
@@ -957,16 +1261,16 @@ def _command_set(self, value):
 
 class KeyOpsPieItem(PropertyGroup):
     kind: EnumProperty(name="Type", items=(
-        (N, "Empty", "Leave this slot empty (a separator in popup menus)"),
+        (N, "Empty", "Leave this slot empty (a separator in popup menus, a divider line in a marking menu's list)"),
         (O, "Operator", "Run an operator, e.g. mesh.primitive_cube_add"),
         (M, "Menu", "Open a menu, e.g. VIEW3D_MT_add"),
         (P, "Toggle", "Toggle a setting, e.g. scene.tool_settings.use_snap"),
         (MACRO, "Macro", "Run several operators one after another"),
         (SUB, "Key Ops Menu", "Open another of your Key Ops menus"),
-        (SCRIPT, "Python", "Run Python, the same way Blender's Text Editor runs a script"),
+        (SCRIPT, "Python (not supported)", "Python code, kept but not run: Key Ops doesn't run Python from menus"),
         (PANEL_ITEM, "Blender Panel", "Open one of Blender's panels, e.g. VIEW3D_PT_overlay"),
         (LABEL, "Label", "A heading (popup menus, dialogs and panels)"),
-        (DRAW, "Draw Code", "Python that draws into the menu itself, like an add-on's draw()"),
+        (DRAW, "Draw Code (not supported)", "Python draw code, kept but not run: Key Ops doesn't run Python from menus"),
         (BREAK, "Next Column", "Popup menus, dialogs and panels: the items after this go in the next column"),
         (BOX, "Group", "Popup menus, dialogs and panels: the items after this go in a box, row, column, split or grid, "
                        "until End Group. Groups can sit inside groups"),
@@ -977,7 +1281,7 @@ class KeyOpsPieItem(PropertyGroup):
                          description="Off: drawn greyed out, like a button that doesn't apply right now. It still works") # type: ignore
     depress: BoolProperty(name="Depress", default=False, update=_changed,
                           description="Draw the button pressed in, like a toggle that's on") # type: ignore
-    call_mode: EnumProperty(name="Run As", items=CALL_MODES, update=_changed,
+    call_mode: EnumProperty(name="Run As", items=CALL_MODES, default="INVOKE_REGION_WIN", update=_changed,
                             description="How the operator is called when the button is clicked") # type: ignore
     height: FloatProperty(name="Scale Y", default=1.0, min=0.2, max=6.0, step=10, precision=2, update=_changed,
                           description="Scale on the Y axis (Blender's scale_y): taller, 1 is normal") # type: ignore
@@ -998,13 +1302,13 @@ class KeyOpsPieItem(PropertyGroup):
                               description="Grid Flow: how many columns. 0: as many as fit") # type: ignore
     closed: BoolProperty(name="Start Closed", default=False, update=_changed,
                          description="Panel: closed until you open it") # type: ignore
-    sep_type: EnumProperty(name="Separator", default="AUTO", update=_changed, items=(
+    sep_type: EnumProperty(name="Empty Draw", default="AUTO", update=_changed, items=(
         ("AUTO", "Auto", "A line in menus, a gap elsewhere"), ("LINE", "Line", "A line"), ("SPACE", "Space", "A gap"),
         ("SPACER", "Spacer", "In a row or header: a gap that pushes everything after it to the far end "
                              "(separator_spacer)")),
-        description="How a separator is drawn (Line and Space need Blender 4.2)") # type: ignore
+        description="How an empty item is drawn: a line or a gap (Line and Space need Blender 4.2)") # type: ignore
     sep_factor: FloatProperty(name="Size", default=1.0, min=0.0, max=10.0, step=10, update=_changed,
-                              description="How much space the separator takes, 1 is normal") # type: ignore
+                              description="How much space the empty item takes, 1 is normal") # type: ignore
     prop_split: BoolProperty(name="Property Split", default=False, update=_changed,
                              description="Settings with their name on the left and the field on the right, like Blender's "
                                          "Properties editor (use_property_split)") # type: ignore
@@ -1039,7 +1343,7 @@ class KeyOpsPieItem(PropertyGroup):
     decorate: BoolProperty(name="Keyframe Button", default=False, update=_changed,
                            description="Show the keyframe dot after the setting, like the Properties editor "
                                        "(use_property_decorate)") # type: ignore
-    script: StringProperty(name="Python", description="Python to run. Use the Text Editor button for longer scripts",
+    script: StringProperty(name="Python", description="Python to run",
                            update=_changed) # type: ignore
     steps: CollectionProperty(type=KeyOpsMacroStep) # type: ignore
     extra: StringProperty(options={'HIDDEN'}) # type: ignore  # fields from newer versions, kept as JSON
@@ -1082,6 +1386,11 @@ class KeyOpsPie(PropertyGroup):
                           items=[(i.identifier, "Nothing" if i.identifier == "NONE" else _KEY_NAMES.get(i.identifier, i.name), "")
                                  for i in bpy.types.KeyMapItem.bl_rna.properties["key_modifier"].enum_items
                                  if i.identifier in HOLD_KEYS]) # type: ignore
+    # Advanced shortcut fields: views of key and ctrl/shift/alt/oskey that rebuild the keymap when changed
+    key_type: EnumProperty(name="Key", items=_KEY_TYPE_ITEMS, get=_key_type_get, set=_key_type_set,
+                           description="The key or mouse button that opens the menu") # type: ignore
+    key_mods: BoolVectorProperty(name="Modifiers", size=4, get=_key_mods_get, set=_key_mods_set,
+                                 description="Keys that must be held down with the menu's key") # type: ignore
     columns: IntProperty(name="Columns", default=2, min=1, max=6, update=_changed) # type: ignore
     tab: StringProperty(name="Tab", default="Toolkit", update=_panels_changed,
                         description="Sidebar panels: the sidebar (N) tab the panel is in. A new name makes a new tab") # type: ignore
@@ -1106,8 +1415,9 @@ class KeyOpsPie(PropertyGroup):
     ctrl: BoolProperty(name="Ctrl", update=_changed) # type: ignore
     shift: BoolProperty(name="Shift", update=_changed) # type: ignore
     alt: BoolProperty(name="Alt", update=_changed) # type: ignore
+    oskey: BoolProperty(name="Cmd", description="The Cmd key on a Mac, the Windows key on Windows", update=_changed) # type: ignore
     condition: StringProperty(
-        name="Show When", update=_changed,
+        name="Poll", update=_changed,
         description="Optional test on settings, e.g. obj and obj.type == 'MESH' or space.shading.type == 'SOLID'. "
                     "Names: C (context), obj, space, scene, tool, mode, mods (modifier types), sel (selected count). "
                     "When it's false, the key does what Blender does") # type: ignore
@@ -1151,13 +1461,31 @@ def key_text(pie, hold=True):
     """The menu's shortcut as text, e.g. "Ctrl W + Left Mouse". hold=False leaves out the held key."""
     if pie.key in ("", "NONE"):
         return "No key"
-    mods = [m for m, on in (("Ctrl", pie.ctrl), ("Shift", pie.shift), ("Alt", pie.alt)) if on]
+    mods = [m for m, on in zip(_MOD_NAMES, (pie.ctrl, pie.shift, pie.alt, pie.oskey)) if on]
     if hold and getattr(pie, "key_mod", "NONE") not in ("NONE", ""):
         mods.append(_KEY_NAMES.get(pie.key_mod, pie.key_mod) + " +")
     return " ".join(mods + [_KEY_NAMES.get(pie.key, pie.key)])
 
 
+def capture_text():
+    """The shortcut button's text while it waits for keys: "Press shortcut..." or, with a key held, "R + ..."."""
+    held = KEYOPS_OT_pie_set_key.held
+    if not held:
+        return "Press shortcut..."
+    mods = [m for m, on in zip(_MOD_NAMES, held[1:]) if on]
+    return " ".join(mods + [_KEY_NAMES.get(held[0], held[0]), "+ ..."])
+
+
 def _fill(pie, preset):
+    """Make the pie this preset. Returns the pie: making its submenus adds menus to the list, which moves the
+    list in memory, so the pie passed in must not be used afterwards."""
+    uid = pie.uid
+    subs = {}  # the submenus first, while nothing of this pie is held
+    for kind, _label, _icon, idname, *_rest in preset["items"]:
+        if kind == SUB and idname.startswith("preset:") and idname not in subs:
+            sub_id = idname[len("preset:"):]
+            subs[idname] = _pie_for_preset(sub_id, owner=uid if PRESET_BY_ID.get(sub_id, {}).get("sub") else "")
+    pie = find_pie(uid)
     pie.name = preset["name"]
     pie.preset = preset["id"]
     pie.editor = preset["editor"]
@@ -1165,6 +1493,7 @@ def _fill(pie, preset):
     pie.ctrl = preset.get("ctrl", False)
     pie.shift = preset.get("shift", False)
     pie.alt = preset.get("alt", False)
+    pie.oskey = preset.get("oskey", False)
     pie.key_event = preset.get("key_event", "PRESS")
     pie.menu_type = preset.get("menu_type", "PIE")
     pie.condition = preset.get("condition", "")
@@ -1175,14 +1504,68 @@ def _fill(pie, preset):
     # and, for settings, how it's drawn (SETTING_STYLES)
     for kind, label, icon, idname, props, *extra in preset["items"]:
         it = pie.items.add()
+        if kind == MACRO:  # props holds the steps: (idname, options, interactive)
+            it.kind, it.label, it.icon = kind, label, icon
+            for step_idname, step_props, interactive in props:
+                st = it.steps.add()
+                st.idname, st.props, st.interactive = step_idname, step_props, interactive
+            it.show_if = extra[0] if extra else ""
+            continue
         if kind == SUB and idname.startswith("preset:"):
-            sub_id = idname[len("preset:"):]
-            idname = _pie_for_preset(sub_id, owner=pie.uid if PRESET_BY_ID.get(sub_id, {}).get("sub") else "")
+            idname = subs[idname]
         it.kind, it.label, it.icon, it.idname, it.props = kind, label, icon, idname, props
         it.show_if = extra[0] if extra else ""
         it.setting_style = extra[1] if len(extra) > 1 else "AUTO"
         if kind == P and it.setting_style in SETTING_SOURCE:
             it.source, it.props = props, ""  # e.g. the option a One Option button sets
+    return pie
+
+
+_PRESET_PIE_FIELDS = (("name", None), ("editor", None), ("key", None), ("ctrl", False), ("shift", False),
+                      ("alt", False), ("oskey", False), ("key_event", "PRESS"), ("menu_type", "PIE"),
+                      ("condition", ""), ("key_mod", "NONE"))
+
+
+def _field_default(data, name):
+    """A property's default value, the way an item that was just added has it."""
+    rna = data.bl_rna.properties[name]
+    if rna.type == 'ENUM' and rna.is_enum_flag:
+        return set(rna.default_flag)
+    return rna.default
+
+
+def differs_from_preset(pie):
+    """True when Reset to Preset would change something: the menu's key, settings or items differ from its preset.
+    (Its own submenus are kept by a reset, so they aren't compared.)"""
+    preset = PRESET_BY_ID.get(pie.preset)
+    if preset is None:
+        return False
+    for name, default in _PRESET_PIE_FIELDS:
+        if getattr(pie, name) != preset.get(name, default):
+            return True
+    if pie.pie_style != preset.get("pie_style", "MARKING" if preset["id"] in MAYA_PRESETS else "BLENDER"):
+        return True
+    if len(pie.items) != len(preset["items"]):
+        return True
+    for it, (kind, label, icon, idname, props, *extra) in zip(pie.items, preset["items"]):
+        want = {"kind": kind, "label": label, "icon": icon, "idname": idname, "props": props,
+                "show_if": extra[0] if extra else "", "setting_style": extra[1] if len(extra) > 1 else "AUTO"}
+        if kind == MACRO:
+            want["idname"], want["props"] = "", ""
+            if [(st.idname, st.props, st.interactive) for st in it.steps] != [tuple(step) for step in props]:
+                return True
+        elif kind == SUB and idname.startswith("preset:"):
+            del want["idname"]  # its own copy of the submenu, by id
+        elif kind == P and want["setting_style"] in SETTING_SOURCE:
+            want["source"], want["props"] = props, ""
+        if kind == MACRO:
+            want["setting_style"] = it.setting_style  # a macro's preset sets no style
+        for name in ITEM_FIELDS:
+            if name == "idname" and "idname" not in want:
+                continue
+            if getattr(it, name) != want.get(name, _field_default(it, name)):
+                return True
+    return False
 
 
 def _pie_for_preset(preset_id, owner=""):
@@ -1192,8 +1575,7 @@ def _pie_for_preset(preset_id, owner=""):
     mine = [p for p in prefs.pies if p.preset == preset_id and (p.owner == owner or not p.owner)]
     found = next((p for p in mine if p.owner == owner), None) or (mine[0] if mine else None)
     if found is None and preset_id in PRESET_BY_ID:
-        found = _new_pie(prefs)
-        _fill(found, PRESET_BY_ID[preset_id])
+        found = _fill(_new_pie(prefs), PRESET_BY_ID[preset_id])
         found["enabled"] = False
     if found is not None and owner and found.uid != owner:
         found.owner = owner
@@ -1260,8 +1642,7 @@ def install_presets(prefs, style):
         for preset in PRESETS:
             if preset.get("optional"):
                 continue  # only from Add Preset
-            pie = _new_pie(prefs)
-            _fill(pie, preset)
+            pie = _fill(_new_pie(prefs), preset)
             pie["enabled"] = style in preset["styles"]  # no update callback while filling
         prefs.pies_installed = True
     finally:
@@ -1272,7 +1653,7 @@ def install_presets(prefs, style):
 
 # ---------------------------------------------------------------- saving to pie_menus.json
 
-PIE_FIELDS = ("uid", "name", "preset", "enabled", "menu_type", "editor", "key", "ctrl", "shift", "alt",
+PIE_FIELDS = ("uid", "name", "preset", "enabled", "menu_type", "editor", "key", "ctrl", "shift", "alt", "oskey",
               "key_event", "only_mode", "columns", "dialog_mode", "stack_reset", "key_mod", "condition", "pie_style", "radius", "threshold",
               "append_to", "append_as", "tags", "tab", "owner", "panel_icon", "panel_hide_header", "panel_closed",
               "panel_order", "panel_parent")
@@ -1367,8 +1748,7 @@ def pies_from_data(prefs, data, merge):
             seen = set(data.get("presets_seen", FIRST_PRESETS)) | {p.preset for p in prefs.pies}
             for preset in PRESETS:
                 if preset["id"] not in seen and not preset.get("optional"):
-                    pie = _new_pie(prefs)
-                    _fill(pie, preset)
+                    pie = _fill(_new_pie(prefs), preset)
                     pie["enabled"] = False
                     changed = True
         prefs.pies_installed = True
@@ -1376,6 +1756,7 @@ def pies_from_data(prefs, data, merge):
     finally:
         _loading = False
     sync_keymaps(save=changed)  # loaded as saved: nothing new to write
+    history_record(prefs)  # the starting point for undo, or an import as one undo step
 
 
 # 0.3 is the first Key Ops that saves menus, in schema 16 (the numbers before it were development builds, whose files
@@ -1392,6 +1773,77 @@ def load_from_disk():
     loaded_from_disk = settings_store.load_section("pie_menus")
     settings_store.load_section("values")
     return loaded_from_disk
+
+
+# ---------------------------------------------------------------- undo / redo for the menu editor
+# Menus live in the add-on preferences, which Blender's own undo doesn't cover. Every edit already ends
+# in a save of pie_menus.json (a moment after the last change), so each save records a snapshot here.
+
+
+HISTORY_LIMIT = 64
+_history = {"undo": [], "redo": [], "current": None}  # snapshots as JSON text: (text, active menu index)
+_restoring = False
+
+
+def _snapshot(prefs):
+    return json.dumps(pies_to_data(prefs), sort_keys=True), prefs.active_pie
+
+
+def history_record(prefs):
+    """Remember the menus as they are now. The first call only sets the starting point."""
+    if _restoring or not hasattr(prefs, "pies"):
+        return
+    snap = _snapshot(prefs)
+    cur = _history["current"]
+    if cur is not None and cur[0] == snap[0]:
+        _history["current"] = snap  # same menus, newer selection
+        return
+    if cur is not None:
+        _history["undo"].append(cur)
+        del _history["undo"][:-HISTORY_LIMIT]
+        _history["redo"].clear()
+    _history["current"] = snap
+
+
+def history_clear():
+    _history["undo"].clear()
+    _history["redo"].clear()
+    _history["current"] = None
+
+
+def _history_flush():
+    """Record a change still waiting for its delayed save, so Ctrl+Z right after an edit undoes it."""
+    from . import settings_store
+    settings_store.flush_now()
+
+
+def history_step(prefs, back):
+    """Go one step back (undo) or forward (redo). Returns False when there is nothing to go to."""
+    global _restoring
+    _history_flush()
+    take, give = ("undo", "redo") if back else ("redo", "undo")
+    if not _history[take] or _history["current"] is None:
+        return False
+    target = _history[take].pop()
+    _history[give].append(_history["current"])
+    _restoring = True
+    try:
+        pies_from_data(prefs, json.loads(target[0]), merge=False)
+        if prefs.pies:
+            prefs.active_pie = max(0, min(target[1], len(prefs.pies) - 1))
+        _inline_close()
+        _history["current"] = _snapshot(prefs)
+    finally:
+        _restoring = False
+    from . import settings_store
+    settings_store.save_soon("pie_menus")  # same as current: the save records nothing new
+    return True
+
+
+def _save_pies(prefs):
+    """pie_menus.json's save function: also the moment an edit becomes one undo step."""
+    history_record(prefs)
+    return pies_to_data(prefs)
 
 
 def find_pie(uid):
@@ -1450,14 +1902,16 @@ def key_conflicts(pie):
         return [], []
     prefs = get_keyops_prefs()
     mine = set(pie_keymap_names(pie))
-    keys = (pie.key, pie.ctrl, pie.shift, pie.alt, pie.key_mod)
+    keys = (pie.key, pie.ctrl, pie.shift, pie.alt, pie.oskey, pie.key_mod)
     value = _pie_value(pie)
     clashes, replaces = [], []
     for other in prefs.pies:
         if other.uid == pie.uid or not other.enabled or other.menu_type == "PANEL":
             continue
-        if (other.key, other.ctrl, other.shift, other.alt, other.key_mod) != keys or not _values_clash(value, _pie_value(other)):
+        if (other.key, other.ctrl, other.shift, other.alt, other.oskey, other.key_mod) != keys or not _values_clash(value, _pie_value(other)):
             continue
+        if pie.condition.strip() and other.condition.strip() and pie.condition.strip() != other.condition.strip():
+            continue  # each opens only when its own Show When test is true (Maya's Shift + right-click menus)
         theirs = set(pie_keymap_names(other))
         if mine & theirs or "Window" in mine | theirs:
             clashes.append(other.name)
@@ -1473,7 +1927,7 @@ def key_conflicts(pie):
             for kmi in km.keymap_items:
                 if not kmi.active or kmi.idname == "wm.keyops_call_pie" or kmi.type != pie.key:
                     continue
-                if not (kmi.any or (bool(kmi.ctrl), bool(kmi.shift), bool(kmi.alt)) == (pie.ctrl, pie.shift, pie.alt)):
+                if not (kmi.any or (bool(kmi.ctrl), bool(kmi.shift), bool(kmi.alt), bool(kmi.oskey)) == (pie.ctrl, pie.shift, pie.alt, pie.oskey)):
                     continue
                 if kmi.key_modifier != pie.key_mod or not _values_clash(value, kmi.value):
                     continue
@@ -1524,7 +1978,8 @@ def sync_appends():
     for pie in getattr(prefs, "pies", None) or ():
         name = pie.append_to.strip()
         cls = getattr(bpy.types, name, None) if name else None
-        if not pie.enabled or cls is None or not hasattr(cls, "append"):
+        # pie menus open from their key only: they aren't added to Blender's own menus, headers or panels
+        if not pie.enabled or pie.menu_type == "PIE" or cls is None or not hasattr(cls, "append"):
             continue
         fn = _append_draw(pie.uid)
         cls.append(fn)
@@ -1549,7 +2004,7 @@ def sync_keymaps(save=True):
         for name in pie_keymap_names(pie):
             km = kc.keymaps.new(name=name, space_type='EMPTY')
             value = 'PRESS' if pie.menu_type in {"STICKY", "MODAL"} or pie.key_event == "HOLD" else pie.key_event
-            kmi = km.keymap_items.new("wm.keyops_call_pie", pie.key, value, ctrl=pie.ctrl, shift=pie.shift, alt=pie.alt,
+            kmi = km.keymap_items.new("wm.keyops_call_pie", pie.key, value, ctrl=pie.ctrl, shift=pie.shift, alt=pie.alt, oskey=pie.oskey,
                                       key_modifier=pie.key_mod)
             kmi.properties.pie = pie.uid
             _pie_keymaps.append((km, kmi))
@@ -1823,78 +2278,6 @@ def draw_panel(panel, layout, context, header=False):
     return True
 
 
-_draw_funcs = {}       # source -> draw function, or the error it gave while loading
-_draw_pending = set()  # sources waiting to be loaded by _load_draw_code
-_draw_code_errors = set()
-
-_DRAW_WRAPPER = """import bpy
-from {package} import pie_menus as _keyops
-
-
-def _keyops_draw(layout, context, C, D, icon, values, draw_panel):
-{body}
-
-
-_keyops.set_draw_func({key!r}, _keyops_draw)
-"""
-
-
-def set_draw_func(src, func):
-    """Called by a loaded Draw Code script (see _DRAW_WRAPPER) to hand over its draw function."""
-    _draw_funcs[src] = func
-
-
-def _load_draw_code():
-    """Load waiting Draw Code: each one is wrapped in a function and run once through Blender's own
-    Text > Run Script (run_script), which hands the function back. Drawing then only calls it."""
-    for src in list(_draw_pending):
-        _draw_pending.discard(src)
-        try:
-            body = ast.unparse(ast.parse(src)) or "pass"  # read only (never run here): syntax errors and tabs
-        except SyntaxError as e:
-            _draw_funcs[src] = e
-            continue
-        body = "\n".join("    " + line for line in body.split("\n"))
-        try:
-            run_script(bpy.context, _DRAW_WRAPPER.format(package=__package__, body=body, key=src), "Draw Code")
-        except (RuntimeError, ReferenceError) as e:
-            _draw_funcs.setdefault(src, e)
-        _draw_funcs.setdefault(src, RuntimeError("it could not be loaded, see the system console"))
-    if len(_draw_funcs) > 256:
-        _draw_funcs.clear()
-    _redraw_all()
-    return None
-
-
-def draw_code(layout, context, item, owner=""):
-    """A Draw Code item: the person's draw function runs on every redraw with the layout to draw into, like
-    an add-on's draw(). It is loaded once through Blender's Run Script (see _load_draw_code). Errors are
-    drawn in place (and printed once), so one bad line never breaks the menu."""
-    src = item.script
-    if not src.strip():
-        return
-    func = _draw_funcs.get(src)
-    if func is None:  # not loaded yet: drawing can't run scripts, so a timer loads it a moment later
-        _draw_pending.add(src)
-        if not bpy.app.timers.is_registered(_load_draw_code):
-            bpy.app.timers.register(_load_draw_code, first_interval=0.0)
-        layout.label(text=f"{item.label or 'Draw Code'}: loading...", icon='TIME')
-        return
-    err = func if isinstance(func, Exception) else None
-    if err is None:
-        try:
-            func(layout, context, context, bpy.data, icon_kw, values_by_name(context),
-                 lambda panel, into=None, header=False: draw_panel(panel, into or layout, context, header))
-        except Exception as e:  # noqa: BLE001  the person's own code
-            err = e
-    if err is not None:
-        msg = f"{type(err).__name__}: {err}"
-        layout.label(text=f"{item.label or 'Draw Code'}: {msg}", icon='ERROR')
-        if (owner, src, msg) not in _draw_code_errors:
-            _draw_code_errors.add((owner, src, msg))
-            print(f"Key Ops: the draw code '{item.label or 'Draw Code'}' failed: {msg}")
-
-
 _inline_drawing = []  # uids of the inline groups drawing right now: a group that contains itself stops there
 
 
@@ -2018,28 +2401,27 @@ def draw_item(layout, context, item, pie_uid="", index=-1, slider=False):
         if target is None:
             layout.separator()
             return
+        if not (mode_ok(context, target) and condition_ok(context, target)):
+            # a submenu for another mode (or whose Show When is false) isn't offered here, drawn in place or not
+            layout.separator()
+            return
         if getattr(item, "sub_style", "OPEN") == "INLINE":
             _draw_inline_group(layout, context, item, target)
             return
-        if _popup_menu_depth and popup_menu_look(item) == "SUBMENU":
-            # inside a popup menu, another popup menu opens as a real submenu on hover, like Blender's own
+        if (_popup_menu_depth or not _pie_depth) and popup_menu_look(item) == "SUBMENU":
+            # inside a popup menu, another popup menu opens as a real submenu on hover, like Blender's own;
+            # in a dialog or panel it's a menu button with an arrow, like the menus in Blender's headers
             layout.context_pointer_set("keyops_submenu", target)
             layout.menu(KEYOPS_MT_pie_submenu.bl_idname, text=item_text(item, item.label or target.name),
-                        **icon_kw(item_icon(item)))
+                        **icon_kw(item_icon(item, TYPE_ICON.get(target.menu_type, 'NONE'))))
             return
-        layout.operator("wm.keyops_call_pie", text=item_text(item, item.label or target.name),
-                        **icon_kw(item_icon(item, TYPE_ICON.get(target.menu_type, 'NONE'))), **_press(item)).pie = target.uid
+        # direct: the button was picked, so the submenu opens whatever its own key settings say
+        op = layout.operator("wm.keyops_call_pie", text=item_text(item, item.label or target.name),
+                             **icon_kw(item_icon(item, TYPE_ICON.get(target.menu_type, 'NONE'))), **_press(item))
+        op.pie, op.direct = target.uid, True
         return
-    if item.kind == DRAW:
-        draw_code(layout, context, item, pie_uid)
-        return
-    if item.kind == SCRIPT:
-        if not item.script.strip():
-            layout.separator()
-            return
-        op = layout.operator("wm.keyops_run_script", text=item_text(item, item.label or "Python"),
-                             **icon_kw(item_icon(item, 'SCRIPT')), **_press(item))
-        op.pie, op.slot = pie_uid, index
+    if item.kind in (SCRIPT, DRAW):  # Python items are kept as data only: Key Ops doesn't run Python from menus
+        layout.separator()
         return
     if item.kind == PANEL_ITEM:
         if not item.idname.strip() or not hasattr(bpy.types, item.idname.strip()):
@@ -2129,9 +2511,19 @@ def slot_name(i):
 
 
 def pie_extras(context, items):
-    """The indices of a pie's extra items (after its 8 directions) shown here."""
-    return [i for i in range(PIE_SLOTS, len(items)) if not _is_empty(items[i]) and item_visible(context, items[i])
-            and not (context.mode != 'OBJECT' and items[i].idname.strip() in _OBJECT_MODE_ONLY)]
+    """The indices of a pie's extra items (after its 8 directions) shown here. Empty items between them are
+    separators (never first, last or two in a row), like the lines in Maya's marking menu lists."""
+    out = []
+    for i in range(PIE_SLOTS, len(items)):
+        if items[i].kind == N and _is_empty(items[i]):
+            if out and items[out[-1]].kind != N:
+                out.append(i)
+        elif (not _is_empty(items[i]) and item_visible(context, items[i])
+              and not (context.mode != 'OBJECT' and items[i].idname.strip() in _OBJECT_MODE_ONLY)):
+            out.append(i)
+    while out and items[out[-1]].kind == N:
+        out.pop()
+    return out
 
 
 def pie_slots(context, items):
@@ -2143,8 +2535,20 @@ def pie_slots(context, items):
     return list(zip(ORDER, shown))
 
 
+_pie_depth = 0  # above 0 while a pie's items draw
+
+
 def draw_pie_items(layout, context, items, pie_uid):
     """The eight slots of a pie, drawn by Blender."""
+    global _pie_depth
+    _pie_depth += 1
+    try:
+        _draw_pie_items(layout, context, items, pie_uid)
+    finally:
+        _pie_depth -= 1
+
+
+def _draw_pie_items(layout, context, items, pie_uid):
     extras = pie_extras(context, items)
 
     def draw_extras(col):
@@ -2168,6 +2572,67 @@ def draw_pie_items(layout, context, items, pie_uid):
 
 
 _stack_state = {}  # menu id -> (next index, time of last press)
+_running = set()  # Macro Operator and Stack menus running right now (a step that opens its own menu stops)
+
+
+class ItemError(ValueError):
+    """An item that can't run as written, with a message that says why and how to fix it."""
+
+
+class SettingPathError(ItemError):
+    """A Setting item's path that can't be used."""
+
+
+_SCREEN_AREA = re.compile(r"""^(?:bpy\.data\.|D\.)screens\[[^\]]+\]\.areas\[\d+\]\.spaces\[\d+\]\.""")
+
+
+def setting_path_problem(path):
+    """What is wrong with how a setting path is written, as a short lesson, or "" when it reads fine.
+    Only the spelling is checked here; whether it exists depends on where the key is pressed."""
+    path = path.strip()
+    if not path:
+        return "No setting picked yet. Type a path like space_data.overlay.show_wireframes"
+    if path.startswith("values:"):
+        return "" if path[len("values:"):].strip() else "Name one of your values after values:, e.g. values:Size"
+    if re.match(r"^bpy\.ops\.\w+\.\w+\s*\(.*\)$", path):
+        return "This is an operator (an action), not a setting. Pick Type: Operator and paste it there"
+    fixed = path
+    lessons = []
+    if re.search(r"(?<![=!<>])=(?!=)", fixed):
+        fixed = re.split(r"(?<![=!<>])=(?!=)", fixed, maxsplit=1)[0].strip()
+        lessons.append("leave out '= value', a Setting takes only the path (each press flips a checkbox)")
+    if fixed.startswith("bpy.ops."):
+        fixed = fixed[len("bpy.ops."):]
+        lessons.append("bpy.ops is only for operators (Type: Operator)")
+    if fixed.endswith(")"):
+        fixed = re.sub(r"\(.*\)$", "", fixed).strip()
+        lessons.append("a setting is a value, so no ( )")
+    if _SCREEN_AREA.match(fixed):
+        fixed = _SCREEN_AREA.sub("space_data.", fixed)
+        lessons.append("screens[..].areas[N] is one fixed editor, space_data is the one under the mouse")
+    if lessons:
+        why = "; ".join(lessons)
+        return f"Try: {fixed}. Why: {why}" if fixed else why[0].upper() + why[1:]
+    if " " in path:
+        return "A path has no spaces. Join the parts with dots, e.g. tool_settings.use_snap"
+    tokens = _PATH_TOKEN.findall(path)
+    if not tokens or "".join(t[0] for t in tokens) != path:
+        return ("Not a setting path. Use names joined by dots, with [0] or [\"Name\"] for a list, "
+                "e.g. object.modifiers[\"Bevel\"].width")
+    if not tokens[-1][1]:
+        return "End the path with the setting's name, not a [ ]: e.g. object.modifiers[\"Bevel\"].width"
+    return ""
+
+
+def _path_missing(walked, name, data, err):
+    """The lesson for a path part that isn't there right now."""
+    where = walked or "context"
+    if data is None:
+        return (f"{where} is empty here (nothing active, or the wrong editor under the mouse), "
+                f"so it has no {name}")
+    if isinstance(err, (KeyError, IndexError)):
+        return f"{where} has no item {name} right now. Check the name or number in [ ]"
+    return f"{where} has no setting called {name!r}. Check the spelling (hover a setting and press Ctrl+Shift+C to copy its path)"
 
 
 def _resolve(context, path):
@@ -2175,18 +2640,28 @@ def _resolve(context, path):
     if path.startswith("values:"):  # one of your own values: values:Size
         v = context.window_manager.keyops.keyops_values.get(path[len("values:"):].strip())
         if v is None:
-            raise KeyError(path)
+            raise SettingPathError(f"There is no value called {path[len('values:'):].strip()!r}. "
+                                   "Add it under your values first")
         return v, v.field
-    if "[" not in path and not path.startswith(("bpy.", "D.", "C.")):  # the common case, kept fast
+    if "[" not in path and "=" not in path and "(" not in path \
+            and not path.startswith(("bpy.", "D.", "C.")):  # the common case, kept fast
         *parts, prop = path.split(".")
         data = context
+        walked = ""
         for part in parts:
-            data = getattr(data, part)
+            try:
+                data = getattr(data, part)
+            except AttributeError as e:
+                raise SettingPathError(_path_missing(walked, part, data, e)) from None
+            walked = f"{walked}.{part}" if walked else part
+        if data is None or not hasattr(data, prop):
+            raise SettingPathError(_path_missing(walked, prop, data, AttributeError()))
         return data, prop
     # bpy.data.materials, D.objects, C.object, scene.transform_orientation_slots[0].type, modifiers["Bevel"].width
+    problem = setting_path_problem(path)
+    if problem:
+        raise SettingPathError(problem)
     tokens = _PATH_TOKEN.findall(path)
-    if not tokens or "".join(t[0] for t in tokens) != path or not tokens[-1][1]:
-        raise ValueError(f"not a setting path: {path}")
     steps = [(t[1], t[2]) for t in tokens]
     data = context
     first = steps[0][0]
@@ -2198,38 +2673,58 @@ def _resolve(context, path):
         data, steps = bpy.data, steps[1:]
     elif first == "C":
         steps = steps[1:]
+    walked = ""
     for name, key in steps[:-1]:
-        if name:
-            data = getattr(data, name)
-        else:
-            data = data[int(key)] if key.lstrip("-").isdigit() else data[key.strip("\"'")]
-    return data, steps[-1][0]
+        try:
+            if name:
+                data = getattr(data, name)
+            else:
+                data = data[int(key)] if key.lstrip("-").isdigit() else data[key.strip("\"'")]
+        except (AttributeError, KeyError, IndexError, TypeError) as e:
+            raise SettingPathError(_path_missing(walked, name or f"[{key}]", data, e)) from None
+        walked += f"[{key}]" if not name else (f".{name}" if walked else name)
+    prop = steps[-1][0]
+    if data is None or not hasattr(data, prop):
+        raise SettingPathError(_path_missing(walked, prop, data, AttributeError()))
+    return data, prop
 
 
 _PATH_TOKEN = re.compile(r"""(\.?([A-Za-z_]\w*)|\[(-?\d+|"[^"]*"|'[^']*')\])""")
 
 
-def run_item(context, pie, index):
-    """Do what an item does, outside of a menu (stack, sticky and modal keys)."""
+def run_item(context, pie, index, undo=True):
+    """Do what an item does, outside of a menu (marking menus, stack, sticky and modal keys).
+
+    Operators called from Python push no undo step unless asked to, so with undo (the default) each item
+    gets its own undo step, like a click in one of Blender's menus. Without one, the next Ctrl+Z restores a
+    state that doesn't match the scene, which breaks undo and can crash Blender."""
     item = pie.items[index]
     if _is_empty(item) or item.kind in (LABEL,) + LAYOUT_KINDS:
         return
     if item.kind == MACRO:
-        bpy.ops.wm.keyops_run_macro(pie=pie.uid, slot=index)
+        bpy.ops.wm.keyops_run_macro('EXEC_DEFAULT', undo, pie=pie.uid, slot=index)
     elif item.kind == SUB:
-        bpy.ops.wm.keyops_call_pie('INVOKE_DEFAULT', pie=item.idname)
-    elif item.kind == SCRIPT:
-        run_script(context, item.script, item.label)
+        bpy.ops.wm.keyops_call_pie('INVOKE_DEFAULT', pie=item.idname, direct=True)
     elif item.kind == PANEL_ITEM:
         bpy.ops.wm.call_panel(name=item.idname.strip())
     elif item.kind == M:
         bpy.ops.wm.call_menu(name=_menu_for_mode(context, item.idname))
     elif item.kind == P:
         data, prop = _resolve(context, item.idname)
-        if isinstance(getattr(data, prop), bool):
-            setattr(data, prop, not getattr(data, prop))
+        value = getattr(data, prop)
+        option = item.source.strip()
+        changed = True
+        if getattr(item, "setting_style", "AUTO") == "VALUE" and option:
+            # One Option: set the choice, or for a pick-several setting (snapping) turn this option on or off
+            setattr(data, prop, value ^ {option} if isinstance(value, set) else option)
+        elif isinstance(value, bool):
+            setattr(data, prop, not value)
+        else:
+            changed = False
+        if changed and undo:
+            bpy.ops.ed.undo_push(message=item.label or prop.replace("_", " ").title())
     else:  # invoked, like a key press, unless the item says Execute
-        _run_step(item.idname, item.props, not getattr(item, "call_mode", "DEFAULT").startswith("EXEC"))
+        _run_step(item.idname, item.props, not getattr(item, "call_mode", "DEFAULT").startswith("EXEC"), undo)
 
 
 _MODE_KEYMAPS = {
@@ -2255,7 +2750,7 @@ def _keymap_chain(context):
     return names
 
 
-def find_blender_key(context, key, ctrl, shift, alt):
+def find_blender_key(context, key, ctrl, shift, alt, oskey=False):
     """The shortcut Blender (or another add-on) would run for this key here, skipping Key Ops menus."""
     kc = context.window_manager.keyconfigs.user
     for name in _keymap_chain(context):
@@ -2267,7 +2762,7 @@ def find_blender_key(context, key, ctrl, shift, alt):
                 continue
             if kmi.value not in {'PRESS', 'CLICK', 'ANY'}:
                 continue
-            if kmi.any or (bool(kmi.ctrl) == ctrl and bool(kmi.shift) == shift and bool(kmi.alt) == alt and not kmi.oskey):
+            if kmi.any or (bool(kmi.ctrl) == ctrl and bool(kmi.shift) == shift and bool(kmi.alt) == alt and bool(kmi.oskey) == oskey):
                 return kmi
     return None
 
@@ -2484,6 +2979,37 @@ class KEYOPS_PT_menu_preview_mode(bpy.types.Panel):
         note.label(text="are hidden from the preview")
 
 
+class KEYOPS_PT_rename(bpy.types.Panel):
+    """F2 in the Custom Menus editor: rename the selected item (over the preview) or the menu."""
+    bl_label = "Rename"
+    bl_space_type = 'TOPBAR'
+    bl_region_type = 'HEADER'
+    bl_options = {'INSTANCED'}
+    bl_ui_units_x = 14
+    target = "ITEM"  # "ITEM" or "MENU", set right before the popup opens
+
+    def draw(self, context):
+        prefs = get_keyops_prefs()
+        pie = _active_pie(prefs)
+        layout = self.layout
+        if pie is None:
+            layout.label(text="No menu")
+            return
+        if KEYOPS_PT_rename.target == "MENU":
+            layout.label(text="Menu Name")
+            row = layout.row()
+            row.activate_init = True  # typing starts at once, Enter confirms and closes
+            row.prop(pie, "name", text="")
+            return
+        if not 0 <= prefs.pie_slot < len(pie.items):
+            layout.label(text="No item selected")
+            return
+        layout.label(text="Item Label")
+        row = layout.row()
+        row.activate_init = True
+        row.prop(pie.items[prefs.pie_slot], "label", text="")
+
+
 def item_visible(context, item, owner=""):
     """An item's Show If test (empty: always shown)."""
     return _tested(context, f"{owner}:{item.label}", getattr(item, "show_if", ""), item.label or item.idname)
@@ -2514,9 +3040,9 @@ def open_held_menu(uid):
     bpy.ops.wm.keyops_call_pie('INVOKE_DEFAULT', pie=uid, direct=True)
 
 
-def run_tapped_key(context, key, ctrl, shift, alt):
+def run_tapped_key(context, key, ctrl, shift, alt, oskey=False):
     """A Hold key was only tapped: do what the key normally does."""
-    kmi = find_blender_key(context, key, ctrl, shift, alt)
+    kmi = find_blender_key(context, key, ctrl, shift, alt, oskey)
     if kmi is not None:
         try:
             run_keymap_item(kmi)
@@ -2549,7 +3075,7 @@ class WM_OT_keyops_call_pie(Operator):
         # A quick tap without moving does what the key normally does instead (see the marking menu).
         if pie.key_event == "HOLD" and not self.direct and not marking \
                 and pie.menu_type not in {"STICKY", "MODAL", "PANEL"} and event.type == pie.key:
-            self._hold = (event.type, event.ctrl, event.shift, event.alt, time.time())
+            self._hold = (event.type, event.ctrl, event.shift, event.alt, event.oskey, time.time())
             self._timer = context.window_manager.event_timer_add(0.02, window=context.window)
             context.window_manager.modal_handler_add(self)
             return {'RUNNING_MODAL'}
@@ -2583,14 +3109,21 @@ class WM_OT_keyops_call_pie(Operator):
             return self._run_all(pie)
 
         if kind == "STICKY":
+            if not items or _is_empty(items[0]):
+                self.report({'WARNING'}, f"{pie.name}: pick what it does while the key is held")
+                return {'CANCELLED'}
             self._key = event.type
             self._restore = None
             first = items[0]
-            if first.kind == P and first.idname.strip():
-                data, prop = _resolve(context, first.idname)
-                if isinstance(getattr(data, prop), bool):
-                    self._restore = (data, prop, getattr(data, prop))  # changed only while held
-            run_item(context, pie, 0)
+            try:
+                if first.kind == P and first.idname.strip():
+                    data, prop = _resolve(context, first.idname)
+                    if isinstance(getattr(data, prop), bool):
+                        self._restore = (data, prop, getattr(data, prop))  # changed only while held
+                run_item(context, pie, 0, undo=self._restore is None)  # a setting held on is put back: no undo step
+            except Exception as e:  # noqa: BLE001  a one-line lesson instead of a traceback
+                self._report_item(pie, 0, e)
+                return {'CANCELLED'}
             context.window_manager.modal_handler_add(self)
             return {'RUNNING_MODAL'}
 
@@ -2599,7 +3132,11 @@ class WM_OT_keyops_call_pie(Operator):
             if item is None or item.kind != P or not item.idname.strip():
                 self.report({'WARNING'}, f"{pie.name}: pick a setting to change")
                 return {'CANCELLED'}
-            self._data, self._prop = _resolve(context, item.idname)
+            try:
+                self._data, self._prop = _resolve(context, item.idname)
+            except SettingPathError as e:
+                self._report_item(pie, 0, e)
+                return {'CANCELLED'}
             self._start = getattr(self._data, self._prop)
             if not isinstance(self._start, (int, float)) or isinstance(self._start, bool):
                 self.report({'WARNING'}, f"{pie.name}: the setting must be a number")
@@ -2635,8 +3172,8 @@ class WM_OT_keyops_call_pie(Operator):
         layout = self.layout
         if pie.menu_type == "MENU" or pie.menu_type == "DIALOG" and pie.dialog_mode == "POPUP":
             layout.label(text=pie.name)
-        if pie.menu_type == "MENU":
-            draw_columns(layout, context, list(pie.items), pie.uid)
+        if pie.menu_type == "MENU":  # tools invoke and submenus open on hover, as in a real popup menu
+            draw_popup_menu(layout, context, list(pie.items), pie.uid)
             return
         draw_grid(layout, context, pie)
 
@@ -2655,6 +3192,29 @@ class WM_OT_keyops_call_pie(Operator):
 
     def _run_all(self, pie):
         """Macro Operator: run every item in order, stopping at the first that fails."""
+        if pie.uid in _running:  # a step opens this menu again: stop instead of looping forever
+            self.report({'WARNING'}, f"{pie.name} runs itself: remove the step that opens it")
+            return {'CANCELLED'}
+        _running.add(pie.uid)
+        try:
+            return self._run_steps(pie)
+        finally:
+            _running.discard(pie.uid)
+
+    def _run_steps(self, pie):
+        if pie.menu_type == "HIDE_UI":
+            return self._toggle_hidden(pie)
+        filled = [it for it in pie.items if not _is_empty(it)]
+        if filled and all(it.kind == O for it in filled):  # one Blender macro: one panel to adjust them all
+            try:
+                result = run_blender_macro(pie.name, [(it.idname, it.props,
+                                                       not getattr(it, "call_mode", "DEFAULT").startswith("EXEC"))
+                                                      for it in filled])
+            except Exception as e:  # noqa: BLE001
+                self.report({'WARNING'}, f"{pie.name}: {str(e).splitlines()[0]}")
+                return {'CANCELLED'}
+            if result is not None:
+                return result
         context = bpy.context  # fresh after each step: an earlier step may change the mode
         ran = 0
         for i, item in enumerate(pie.items):
@@ -2672,7 +3232,48 @@ class WM_OT_keyops_call_pie(Operator):
             return {'CANCELLED'}
         return {'FINISHED'}
 
+    def _report_item(self, pie, index, err):
+        """Say which item failed and why, in one line, the way Blender reports its own errors."""
+        item = pie.items[index]
+        role = LIST_LABELS.get(pie.menu_type, lambda i: "")(index)
+        name = role or item.label or f"item {index + 1}"
+        text = str(err).splitlines()[0] if str(err) else type(err).__name__
+        if not isinstance(err, ItemError):
+            text = f"{type(err).__name__}: {text}"
+        self.report({'ERROR'}, f"{pie.name}, {name}: {text}")
+
+    def _toggle_hidden(self, pie):
+        """Hide Blender UI: hide every element it lists, or show them all again when any is hidden."""
+        from .ui import hide_ui
+        names = []
+        for it in pie.items:
+            if it.idname.strip() == HIDE_OP:
+                try:
+                    names.append(str(_parse_props(it.props).get("element", "")))
+                except (SyntaxError, ValueError):
+                    pass
+        names = [n for n in names if n and hide_ui._cls(n) is not None]
+        if not names:
+            self.report({'WARNING'}, f"{pie.name}: pick what it hides first")
+            return {'CANCELLED'}
+        showing = any(hide_ui.is_hidden(n) for n in names)
+        for n in names:
+            (hide_ui.show if showing else hide_ui.hide)(n)
+        hide_ui._save()
+        self.report({'INFO'}, f"{pie.name}: {'shown' if showing else 'hidden'}")
+        return {'FINISHED'}
+
     def _run_stack(self, context, pie):
+        if pie.uid in _running:
+            self.report({'WARNING'}, f"{pie.name} runs itself: remove the step that opens it")
+            return {'CANCELLED'}
+        _running.add(pie.uid)
+        try:
+            return self._stack_step(context, pie)
+        finally:
+            _running.discard(pie.uid)
+
+    def _stack_step(self, context, pie):
         uid, items = pie.uid, list(pie.items)
         now = time.time()
         idx, last = _stack_state.get(uid, (0, 0.0))
@@ -2683,7 +3284,11 @@ class WM_OT_keyops_call_pie(Operator):
             return {'CANCELLED'}
         target = filled[idx % len(filled)]
         _stack_state[uid] = ((idx + 1) % len(filled), now)
-        run_item(context, pie, target)
+        try:
+            run_item(context, pie, target)
+        except Exception as e:  # noqa: BLE001  a one-line lesson instead of a traceback
+            self._report_item(pie, target, e)
+            return {'CANCELLED'}
         self.report({'INFO'}, f"{pie.name}: {items[target].label or items[target].idname}")
         return {'FINISHED'}
 
@@ -2720,7 +3325,7 @@ class WM_OT_keyops_call_pie(Operator):
             context.workspace.status_text_set(None)
 
     def _modal_hold(self, context, event):
-        key, ctrl, shift, alt, start = self._hold
+        key, ctrl, shift, alt, oskey, start = self._hold
         released = event.type == key and event.value == 'RELEASE'
         held = event.type == 'TIMER' and time.time() - start >= HOLD_TIME
         if not (released or held):
@@ -2730,12 +3335,15 @@ class WM_OT_keyops_call_pie(Operator):
         if held:
             open_held_menu(self.pie)
         else:
-            run_tapped_key(context, key, ctrl, shift, alt)
+            run_tapped_key(context, key, ctrl, shift, alt, oskey)
         return {'FINISHED'}
 
     def modal(self, context, event):
         pie = find_pie(self.pie)
         if pie is None:
+            if getattr(self, "_hold", None):  # deleted while its key was held: the timer goes too
+                context.window_manager.event_timer_remove(self._timer)
+                self._hold = None
             return {'CANCELLED'}
         if getattr(self, "_hold", None):
             return self._modal_hold(context, event)
@@ -2745,7 +3353,10 @@ class WM_OT_keyops_call_pie(Operator):
                     data, prop, value = self._restore
                     setattr(data, prop, value)
                 if len(pie.items) > 1:
-                    run_item(context, pie, 1)
+                    try:
+                        run_item(context, pie, 1)
+                    except Exception as e:  # noqa: BLE001  a one-line lesson instead of a traceback
+                        self._report_item(pie, 1, e)
                 return {'FINISHED'}
             return {'PASS_THROUGH'}
         # modal value
@@ -3198,29 +3809,100 @@ def parse_command(text):
     return ".".join(parts), opts
 
 
-def _run_step(idname, props, interactive):
+_SETTING_START = ("bpy.data.", "bpy.context.", "D.", "C.", "context.")
+
+
+def operator_problem(idname):
+    """What is wrong with an Operator item's operator, as a short lesson, or "" when Blender has it."""
+    text = idname.strip()
+    if not text:
+        return ""
+    if text.startswith(_SETTING_START) or re.search(r"(?<![=!<>])=(?!=)", text.split("(")[0]):
+        path = re.sub(r"\(\)$", "", text)
+        path = re.split(r"(?<![=!<>])=(?!=)", path, maxsplit=1)[0].strip()
+        path = _SCREEN_AREA.sub("space_data.", path)
+        return f"This is a setting, not an operator. Pick Type: Setting and use: {path}"
+    if not re.fullmatch(r"[A-Za-z_]\w*\.[A-Za-z_]\w*", text):
+        return ("An operator is two names joined by a dot, e.g. mesh.subdivide. "
+                "Paste it from the Info editor or pick it with the search button")
+    mod, op = text.split(".")
+    if mod not in dir(bpy.ops) or op not in dir(getattr(bpy.ops, mod)):
+        return f"Blender has no operator {text} here. Check the spelling, or the add-on it comes from may be off"
+    return ""
+
+
+def _run_step(idname, props, interactive, undo=False):
+    """Run one operator. undo: push an undo step for it (not inside an operator that pushes its own)."""
+    problem = operator_problem(idname)
+    if problem:
+        raise ItemError(problem)
     mod, op = idname.strip().split(".", 1)
     fn = getattr(getattr(bpy.ops, mod), op)
-    return fn('INVOKE_DEFAULT' if interactive else 'EXEC_DEFAULT', **_parse_props_strict(props))
+    return fn('INVOKE_DEFAULT' if interactive else 'EXEC_DEFAULT', undo, **_parse_props_strict(props))
 
 
-def run_script(context, code, name=""):
-    """Run Python the same way Blender's Text Editor does (Text > Run Script).
-    The script goes into a temporary text block that is removed again afterwards."""
-    text = bpy.data.texts.new(".Key Ops Script")
-    try:
-        text.from_string(code)
-        with context.temp_override(edit_text=text):
-            bpy.ops.text.run_script()
-    finally:
-        bpy.data.texts.remove(text)
+# A macro runs as one of Blender's own macro operators when it can, made for its steps: Blender then shows one
+# Adjust Last Operation panel with every step's settings, and undoes it in one go
+_blender_macros = {}  # (label, operator type ids) -> the registered bpy.types.Macro
 
 
-class WM_OT_keyops_run_script(Operator):
-    bl_idname = "wm.keyops_run_script"
-    bl_label = "Run Python"
-    bl_description = "Run this item's Python, the way the Text Editor runs a script"
-    bl_options = {'REGISTER', 'UNDO', 'INTERNAL'}
+def _blender_macro_type(label, op_ids):
+    key = (label, op_ids)
+    tp = _blender_macros.get(key)
+    if tp is not None:
+        return tp
+    n = len(_blender_macros) + 1
+    tp = type(f"KEYOPS_OT_macro_{n}", (bpy.types.Macro,),
+              {"bl_idname": f"keyops.macro_{n}", "bl_label": label or "Macro", "bl_options": {'REGISTER', 'UNDO'}})
+    bpy.utils.register_class(tp)
+    for op_id in op_ids:
+        tp.define(op_id)
+    _blender_macros[key] = tp
+    return tp
+
+
+def remove_blender_macros():
+    for tp in _blender_macros.values():
+        try:
+            bpy.utils.unregister_class(tp)
+        except RuntimeError:
+            pass
+    _blender_macros.clear()
+
+
+def run_blender_macro(label, steps):
+    """Run steps ((operator id, options text, interactive), ...) as one Blender macro operator.
+    Returns its result, or None when they can't run that way (not all operators, or one used twice: Blender
+    keys each step's settings by its operator) and should run one by one instead."""
+    op_ids, props = [], {}
+    for idname, text, _interactive in steps:
+        mod, _, name = idname.strip().partition(".")
+        if not mod or not name or not hasattr(bpy.ops, mod) or name not in dir(getattr(bpy.ops, mod)):
+            return None
+        op_id = getattr(getattr(bpy.ops, mod), name).idname()
+        if op_id in props:
+            return None
+        try:
+            props[op_id] = _parse_props(text)
+        except (SyntaxError, ValueError):
+            return None
+        op_ids.append(op_id)
+    if not op_ids:
+        return None
+    tp = _blender_macro_type(label, tuple(op_ids))
+    run = getattr(bpy.ops.keyops, tp.bl_idname.split(".", 1)[1])
+    # an interactive step (a tool that follows the mouse) needs the macro started like a key press;
+    # the steps after it then wait for it to finish
+    # undo=True: a call from Python is otherwise kept out of Blender's operator history, so Adjust Last
+    # Operation would not show the macro's steps
+    return run('INVOKE_DEFAULT' if any(st[2] for st in steps) else 'EXEC_DEFAULT', True, **props)
+
+
+class WM_OT_keyops_run_macro(Operator):
+    bl_idname = "wm.keyops_run_macro"
+    bl_label = "Run Macro"
+    bl_description = "Run this macro's steps one after another"
+    bl_options = {'INTERNAL'}  # not registered itself: the macro it runs is, so its settings can be adjusted
 
     pie: StringProperty() # type: ignore
     slot: IntProperty() # type: ignore
@@ -3230,67 +3912,26 @@ class WM_OT_keyops_run_script(Operator):
         if pie is None or not (0 <= self.slot < len(pie.items)):
             return {'CANCELLED'}
         item = pie.items[self.slot]
+        steps = [(st.idname, st.props, st.interactive) for st in item.steps if st.idname.strip()]
         try:
-            run_script(context, item.script, item.label)
-        except Exception as e:
-            lines = [ln.strip() for ln in str(e).splitlines() if ln.strip() and not ln.strip().startswith("Location:")]
-            errs = [ln for ln in lines if ln.split(":")[0].endswith(("Error", "Exception"))]
-            msg = (errs or lines or [type(e).__name__])[-1]
-            self.report({'WARNING'}, f"{item.label or 'Python'}: {msg}  (see the console for details)")
+            result = run_blender_macro(item.label or "Macro", steps)
+        except Exception as e:  # noqa: BLE001  report like a failed step
+            self.report({'WARNING'}, f"Macro: {str(e).splitlines()[0]}")
             return {'CANCELLED'}
-        return {'FINISHED'}
+        if result is None:
+            # undo=True, or the steps' own undo pushes would be skipped
+            return bpy.ops.wm.keyops_run_macro_steps('EXEC_DEFAULT', True, pie=self.pie, slot=self.slot)
+        return result
 
 
-class KEYOPS_OT_script_edit(Operator):
-    bl_idname = "keyops.script_edit"
-    bl_label = "Edit in Text Editor"
-    bl_description = "Open this item's Python in Blender's Text Editor. Press Save to Item when you're done"
-    bl_options = {'INTERNAL'}
-
-    def execute(self, context):
-        prefs = get_keyops_prefs()
-        item = _active_item(prefs, prefs.pie_slot)
-        if item is None:
-            return {'CANCELLED'}
-        name = f"Key Ops - {_active_pie(prefs).name} - {item.label or 'Python'}"
-        text = bpy.data.texts.get(name) or bpy.data.texts.new(name)
-        text.from_string(item.script or "import bpy\n\n")
-        context.window_manager.keyops.keyops_script_text = name
-        try:
-            bpy.ops.wm.window_new()
-        except RuntimeError:  # no window to open one from: the text is ready in any Text Editor
-            self.report({'INFO'}, f"Edit \"{name}\" in a Text Editor")
-            return {'FINISHED'}
-        win = context.window_manager.windows[-1]
-        area = win.screen.areas[0]
-        area.type = 'TEXT_EDITOR'
-        area.spaces.active.text = text
-        return {'FINISHED'}
-
-
-class KEYOPS_OT_script_save(Operator):
-    bl_idname = "keyops.script_save"
-    bl_label = "Save to Item"
-    bl_description = "Copy the script from the Text Editor back into this item"
-    bl_options = {'INTERNAL'}
-
-    def execute(self, context):
-        prefs = get_keyops_prefs()
-        item = _active_item(prefs, prefs.pie_slot)
-        text = bpy.data.texts.get(context.window_manager.keyops.keyops_script_text)
-        if item is None or text is None:
-            self.report({'WARNING'}, "Open the script in the Text Editor first")
-            return {'CANCELLED'}
-        item.script = text.as_string()
-        self.report({'INFO'}, "Saved the script to the item")
-        return {'FINISHED'}
-
-
-class WM_OT_keyops_run_macro(Operator):
-    bl_idname = "wm.keyops_run_macro"
+class WM_OT_keyops_run_macro_steps(Operator):
+    bl_idname = "wm.keyops_run_macro_steps"
     bl_label = "Run Macro"
     bl_description = "Run this macro's steps one after another"
-    bl_options = {'REGISTER', 'UNDO', 'INTERNAL'}
+    # No 'UNDO': Blender skips the undo push of operators called inside an undo operator, so a step
+    # that changes mode (Edit Mode toggle after adding an object) left one mismatched undo step and
+    # Undo / Redo crashed. Without it each step pushes its own undo step, like the Macro Operator key.
+    bl_options = {'REGISTER', 'INTERNAL'}
 
     pie: StringProperty() # type: ignore
     slot: IntProperty() # type: ignore
@@ -3315,6 +3956,64 @@ class WM_OT_keyops_run_macro(Operator):
 
 # ---------------------------------------------------------------- editing operators
 
+def _in_menu_editor(context):
+    prefs = get_keyops_prefs()
+    area = context.area
+    return area is not None and area.type == 'PREFERENCES' and getattr(prefs, "ui_tab", "") == "PIES"
+
+
+class KEYOPS_OT_menu_undo(Operator):
+    bl_idname = "keyops.menu_undo"
+    bl_label = "Undo Menu Edit"
+    bl_description = "Undo the last change to your menus (Ctrl+Z in the Menus tab)"
+    bl_options = {'INTERNAL'}
+    redo: BoolProperty(name="Redo", description="Redo instead of undo") # type: ignore
+
+    @classmethod
+    def description(cls, context, props):
+        if props.redo:
+            return "Redo the last undone change to your menus (Ctrl+Shift+Z in the Menus tab)"
+        return cls.bl_description
+
+    @classmethod
+    def poll(cls, context):
+        # only in the Menus tab: everywhere else Ctrl+Z stays Blender's own undo
+        return _in_menu_editor(context)
+
+    def execute(self, context):
+        if not history_step(get_keyops_prefs(), back=not self.redo):
+            self.report({'INFO'}, "Nothing to redo" if self.redo else "Nothing to undo")
+            return {'CANCELLED'}
+        for window in context.window_manager.windows:
+            for area in window.screen.areas:
+                area.tag_redraw()
+        return {'FINISHED'}
+
+
+_editor_keymaps = []  # (keymap, item) for Ctrl+Z / Ctrl+Shift+Z in the Menus tab
+
+
+def register_editor_keys():
+    kc = bpy.context.window_manager.keyconfigs.addon
+    if kc is None:
+        return
+    # the Preferences window's main region: checked before the window-wide Ctrl+Z
+    km = kc.keymaps.new(name="View2D Buttons List", space_type='EMPTY')
+    for redo in (False, True):  # Ctrl+Z undo, Ctrl+Shift+Z redo, like Blender's own
+        kmi = km.keymap_items.new("keyops.menu_undo", 'Z', 'PRESS', ctrl=True, shift=redo)
+        kmi.properties.redo = redo
+        _editor_keymaps.append((km, kmi))
+
+
+def unregister_editor_keys():
+    for km, kmi in _editor_keymaps:
+        try:
+            km.keymap_items.remove(kmi)
+        except (ReferenceError, RuntimeError):
+            pass
+    _editor_keymaps.clear()
+
+
 class KEYOPS_OT_pie_select(Operator):
     bl_idname = "keyops.pie_select"
     bl_label = "Edit Pie"
@@ -3338,6 +4037,8 @@ class KEYOPS_OT_pie_add(Operator):
     @classmethod
     def description(cls, context, props):
         preset = PRESET_BY_ID.get(props.preset)
+        if props.preset == MAYA_ALL:
+            return "Add every Maya marking menu that isn't in your list yet, each on Maya's own key"
         if preset:
             text = f"{_preset_key_text(preset)}: {_preset_summary(preset, limit=8)}"
             if any(p.preset == preset["id"] for p in get_keyops_prefs().pies):
@@ -3347,24 +4048,40 @@ class KEYOPS_OT_pie_add(Operator):
 
     def execute(self, context):
         prefs = get_keyops_prefs()
+        if self.preset == MAYA_ALL:  # every Maya marking menu not in the list yet
+            have = {p.preset for p in prefs.pies}
+            first = None
+            for preset in PRESETS:
+                if preset["id"] in MAYA_PRESETS and not preset.get("sub") and preset["id"] not in have:
+                    uid = _fill(_new_pie(prefs), preset).uid
+                    first = first or uid
+            if first:
+                prefs.active_pie = next(i for i, p in enumerate(prefs.pies) if p.uid == first)
+            sync_keymaps()
+            return {'FINISHED'}
         pie = _new_pie(prefs)
+        uid = pie.uid
         if self.preset in PRESET_BY_ID:
-            _fill(pie, PRESET_BY_ID[self.preset])  # Maya's marking menus come with the Marking style
+            pie = _fill(pie, PRESET_BY_ID[self.preset])  # Maya's marking menus come with the Marking style
         elif self.menu_type != "PIE":
             names = {"MENU": "My Menu", "DIALOG": "My Dialog", "PANEL": "My Panel", "STACK": "My Stack Key",
-                     "STICKY": "My Sticky Key", "MODAL": "My Modal Value", "MACRO_OP": "My Macro"}
+                     "STICKY": "My Sticky Key", "MODAL": "My Modal Value", "MACRO_OP": "My Macro",
+                     "HIDE_UI": "My Hidden UI"}
             pie.name = names.get(self.menu_type, "My Menu")
             pie.menu_type = self.menu_type
             pie["enabled"] = self.menu_type == "PANEL"  # panels need no key
             for _i in range({"DIALOG": 4, "PANEL": 4, "STACK": 2, "STICKY": 2, "MACRO_OP": 2}.get(self.menu_type, 1)):
                 it = pie.items.add()
                 it.kind = P if self.menu_type == "MODAL" else O  # empty buttons, ready to pick operators for
+                if self.menu_type == "HIDE_UI":
+                    it.idname, it.icon = HIDE_OP, 'HIDE_ON'  # pick what it hides
         else:
             pie.name = "My Pie"
             pie["enabled"] = False  # enable once it has a key and items
             for _i in ORDER:
                 pie.items.add()
-        prefs.active_pie = len(prefs.pies) - 1
+        # the new menu, not a submenu its preset added after it
+        prefs.active_pie = next((i for i, p in enumerate(prefs.pies) if p.uid == uid), len(prefs.pies) - 1)
         sync_keymaps()
         return {'FINISHED'}
 
@@ -3384,9 +4101,13 @@ class KEYOPS_OT_menu_item_add(Operator):
         pie = _active_pie(prefs)
         if pie is None or len(pie.items) >= ITEM_LIMIT.get(pie.menu_type, LIST_LIMIT):
             return {'CANCELLED'}
-        pie.items.add()
+        it = pie.items.add()
         prefs.pie_slot = len(pie.items) - 1
         _changed()
+        if pie.menu_type == "HIDE_UI":  # one more thing to hide: pick it right away
+            it.kind, it.idname, it.icon = O, HIDE_OP, 'HIDE_ON'
+            if context.window:
+                bpy.ops.keyops.pick_ui_element('INVOKE_DEFAULT', slot=prefs.pie_slot)
         return {'FINISHED'}
 
 
@@ -3420,7 +4141,7 @@ class KEYOPS_OT_component_mode(Operator):
     bl_idname = "keyops.component_mode"
     bl_label = "Component Mode"
     bl_description = "Switch to vertex, edge or face selection (entering Edit Mode if needed), or back to Object Mode"
-    bl_options = {'REGISTER', 'UNDO'}
+    bl_options = {'UNDO'}  # undoable, but no Adjust Last Operation panel: there's nothing to adjust after a switch
     mode: EnumProperty(items=(("VERT", "Vertex", ""), ("EDGE", "Edge", ""), ("FACE", "Face", ""),
                               ("MULTI", "Multi", "Vertices, edges and faces at once"), ("OBJECT", "Object Mode", ""))) # type: ignore
 
@@ -3438,6 +4159,31 @@ class KEYOPS_OT_component_mode(Operator):
             "VERT": (True, False, False), "EDGE": (False, True, False),
             "FACE": (False, False, True), "MULTI": (True, True, True)}[self.mode]
         return {'FINISHED'}
+
+
+# select_all for each mode, so one menu item selects, deselects or inverts wherever it's used
+_SELECT_ALL_OPS = {"OBJECT": "object", "EDIT_MESH": "mesh", "EDIT_CURVE": "curve", "EDIT_SURFACE": "curve",
+                   "EDIT_CURVES": "curves", "EDIT_ARMATURE": "armature", "POSE": "pose", "EDIT_LATTICE": "lattice",
+                   "EDIT_METABALL": "mball", "PARTICLE": "particle", "EDIT_POINT_CLOUD": "point_cloud"}
+
+
+class KEYOPS_OT_select_all_here(Operator):
+    bl_idname = "keyops.select_all_here"
+    bl_label = "Select All"
+    bl_description = "Select, deselect or invert everything in the current mode (objects, or the vertices, "                      "edges, faces or points being edited)"
+    bl_options = {'UNDO'}  # no Adjust Last Operation panel, like a click in Maya's menu
+    action: EnumProperty(items=(("SELECT", "Select All", ""), ("DESELECT", "Deselect", ""),
+                                ("INVERT", "Invert", ""))) # type: ignore
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode in _SELECT_ALL_OPS
+
+    def execute(self, context):
+        module = getattr(bpy.ops, _SELECT_ALL_OPS[context.mode])
+        if "select_all" not in dir(module):
+            return {'CANCELLED'}
+        return module.select_all(action=self.action)
 
 
 _item_clipboard = None  # an item copied with Copy, as saved data
@@ -3519,16 +4265,46 @@ class KEYOPS_OT_slot_paste(Operator):
         return {'FINISHED'}
 
 
+class KEYOPS_OT_slot_duplicate(Operator):
+    bl_idname = "keyops.slot_duplicate"
+    bl_label = "Duplicate Item"
+    bl_description = "Add a copy of this item right after it"
+    bl_options = {'INTERNAL'}
+
+    def execute(self, context):
+        prefs = get_keyops_prefs()
+        pie = _active_pie(prefs)
+        if pie is None or not 0 <= prefs.pie_slot < len(pie.items):
+            return {'CANCELLED'}
+        src = pie.items[prefs.pie_slot]
+        if src.kind in (BOX, BOX_END):
+            return {'CANCELLED'}  # a group's head or end alone would break the group
+        data = _item_to_data(src)
+        pos = prefs.pie_slot + 1
+        if pie.menu_type == "PIE" and pos < PIE_SLOTS:
+            # the 8 directions are fixed: the copy goes into the next empty direction, else after them
+            empty = next((i for i in range(PIE_SLOTS) if i < len(pie.items) and _is_empty(pie.items[i])), None)
+            if empty is not None:
+                _item_from_data(pie.items[empty], data)
+                prefs.pie_slot = empty
+                _changed()
+                return {'FINISHED'}
+            pos = max(pos, min(PIE_SLOTS, len(pie.items)))
+        _item_from_data(_insert_item(pie, pos, src.kind), data)
+        prefs.pie_slot = pos
+        _changed()
+        return {'FINISHED'}
+
+
 INSERT_KINDS = (
     (O, "Button", "A button: pick what it does", 'RADIOBUT_OFF'),
     (MACRO, "Macro", "A button that runs several operators one after another", 'SEQUENCE'),
-    (N, "Separator", "A line between items (popup menus) or a gap", 'REMOVE'),
+    (N, "Empty", "An empty item: drawn as a line between items (popup menus and a marking menu's list) or a gap. "
+                 "Set how in its settings", 'REMOVE'),
     (LABEL, "Label", "A heading", 'FONT_DATA'),
 ) + tuple((f"G:{g}", name, f"A new {name.lower()} group with one item in it. {desc}", icon)
           for g, name, desc, icon, _n in GROUP_TYPES) + (
     (BREAK, "Next Column", "The items after this go in the next column", 'CENTER_ONLY'),
-    ("HIDE_UI", "Hide Blender UI", "A button that hides one of Blender's own panels, menus or headers (press it "
-                                   "again to show it). Pick which one from a list", 'HIDE_ON'),
 )
 
 
@@ -3608,11 +4384,14 @@ class KEYOPS_MT_item_wrap(bpy.types.Menu):
 class KEYOPS_OT_menu_item_insert(Operator):
     bl_idname = "keyops.menu_item_insert"
     bl_label = "Insert"
-    bl_description = "Add an item, a separator, a label, a box or a column right after this one"
+    bl_description = "Add an item, an empty item, a label, a box or a column right after this one"
     bl_options = {'INTERNAL'}
     slot: IntProperty(default=-1) # type: ignore
     kind: EnumProperty(items=[(k, n, d, i, x) for x, (k, n, d, i) in enumerate(INSERT_KINDS)]) # type: ignore
     at_end: BoolProperty(default=False, options={'SKIP_SAVE'}) # type: ignore
+    # the + on a gap in the preview: exactly this position, and on a row with the item before or after it
+    at: IntProperty(default=-1, options={'SKIP_SAVE'}) # type: ignore
+    row: StringProperty(options={'SKIP_SAVE'}) # type: ignore  # "", "AFTER" or "BEFORE"
 
     @classmethod
     def description(cls, context, props):
@@ -3621,12 +4400,15 @@ class KEYOPS_OT_menu_item_insert(Operator):
     def execute(self, context):
         prefs = get_keyops_prefs()
         pie = _active_pie(prefs)
-        if pie is None or pie.menu_type == "PIE" or len(pie.items) >= ITEM_LIMIT.get(pie.menu_type, LIST_LIMIT):
+        pie_extra = pie is not None and pie.menu_type == "PIE" and self.at_end and self.kind in (O, MACRO, N)
+        if pie is None or (pie.menu_type == "PIE" and not pie_extra)                 or len(pie.items) >= ITEM_LIMIT.get(pie.menu_type, LIST_LIMIT):
             return {'CANCELLED'}
         base = len(pie.items) - 1 if self.at_end else (self.slot if self.slot >= 0 else prefs.pie_slot)
         if 0 <= base < len(pie.items) and pie.items[base].kind == BOX and not self.at_end:  # after a whole group
             base = group_end(list(pie.items), base) or base
         pos = min(len(pie.items), base + 1)
+        if self.at >= 0:
+            pos = min(len(pie.items), self.at)
         if self.kind.startswith("G:"):
             if len(pie.items) + 3 > ITEM_LIMIT.get(pie.menu_type, LIST_LIMIT):
                 return {'CANCELLED'}
@@ -3638,17 +4420,13 @@ class KEYOPS_OT_menu_item_insert(Operator):
             _changed()
             _redraw_all(context)
             return {'FINISHED'}
-        if self.kind == "HIDE_UI":  # a button running keyops.toggle_ui_element: pick the element next
-            it = _insert_item(pie, pos, O)
-            it.idname, it.label, it.icon = "keyops.toggle_ui_element", "Hide Blender UI", 'HIDE_ON'
-            prefs.pie_slot = pos
-            _changed()
-            _redraw_all(context)
-            if context.window:
-                bpy.ops.keyops.pick_ui_element('INVOKE_DEFAULT', slot=pos)
-            return {'FINISHED'}
         it = _insert_item(pie, pos, self.kind)  # a Button starts empty (no action yet)
         it.label = {LABEL: "Heading", BREAK: "Next Column", MACRO: "Macro"}.get(self.kind, "")
+        if self.row == "AFTER" and pos > 0 and self.kind != BREAK:  # on the row of the item before it
+            it.same_row = True
+        elif self.row == "BEFORE" and pos + 1 < len(pie.items) and self.kind != BREAK:
+            nxt = pie.items[pos + 1]  # it takes that row's start, the other one sits beside it
+            it.same_row, nxt.same_row = nxt.same_row, True
         if self.kind == MACRO:
             it.steps.add()  # its first step, to pick an operator for
         prefs.pie_slot = pos
@@ -3656,6 +4434,8 @@ class KEYOPS_OT_menu_item_insert(Operator):
         _redraw_all(context)
         if self.kind == O:  # straight on to picking what it does
             bpy.ops.keyops.pie_slot_search('INVOKE_DEFAULT', slot=pos, scope="ALL")
+        elif self.kind == M and context.window:  # straight on to picking the menu
+            bpy.ops.keyops.pie_slot_search('INVOKE_DEFAULT', slot=pos, scope="MENUS")
         elif self.kind == MACRO and context.window:  # straight on to picking its first step
             bpy.ops.keyops.pie_slot_search('INVOKE_DEFAULT', slot=pos, scope="ALL", step=0)
         return {'FINISHED'}
@@ -3672,6 +4452,32 @@ class KEYOPS_MT_item_insert(bpy.types.Menu):
         for kind, name, _desc, icon in INSERT_KINDS:
             op = self.layout.operator("keyops.menu_item_insert", text=name, icon=icon)
             op.slot, op.kind = slot, kind
+        self.layout.separator()
+        self.layout.operator("keyops.submenu_add", text="Submenu", icon='ADD').slot = slot
+
+
+class KEYOPS_MT_item_insert_at(bpy.types.Menu):
+    """What to add at the + the mouse clicked in the preview: the same choices as Add."""
+    bl_label = "Add"
+    bl_idname = "KEYOPS_MT_item_insert_at"
+
+    def draw(self, context):
+        wm = context.window_manager
+        at, row = wm.keyops.keyops_insert_at, wm.keyops.keyops_insert_row
+        layout = self.layout
+        layout.operator_context = 'EXEC_DEFAULT'
+        # the same list as Add, in the same order (beside an item on its row: only what fits in a row)
+        for n, (kind, name, _desc, icon) in enumerate(INSERT_KINDS):
+            if (kind.startswith("G:") and not INSERT_KINDS[n - 1][0].startswith("G:")) or kind == BREAK:
+                layout.separator()
+            col = layout.column()
+            col.enabled = not (row and (kind.startswith("G:") or kind == BREAK))
+            op = col.operator("keyops.menu_item_insert", text=name, icon=icon)
+            op.kind, op.at, op.row = kind, at, row
+        layout.separator()
+        col = layout.column()
+        col.enabled = at > 0 and not row
+        col.operator("keyops.submenu_add", text="Menu", icon='ADD').slot = max(0, at - 1)
 
 
 def draw_item_options(layout, prefs):
@@ -3690,6 +4496,14 @@ def draw_item_options(layout, prefs):
     if not layouty and item.kind != LABEL:
         op = layout.operator("keyops.pie_slot_search", text="Operator", icon='VIEWZOOM')
         op.slot, op.scope = slot, "ALL"
+    if empty and item.kind == N and pie.menu_type == "PIE":  # an empty slot: what else it can become
+        op = layout.operator("keyops.submenu_add", text="New Sub-pie Here", icon='ADD')
+        op.slot = slot
+        op = layout.operator("keyops.submenu_add", text="New Group Here", icon='MESH_PLANE')
+        op.slot, op.group = slot, True
+    if item.kind in (O, MACRO) or (empty and item.kind == N and pie.menu_type == "PIE"):
+        layout.operator("keyops.slot_make_macro", text="Single Action" if item.kind == MACRO else "Make Macro",
+                        icon='SEQUENCE')
     if not layouty and not empty:
         _icon_button(layout, item, slot)
     if item.kind == BOX:  # a group: how it lays out its items
@@ -3716,7 +4530,7 @@ def draw_item_options(layout, prefs):
     if item.kind == P:
         layout.prop_menu_enum(item, "setting_style", text="Draw As")
     if empty and item.kind == N and pie.menu_type != "PIE":  # a separator
-        layout.prop_menu_enum(item, "sep_type", text=f"Separator: {item.sep_type.title()}")
+        layout.prop_menu_enum(item, "sep_type", text=f"Draw: {item.sep_type.title()}")
         layout.prop(item, "sep_factor")
     layout.separator()
     if pie.menu_type != "PIE":
@@ -4009,14 +4823,14 @@ def _draw_here_menu(self, context):
     op = layout.operator("keyops.menu_append_here", text="New Popup Menu", icon='ADD')
     op.target, op.pie = name, ""
     for p in get_keyops_prefs().pies:
-        if p.menu_type in ("PIE", "MENU", "DIALOG"):
+        if p.menu_type in ("MENU", "DIALOG"):
             op = layout.operator("keyops.menu_append_here", text=p.name, **icon_kw(TYPE_ICON.get(p.menu_type, 'NONE')))
             op.target, op.pie = name, p.uid
     if "_PT_" in name:
         layout.separator()
         layout.label(text="Add this panel to")
         for p in get_keyops_prefs().pies:
-            if p.menu_type not in ("STICKY", "MODAL", "STACK", "MACRO_OP"):
+            if p.menu_type not in ("STICKY", "MODAL", "STACK", "MACRO_OP", "HIDE_UI"):
                 op = layout.operator("keyops.panel_to_menu", text=p.name, **icon_kw(TYPE_ICON.get(p.menu_type, 'NONE')))
                 op.pie, op.panel = p.uid, name
 
@@ -4040,8 +4854,14 @@ class KEYOPS_MT_extend_here(bpy.types.Menu):
 
 
 def _button_context_draw(self, context):
-    """Blender's right-click menu on any button: Add to Key Ops Menu, and put your menus in this UI."""
+    """Blender's right-click menu on any button: Add to Key Ops Menu, and put your menus in this UI.
+
+    Experimental: shown only while Experimental is on in the preferences."""
     global _last_button
+    prefs = get_keyops_prefs()
+    if prefs is None or not getattr(prefs, "experimental", False):
+        _last_button = None
+        return
     try:
         _last_button = button_info(context)
     except Exception:  # noqa: BLE001  never break Blender's own menu
@@ -4066,7 +4886,7 @@ def _button_context_menu():
 
 
 class KEYOPS_MT_item_add(bpy.types.Menu):
-    """Add to the end of the menu: a button, label, separator, or a group to lay items out in."""
+    """Add to the end of the menu: a button, label, empty item, or a group to lay items out in."""
     bl_label = "Add"
     bl_idname = "KEYOPS_MT_item_add"
 
@@ -4074,10 +4894,34 @@ class KEYOPS_MT_item_add(bpy.types.Menu):
         layout = self.layout
         layout.operator_context = 'EXEC_DEFAULT'
         for n, (kind, name, _desc, icon) in enumerate(INSERT_KINDS):
-            if (kind.startswith("G:") and not INSERT_KINDS[n - 1][0].startswith("G:")) or kind in (BREAK, "HIDE_UI"):
+            if (kind.startswith("G:") and not INSERT_KINDS[n - 1][0].startswith("G:")) or kind == BREAK:
                 layout.separator()
             op = layout.operator("keyops.menu_item_insert", text=name, icon=icon)
             op.kind, op.at_end = kind, True
+        # a submenu that belongs to this menu (in a pie: a sub-pie, in the first free direction, or a group)
+        pie = _active_pie(get_keyops_prefs())
+        layout.separator()
+        if pie is not None and pie.menu_type == "PIE":
+            layout.operator("keyops.submenu_add", text="Sub-pie", icon='ADD')
+            layout.operator("keyops.submenu_add", text="Group", icon='ADD').group = True
+        else:
+            layout.operator("keyops.submenu_add", text="Menu", icon='ADD')
+
+
+class KEYOPS_MT_extra_add(bpy.types.Menu):
+    """Add to a pie's extra items, the list after its 8 directions: a button, a macro or a separator."""
+    bl_label = "Add Extra"
+    bl_idname = "KEYOPS_MT_extra_add"
+
+    def draw(self, context):
+        layout = self.layout
+        layout.operator_context = 'EXEC_DEFAULT'
+        for kind, name, _desc, icon in INSERT_KINDS:
+            if kind in (O, MACRO, N):  # a separator: a divider line in a marking menu's list
+                op = layout.operator("keyops.menu_item_insert", text=name, icon=icon)
+                op.kind, op.at_end = kind, True
+        layout.separator()
+        layout.operator("keyops.submenu_add", text="Sub-pie", icon='ADD')
 
 
 class KEYOPS_OT_item_options(Operator):
@@ -4185,14 +5029,9 @@ class KEYOPS_OT_slot_set_kind(Operator):
     def execute(self, context):
         prefs = get_keyops_prefs()
         item = _active_item(prefs, prefs.pie_slot)
-        if item is None or not self.kind:
+        if item is None or not self.kind or self.kind in (SCRIPT, DRAW):
             return {'CANCELLED'}
         item.kind = self.kind
-        if self.kind == SCRIPT and not item.script:
-            item.script = "import bpy\n"
-            item.label = item.label or "Python"
-        if self.kind == DRAW and not item.script.strip():
-            item.script = DRAW_DEFAULT
         if self.kind == LABEL:
             item.label = item.label or "Heading"
         if self.kind == BREAK:
@@ -4219,6 +5058,7 @@ class KEYOPS_OT_pie_duplicate(Operator):
             return {'CANCELLED'}
         all_data = pies_to_data(prefs)["pies"]
         index = {p.uid: i for i, p in enumerate(prefs.pies)}
+        src_uid = src.uid
         family = menu_family(prefs, src)  # the menu and its own submenus, copied together
         new_uid = {p.uid: uuid.uuid4().hex[:12] for p in family}
         copies = []
@@ -4235,6 +5075,22 @@ class KEYOPS_OT_pie_duplicate(Operator):
         # same on/off as the original, but no key, so the two never fight over one shortcut
         data.update(key="NONE", ctrl=False, shift=False, alt=False, key_mod="NONE", preset="")
         pies_from_data(prefs, {"pies": copies}, True)
+        owner = find_pie(data.get("owner", "")) if data.get("owner") else None
+        if owner is not None:  # a copied submenu: a button for it in the menu it belongs to, next to the original's
+            at = next((i for i, it in enumerate(owner.items) if it.kind == SUB and it.idname == src_uid), None)
+            free = next((it for it in owner.items[:PIE_SLOTS] if _is_empty(it) and it.kind == N), None) \
+                if owner.menu_type == "PIE" else None
+            if free is None and len(owner.items) < ITEM_LIMIT.get(owner.menu_type, LIST_LIMIT):
+                free = owner.items.add()
+                if at is not None and owner.menu_type != "PIE":
+                    owner.items.move(len(owner.items) - 1, at + 1)
+                    free = owner.items[at + 1]
+            if free is not None:
+                orig = owner.items[at] if at is not None else None
+                free.kind, free.idname = SUB, data["uid"]
+                free.label = (orig.label + " Copy") if orig is not None and orig.label else ""
+                if orig is not None:
+                    free.sub_style, free.icon = orig.sub_style, orig.icon
         prefs.active_pie = next(i for i, p in enumerate(prefs.pies) if p.uid == data["uid"])
         sync_keymaps()
         return {'FINISHED'}
@@ -4275,10 +5131,21 @@ class KEYOPS_OT_value_remove(Operator):
         return {'FINISHED'}
 
 
+_ops_names = {}  # operator module -> (time read, its operator names): dir(bpy.ops.<mod>) is slow to redo each redraw
+
+
+def _op_names(mod):
+    got = _ops_names.get(mod)
+    now = time.monotonic()
+    if got is None or now - got[0] > 2.0:  # read again now and then, for operators registered since
+        got = _ops_names[mod] = (now, frozenset(dir(getattr(bpy.ops, mod, object()))))
+    return got[1]
+
+
 def _op_rna(idname):
     """The operator's RNA properties (name -> property), or None when there's no such operator."""
     mod, _dot, name = idname.strip().partition(".")
-    if not name or name not in dir(getattr(bpy.ops, mod, object())):
+    if not name or name not in _op_names(mod):
         return None
     try:
         return getattr(getattr(bpy.ops, mod), name).get_rna_type().properties
@@ -4288,6 +5155,76 @@ def _op_rna(idname):
 
 def _param_names(rna):
     return [p.identifier for p in rna if p.identifier != "rna_type" and not p.is_hidden and not p.is_readonly]
+
+
+class _DrawRecorder:
+    """Stands in for a UILayout while an operator's draw() runs: draws nothing, notes which of the
+    operator's options it shows. Every layout call returns the recorder again (row, column, box, split...)."""
+
+    def __init__(self, owner, seen):
+        object.__setattr__(self, "_owner", owner)
+        object.__setattr__(self, "_seen", seen)
+
+    def __getattr__(self, name):
+        def call(*args, **kwargs):
+            # prop, prop_enum, props_enum, prop_menu_enum, prop_search, prop_tabs_enum: (data, "name", ...)
+            if name.startswith("prop") and len(args) >= 2 and args[0] is self._owner and isinstance(args[1], str):
+                self._seen.add(args[1])
+            return self
+        return call
+
+    def __setattr__(self, name, value):
+        pass  # use_property_split, enabled, scale_y...: nothing to draw
+
+
+class _DrawOwner:
+    """Stands in for the operator (self) in its draw(): reads its options from the stored settings."""
+
+    def __init__(self, cls, props, layout, values=None):
+        object.__setattr__(self, "_cls", cls)
+        object.__setattr__(self, "_values", values)
+        object.__setattr__(self, "properties", props)
+        object.__setattr__(self, "layout", layout)
+
+    def __getattr__(self, name):
+        props = object.__getattribute__(self, "properties")
+        rna = props.bl_rna.properties
+        if name in rna:
+            values = object.__getattribute__(self, "_values")
+            if values is None:
+                return getattr(props, name)
+            if name in values:
+                return values[name]
+            p = rna[name]  # not stored in the item: the operator's default
+            if p.type == 'ENUM':
+                return p.default_flag if p.is_enum_flag else p.default
+            if getattr(p, "is_array", False):
+                return tuple(p.default_array)
+            return p.default if hasattr(p, "default") else getattr(props, name)
+        value = getattr(object.__getattribute__(self, "_cls"), name)
+        return value.__get__(self) if callable(value) and hasattr(value, "__get__") else value
+
+    def __setattr__(self, name, value):
+        pass  # a draw() never changes the settings shown here
+
+
+def _drawn_param_names(idname, props, context, values=None):
+    """The options the operator's own draw() shows for these settings (it hides the ones that don't apply,
+    e.g. Add Mesh only shows Segments for a cylinder), or None when it has no Python draw().
+    values: read the options from this dict (an item's stored options) instead of props."""
+    mod, _dot, name = idname.strip().partition(".")
+    cls = getattr(bpy.types, mod.upper() + "_OT_" + name, None)
+    draw = getattr(cls, "draw", None) if cls is not None else None
+    if not callable(draw):
+        return None
+    seen = set()
+    owner = _DrawOwner(cls, props, None, values)
+    object.__setattr__(owner, "layout", _DrawRecorder(owner, seen))
+    try:
+        draw(owner, context)
+    except Exception:  # a draw() that needs a real operator or a 3D view: show every option instead
+        return None
+    return seen
 
 
 def _plain(value):
@@ -4303,16 +5240,19 @@ def _plain(value):
 _params_saved = {}  # the operator's own "last used" values while the parameters dialog borrows them
 
 
+def _differs_from_default(props, name):
+    """True when an option holds something other than the operator's default. An option set back to its
+    default (e.g. with Reset to Default Value) still counts as "set" in Blender, so the value is compared."""
+    rna = props.bl_rna.properties[name]
+    default = rna.default if not getattr(rna, "is_array", False) else tuple(rna.default_array)
+    return _plain(getattr(props, name)) != _plain(default)
+
+
 def _serialize_params(props):
-    """The options an operator's property set holds, as the "name=value, ..." text an item stores."""
+    """The options that differ from the operator's defaults, as the "name=value, ..." text an item stores."""
     rna = props.bl_rna.properties
-    parts = []
-    for n in _param_names(rna):
-        value = _plain(getattr(props, n))
-        if props.is_property_set(n) or value != _plain(rna[n].default if not getattr(rna[n], "is_array", False)
-                                                           else tuple(rna[n].default_array)):
-            parts.append(f"{n}={value!r}")
-    return ", ".join(parts)
+    return ", ".join(f"{n}={_plain(getattr(props, n))!r}" for n in _param_names(rna)
+                     if _differs_from_default(props, n))
 
 
 def _borrow_params(idname, target_props):
@@ -4353,7 +5293,11 @@ def _give_back_params(idname):
 # draws every option exactly as its own redo panel does (ranges, units, dynamic choices). A draw can't write
 # data, so a timer copies the fields into the item's options when they change, and loads them when the
 # item, the step or the options text change.
-_inline = {"key": None, "idname": "", "synced": None, "pending": False, "last_run": 0}
+# "synced" is the fields as text (how Blender writes them back), "text" the item's options text they were
+# loaded from or stored as. Both are kept: typed text such as "radius=0.1" reads back as
+# "radius=0.10000000149011612" (Blender stores 32-bit floats), so comparing the item with "synced" alone would
+# reload the fields, and redraw every editor, on every tick.
+_inline = {"key": None, "idname": "", "synced": None, "text": None, "pending": False, "last_run": 0}
 
 
 def _last_run_of(idname):
@@ -4384,7 +5328,7 @@ def _inline_target(prefs, key):
 def _inline_close():
     if _inline["idname"]:
         _give_back_params(_inline["idname"])
-    _inline.update(key=None, idname="", synced=None)
+    _inline.update(key=None, idname="", synced=None, text=None)
 
 
 def _inline_sync():
@@ -4396,23 +5340,25 @@ def _inline_sync():
     idname = target.idname.strip() if target is not None else ""
     if target is None or _op_rna(idname) is None:
         _inline_close()
-    elif (want != _inline["key"] or idname != _inline["idname"] or target.props != _inline["synced"]
+    elif (want != _inline["key"] or idname != _inline["idname"] or target.props != _inline["text"]
           or _last_run_of(idname) != _inline["last_run"]):
         # (a run of the operator elsewhere overwrote the fields: they're loaded from the item again)
         # another item, operator or options typed in the text field: (re)load the fields from the item
         if _inline["idname"] and _inline["idname"] != idname:
             _give_back_params(_inline["idname"])
         props = _borrow_params(idname, target.props)
-        _inline.update(key=want, idname=idname, synced=_serialize_params(props), last_run=_last_run_of(idname))
+        _inline.update(key=want, idname=idname, synced=_serialize_params(props), text=target.props,
+                       last_run=_last_run_of(idname))
         if target.props != _inline["synced"] and not target.props.strip():
-            _inline["synced"] = target.props = ""
+            _inline["synced"] = _inline["text"] = target.props = ""
     else:
         props = bpy.context.window_manager.operator_properties_last(idname)
         text = _serialize_params(props)
-        if text != _inline["synced"]:
-            target.props = text
-            _inline["synced"] = text
-            _changed()
+        if text == _inline["synced"]:
+            return None  # nothing changed: no redraw
+        target.props = text
+        _inline["synced"] = _inline["text"] = text
+        _changed()
     for win in bpy.context.window_manager.windows:
         for area in win.screen.areas:
             area.tag_redraw()
@@ -4431,22 +5377,30 @@ def draw_inline_params(layout, pie, slot, step, target, extra=None):
     idname = target.idname.strip()
     key = (pie.uid, slot, step)
     col = layout.column()
-    if _inline["key"] != key or _inline["idname"] != idname:
-        _inline_request(key)
-        col.label(text="Loading...", icon='TIME')
-        return
     props = bpy.context.window_manager.operator_properties_last(idname)
-    if target.props != _inline["synced"] or _serialize_params(props) != _inline["synced"]:
+    values = None
+    if _inline["key"] != key or _inline["idname"] != idname:
+        # another item: its fields load on the next tick. Until then the same rows are drawn (with the
+        # operator's last-used values), so the panel keeps its height and the window doesn't jump.
+        _inline_request(key)
+        try:
+            values = _parse_props(target.props)  # which rows show depends on the item's options, not those
+        except (SyntaxError, ValueError, TypeError, AttributeError):
+            values = {}
+    elif target.props != _inline["text"] or _serialize_params(props) != _inline["synced"]:
         _inline_request(key)  # typed in the text field, or a field changed: sync on the next tick
     col.use_property_split = True
     col.use_property_decorate = False
     names = _param_names(props.bl_rna.properties)
-    if not names and not extra:
-        _note(col, "This operator has no options")
+    drawn = _drawn_param_names(idname, props, bpy.context, values)
+    if drawn is not None:
+        # only what applies to the current choice; choice lists stay (e.g. Mesh Type, which picks the rest)
+        rna = props.bl_rna.properties
+        names = [n for n in names if n in drawn or rna[n].type == 'ENUM']
     for n in names:
-        # options the item sets are drawn normally, the rest (the operator's defaults) greyed out
+        # options the item changes are drawn normally, the rest (the operator's defaults) greyed out
         r = col.row()
-        r.active = props.is_property_set(n)
+        r.active = _differs_from_default(props, n)
         r.prop(props, n)
     if extra is not None:
         extra(col)
@@ -4623,7 +5577,7 @@ def _paste_command(self, context):
 
 class KEYOPS_OT_pie_remove(Operator):
     bl_idname = "keyops.pie_remove"
-    bl_label = "Delete Pie"
+    bl_label = "Delete Menu"
     bl_description = "Delete the selected menu. Presets can be added back from Add Preset"
     bl_options = {'INTERNAL'}
 
@@ -4642,19 +5596,22 @@ class KEYOPS_OT_pie_remove(Operator):
         prefs = get_keyops_prefs()
         if 0 <= prefs.active_pie < len(prefs.pies):
             pie = prefs.pies[prefs.active_pie]
-            owner = find_pie(pie.owner) if pie.owner else None
+            owner_uid = pie.owner
             gone = {p.uid for p in menu_family(prefs, pie)}  # with the submenus that belong to it
             for i in reversed(range(len(prefs.pies))):
                 if prefs.pies[i].uid in gone:
                     prefs.pies.remove(i)
-            if owner is not None:  # the button that opened the deleted submenu goes too
-                for i in reversed(range(len(owner.items))):
-                    it = owner.items[i]
+            # removing moves the menus in memory: find the owner again (the old reference can crash)
+            owner = find_pie(owner_uid) if owner_uid else None
+            # the buttons that opened a deleted menu go too, in every menu (also copied or pasted ones)
+            for p in prefs.pies:
+                for i in reversed(range(len(p.items))):
+                    it = p.items[i]
                     if it.kind == SUB and it.idname in gone:
-                        if owner.menu_type == "PIE" and len(owner.items) <= ITEM_MIN.get("PIE", 8):
-                            it.kind, it.idname, it.label, it.icon = N, "", "", ""  # a pie keeps its 8 slots
+                        if p.menu_type == "PIE" and i < PIE_SLOTS:
+                            it.kind, it.idname, it.label, it.icon = N, "", "", ""  # a direction stays put, empty
                         else:
-                            owner.items.remove(i)
+                            p.items.remove(i)
             # a deleted submenu: back to the menu it belonged to
             index = {p.uid: i for i, p in enumerate(prefs.pies)}
             prefs.active_pie = index.get(owner.uid, 0) if owner is not None else max(0, min(prefs.active_pie, len(prefs.pies) - 1))
@@ -4673,7 +5630,7 @@ class KEYOPS_OT_pie_reset(Operator):
         pie = prefs.pies[prefs.active_pie]
         if pie.preset in PRESET_BY_ID:
             enabled = pie.enabled
-            _fill(pie, PRESET_BY_ID[pie.preset])
+            pie = _fill(pie, PRESET_BY_ID[pie.preset])
             pie["enabled"] = enabled
             sync_keymaps()
         return {'FINISHED'}
@@ -4681,11 +5638,14 @@ class KEYOPS_OT_pie_reset(Operator):
 
 class KEYOPS_OT_pie_set_key(Operator):
     bl_idname = "keyops.pie_set_key"
-    bl_label = "Set Key"
-    bl_description = "Click, then press the key (with Ctrl/Shift/Alt) that should open this pie. Right, middle and side mouse buttons work too. Esc cancels, Backspace clears"
+    bl_label = "Set Shortcut"
+    bl_description = ("Click, then press the shortcut that should open this menu, e.g. Ctrl R or F. "
+                      "For a two-key shortcut, hold a key and press a second key or mouse button, e.g. hold R and "
+                      "click Left Mouse. Esc cancels, Backspace removes the shortcut")
     bl_options = {'INTERNAL'}
 
     capturing = -1
+    held = ()  # (key, ctrl, shift, alt, oskey) of a key pressed while capturing and not yet let go
     index: IntProperty(default=-1, options={'SKIP_SAVE'}) # type: ignore
 
     @classmethod
@@ -4707,24 +5667,50 @@ class KEYOPS_OT_pie_set_key(Operator):
         if 0 <= self.index < len(prefs.pies):
             prefs.active_pie = self.index
         KEYOPS_OT_pie_set_key.capturing = prefs.active_pie
+        KEYOPS_OT_pie_set_key.held = ()
         context.window_manager.modal_handler_add(self)
         self._redraw(context)
         return {'RUNNING_MODAL'}
 
     def modal(self, context, event):
-        if event.value != 'PRESS' or event.type in _MODIFIER_KEYS or "MOUSEMOVE" in event.type or event.type.startswith("TIMER"):
+        """Reads one whole shortcut. Ctrl/Shift/Alt come along with the key. A keyboard key that is still held
+        when a second key or mouse button is pressed becomes the held key (W + Left Mouse); released alone,
+        it is the shortcut itself."""
+        cls = KEYOPS_OT_pie_set_key
+        if event.type not in BINDABLE_KEYS:
+            return {'RUNNING_MODAL'}  # modifiers alone, mouse moves, trackpad, timers: wait for a real key
+        held = cls.held
+        if event.value == 'RELEASE':
+            if held and event.type == held[0]:
+                return self._finish(context, held[0], "NONE", held[1:])  # pressed and let go alone
             return {'RUNNING_MODAL'}
+        if event.value != 'PRESS' or (held and event.type == held[0]):  # key repeat while held
+            return {'RUNNING_MODAL'}
+        if event.type == 'ESC':
+            return self._finish(context, None)  # Esc always cancels, even as the second key
+        mods = (event.ctrl, event.shift, event.alt, event.oskey)
+        if held:
+            return self._finish(context, event.type, held[0], tuple(a or b for a, b in zip(held[1:], mods)))
+        if event.type == 'BACK_SPACE' and not any(mods):
+            return self._finish(context, "NONE")  # Ctrl Backspace and friends can still be shortcuts
+        if event.type == 'LEFTMOUSE' and not any(mods):
+            return self._finish(context, None)  # a plain click cancels; Left Mouse needs a held key or Ctrl/Shift/Alt
+        if event.type in HOLD_KEYS:
+            cls.held = (event.type, *mods)  # wait: released alone it is the key, held it is the first of two
+            self._redraw(context)
+            return {'RUNNING_MODAL'}
+        return self._finish(context, event.type, "NONE", mods)
+
+    def _finish(self, context, key, key_mod="NONE", mods=(False, False, False, False)):
+        cls = KEYOPS_OT_pie_set_key
         prefs = get_keyops_prefs()
-        pie = prefs.pies[KEYOPS_OT_pie_set_key.capturing]
-        if event.type in {'ESC', 'LEFTMOUSE'}:
-            pass  # right, middle and side mouse buttons can be used as keys
-        elif event.type == 'BACK_SPACE':
-            pie.key = "NONE"
-        else:
-            pie.key, pie.ctrl, pie.shift, pie.alt = event.type, event.ctrl, event.shift, event.alt
-            if not pie.enabled:
+        if key is not None and 0 <= cls.capturing < len(prefs.pies):
+            pie = prefs.pies[cls.capturing]
+            pie.key, pie.key_mod = key, key_mod
+            pie.ctrl, pie.shift, pie.alt, pie.oskey = mods
+            if key != "NONE" and not pie.enabled:
                 pie.enabled = True
-        KEYOPS_OT_pie_set_key.capturing = -1
+        cls.capturing, cls.held = -1, ()
         sync_keymaps()
         self._redraw(context)
         return {'FINISHED'}
@@ -4734,59 +5720,6 @@ class KEYOPS_OT_pie_set_key(Operator):
         for window in context.window_manager.windows:
             for area in window.screen.areas:
                 area.tag_redraw()
-
-
-class KEYOPS_OT_pie_set_hold_key(Operator):
-    bl_idname = "keyops.pie_set_hold_key"
-    bl_label = "Set Hold Key"
-    bl_description = ("Click, then press a keyboard key that must be held before the menu's key, for two-key "
-                      "shortcuts like W + Left Mouse. The held key still does what it does in Blender. "
-                      "Esc cancels, Backspace clears")
-    bl_options = {'INTERNAL'}
-
-    capturing = -1
-    index: IntProperty(default=-1, options={'SKIP_SAVE'}) # type: ignore
-    clear: BoolProperty(default=False, options={'SKIP_SAVE'}) # type: ignore
-
-    @classmethod
-    def description(cls, context, props):
-        return "Remove the held key, so the menu's key works alone" if props.clear else cls.bl_description
-
-    def invoke(self, context, event):
-        prefs = get_keyops_prefs()
-        if not 0 <= self.index < len(prefs.pies):
-            return {'CANCELLED'}
-        if self.clear:
-            return self.execute(context)
-        KEYOPS_OT_pie_set_hold_key.capturing = self.index
-        context.window_manager.modal_handler_add(self)
-        KEYOPS_OT_pie_set_key._redraw(context)
-        return {'RUNNING_MODAL'}
-
-    def execute(self, context):
-        prefs = get_keyops_prefs()  # run directly (not clicked), it can only clear the held key
-        if not self.clear or not 0 <= self.index < len(prefs.pies):
-            return {'CANCELLED'}
-        prefs.pies[self.index].key_mod = "NONE"
-        return {'FINISHED'}
-
-    def modal(self, context, event):
-        if event.value != 'PRESS' or event.type in _MODIFIER_KEYS or "MOUSEMOVE" in event.type or event.type.startswith("TIMER"):
-            return {'RUNNING_MODAL'}
-        prefs = get_keyops_prefs()
-        index = KEYOPS_OT_pie_set_hold_key.capturing
-        KEYOPS_OT_pie_set_hold_key.capturing = -1
-        if 0 <= index < len(prefs.pies):
-            pie = prefs.pies[index]
-            if event.type == 'BACK_SPACE':
-                pie.key_mod = "NONE"
-            elif event.type in HOLD_KEYS:
-                pie.key_mod = event.type
-            elif event.type != 'ESC' and "MOUSE" not in event.type:
-                self.report({'WARNING'}, f"{_KEY_NAMES.get(event.type, event.type)} can't be held: use a letter, "
-                                         "number, F key, Space, Tab, arrow or punctuation key")
-        KEYOPS_OT_pie_set_key._redraw(context)
-        return {'FINISHED'}
 
 
 from bpy_extras.io_utils import ExportHelper, ImportHelper  # noqa: E402
@@ -4910,7 +5843,7 @@ def _filter_tag(wm):
 
 def _filter_active(wm):
     return bool(wm.keyops.keyops_menu_filter_types) or wm.keyops.keyops_menu_filter_state != "ALL" \
-        or wm.keyops.keyops_menu_filter_editor != "ANY" or _filter_tag(wm) != "ANY"
+        or wm.keyops.keyops_menu_filter_source != "ALL" or wm.keyops.keyops_menu_filter_editor != "ANY" or _filter_tag(wm) != "ANY"
 
 
 def _menu_matches(wm, pie):
@@ -4926,6 +5859,9 @@ def _menu_matches(wm, pie):
         return False
     if wm.keyops.keyops_menu_filter_state == "OFF" and pie.enabled:
         return False
+    source = wm.keyops.keyops_menu_filter_source
+    if source != "ALL" and (pie.preset in PRESET_BY_ID) != (source == "BUILTIN"):
+        return False
     return wm.keyops.keyops_menu_filter_editor == "ANY" or wm.keyops.keyops_menu_filter_editor in editor_names(pie)
 
 
@@ -4939,6 +5875,7 @@ class KEYOPS_OT_pie_filter_clear(Operator):
         wm = context.window_manager
         wm.keyops.keyops_menu_filter_types = set()
         wm.keyops.keyops_menu_filter_state = "ALL"
+        wm.keyops.keyops_menu_filter_source = "ALL"
         wm.keyops.keyops_menu_filter_editor = "ANY"
         wm.keyops.keyops_menu_filter_tag = ""
         return {'FINISHED'}
@@ -4947,7 +5884,7 @@ class KEYOPS_OT_pie_filter_clear(Operator):
 class KEYOPS_OT_pie_filter_popup(Operator):
     bl_idname = "keyops.pie_filter_popup"
     bl_label = "Filter"
-    bl_description = "Show only some menus: by type, on or off, or where they work"
+    bl_description = "Show only some menus: by type, on or off, built-in or your own, or where they work"
     bl_options = {'INTERNAL'}
 
     def invoke(self, context, event):
@@ -4960,9 +5897,11 @@ class KEYOPS_OT_pie_filter_popup(Operator):
         wm = context.window_manager
         layout = self.layout
         layout.label(text="Type")
-        layout.column(align=True).prop(wm.keyops, "keyops_menu_filter_types", expand=True)
+        layout.row(align=True).prop(wm.keyops, "keyops_menu_filter_types", expand=True, icon_only=True)
         layout.label(text="Show")
         layout.row(align=True).prop(wm.keyops, "keyops_menu_filter_state", expand=True)
+        layout.label(text="Source")
+        layout.row(align=True).prop(wm.keyops, "keyops_menu_filter_source", expand=True)
         layout.label(text="Works In")
         layout.prop(wm.keyops, "keyops_menu_filter_editor", text="")
         if _filter_active(wm):
@@ -4977,22 +5916,31 @@ class KEYOPS_OT_pie_new_popup(Operator):
     bl_options = {'INTERNAL'}
 
     def invoke(self, context, event):
-        def draw(menu, ctx):  # a real menu: dark items, left aligned, like Blender's Add menus
-            for tid, name, _desc, icon, _n in MENU_TYPES:
-                menu.layout.operator("keyops.pie_add", text=name, **icon_kw(icon)).menu_type = tid
-        context.window_manager.popup_menu(draw, title="New")
-        return {'FINISHED'}
+        # a popup, not popup_menu(): a menu opened on press picks whatever is under the mouse on release
+        return context.window_manager.invoke_popup(self, width=200)
 
     def execute(self, context):
         return {'FINISHED'}
+
+    def draw(self, context):
+        experimental = getattr(get_keyops_prefs(), "experimental", False)
+        self.layout.label(text="New")
+        col = self.layout.column(align=True)
+        col.emboss = 'PULLDOWN_MENU'  # dark menu items, left aligned, like Blender's Add menus
+        for tid, name, _desc, icon, _n in MENU_TYPES:
+            if tid in EXPERIMENTAL_TYPES and not experimental:
+                continue  # still being worked on: only with Experimental on (ones already made keep working)
+            col.operator("keyops.pie_add", text=name, **icon_kw(icon)).menu_type = tid
 
 
 def _preset_key_text(preset):
     if preset["key"] in ("", "NONE"):
         return "No key"
     mods = [m for m, k in (("Ctrl", "ctrl"), ("Shift", "shift"), ("Alt", "alt")) if preset.get(k)]
+    if preset.get("key_mod", "NONE") not in ("NONE", ""):  # Maya's W, E, R + left mouse
+        mods.append(_KEY_NAMES.get(preset["key_mod"], preset["key_mod"]) + " +")
     text = " ".join(mods + [_KEY_NAMES.get(preset["key"], preset["key"])])
-    return text + " (hold)" if preset.get("key_event") == "HOLD" else text
+    return "Hold " + text if preset.get("key_event") == "HOLD" else text
 
 
 def _preset_summary(preset, limit=3):
@@ -5000,40 +5948,86 @@ def _preset_summary(preset, limit=3):
     return ", ".join(labels[:limit]) + (", ..." if len(labels) > limit else "")
 
 
+# (section id, heading) in the order the Add Preset popup lists them
+_PRESET_SECTIONS = (("GENERAL", "General"), ("UV", "UV Editor"), ("MARKING", "Maya Marking Menus"))
+
+
+def _preset_section(preset):
+    """Which heading of the Add Preset popup a preset goes under."""
+    if preset["id"] in MAYA_PRESETS:
+        return "MARKING"
+    return "UV" if preset.get("editor") == "UV Editor" else "GENERAL"
+
+
+def _preset_popup_columns():
+    """(popup width, name column factor) so no preset name or key gets cut off.
+
+    Text is measured with blf at Blender's default UI label size; invoke_popup scales
+    the width by the UI scale itself, so unscaled pixels are right here."""
+    import blf
+    blf.size(0, 11)
+    names = keys = 0
+    for preset in PRESETS:
+        if preset.get("sub") or preset.get("unlisted"):
+            continue
+        names = max(names, blf.dimensions(0, preset["name"])[0])
+        keys = max(keys, blf.dimensions(0, _preset_key_text(preset))[0])
+    name_w = names + 50  # check icon, button padding, a little slack
+    key_w = keys + 30   # label padding, popup border, a little slack
+    width = max(300, int(name_w + key_w))  # floor keeps the "Maya Marking Menus" + "Add All" heading whole
+    return width, min(0.7, max(0.3, name_w / width))
+
+
 class KEYOPS_OT_pie_preset_popup(Operator):
     bl_idname = "keyops.pie_preset_popup"
     bl_label = "Add Preset"
-    bl_description = "Add one of the ready-made menus"
+    bl_description = "Add one of the ready-made menus. Hover a menu to see its items"
     bl_options = {'INTERNAL'}
 
+    _split = 0.55  # name column share, set from the measured text in invoke
+
     def invoke(self, context, event):
-        return context.window_manager.invoke_popup(self, width=680)
+        width, split = _preset_popup_columns()
+        type(self)._split = split
+        return context.window_manager.invoke_popup(self, width=width)
 
     def execute(self, context):
         return {'FINISHED'}
 
     def draw(self, context):
-        self.layout.emboss = 'PULLDOWN_MENU'  # dark menu items, like Blender's Add menus
-        col = self.layout.column(align=True)
-        marking_heading = False
+        layout = self.layout
+        have = {p.preset for p in get_keyops_prefs().pies}
+        grouped = {}
         for preset in PRESETS:
-            if preset.get("sub"):
-                continue  # only used as another preset's submenu, added along with it
-            if preset["id"] in MAYA_PRESETS and not marking_heading:
-                marking_heading = True
-                self.layout.separator()
-                self.layout.label(text="Maya Marking Menus")
-                col = self.layout.column(align=True)
-                col.emboss = 'PULLDOWN_MENU'
-            split = col.split(factor=0.3, align=True)
-            split.operator("keyops.pie_add", text=preset["name"], icon='MESH_CIRCLE').preset = preset["id"]
-            info = split.split(factor=0.22, align=True)
-            key = info.row()
-            key.active = False
-            key.label(text=_preset_key_text(preset))
-            desc = info.row()
-            desc.active = False
-            desc.label(text=_preset_summary(preset))
+            if preset.get("sub") or preset.get("unlisted"):
+                continue  # a submenu of another preset (added along with it), or no longer offered
+            grouped.setdefault(_preset_section(preset), []).append(preset)
+
+        first = True
+        for sid, heading in _PRESET_SECTIONS:
+            presets = grouped.get(sid)
+            if not presets:
+                continue
+            if not first:
+                layout.separator()
+            first = False
+            title = layout.row()
+            title.active = False
+            title.label(text=heading)
+            if sid == "MARKING":  # every Maya menu at once
+                add = title.row()
+                add.alignment = 'RIGHT'
+                add.operator("keyops.pie_add", text="Add All", icon='ADD', emboss=False).preset = MAYA_ALL
+            col = layout.column(align=True)
+            col.emboss = 'PULLDOWN_MENU'  # dark menu items, like Blender's Add menus
+            for preset in presets:
+                row = col.split(factor=self._split, align=True)  # sized to the longest name and key
+                # ticked when it's already in your list (adding it again makes a second copy)
+                icon = 'CHECKMARK' if preset["id"] in have else 'BLANK1'
+                row.operator("keyops.pie_add", text=preset["name"], icon=icon).preset = preset["id"]
+                key = row.row()
+                key.active = False
+                key.label(text=_preset_key_text(preset))
 
 
 # ---------------------------------------------------------------- preferences tab
@@ -5041,12 +6035,15 @@ class KEYOPS_OT_pie_preset_popup(Operator):
 # ---------------------------------------------------------------- searchable pickers
 
 _op_items_cache = []
+# Blender draws the text after this character right-aligned and grey in search lists (Name ... MESH)
+_SEP = "|"
 
 
 def _all_operator_items():
-    """Every registered operator, for the 'All of Blender' search. Built once, on first use."""
+    """Every registered operator, for the 'All of Blender' search. Built once, on first use.
+    The list shows each operator's name; its Python name is in the tooltip."""
     if not _op_items_cache:
-        n = 20000
+        found = []
         for mod_name in dir(bpy.ops):
             mod = getattr(bpy.ops, mod_name)
             for op_name in dir(mod):
@@ -5057,13 +6054,15 @@ def _all_operator_items():
                     desc = (rna.description or "").split("\n")[0][:120]
                 except Exception:
                     continue
-                _op_items_cache.append((f"O:{idname}", f"{name}  ·  {idname}", desc, 'NONE', n))
-                n += 1
+                found.append((idname, name, mod_name, desc))
+        for n, (idname, name, mod_name, desc) in enumerate(found):
+            tip = f"{desc}  ({idname})" if desc else idname
+            _op_items_cache.append((f"O:{idname}", f"{name}{_SEP}{mod_name.upper()}", tip, 'NONE', 20000 + n))
     return _op_items_cache
 
 
 _KEYOPS_SEARCH = [("EMPTY", "Empty slot", "Leave this slot empty", 'X', 0)] + [
-    (f"C{i}", f"{label}  ·  {group}", f"{idname}  {props}".strip(), icon if icon in _ICONS else 'NONE', i + 1)
+    (f"C{i}", f"{label}{_SEP}{group.upper()}", f"{idname}  {props}".strip(), icon if icon in _ICONS else 'NONE', i + 1)
     for i, (group, _kind, label, icon, idname, props) in enumerate(_CATALOG)]
 
 
@@ -5073,8 +6072,9 @@ _menu_type_filter_cache = []
 
 def _menu_type_filter_items(_self, _context):
     """The menu types as flags for the list filter, with the same icons as everywhere else."""
-    if not _menu_type_filter_cache:
-        _menu_type_filter_cache.extend((t, n, d, i, 1 << k) for k, (t, n, d, i, _x) in enumerate(_menu_type_items()))
+    items = [(t, n, d, i, 1 << k) for k, (t, n, d, i, _x) in enumerate(_menu_type_items())]
+    if items != _menu_type_filter_cache:  # (see _menu_type_items: icon ids can change)
+        _menu_type_filter_cache[:] = items
     return _menu_type_filter_cache
 
 
@@ -5083,7 +6083,7 @@ def _user_menu_items():
     prefs = get_keyops_prefs()
     menus = tuple((p.uid, p.name, p.menu_type) for p in (getattr(prefs, "pies", None) or ()) if p.menu_type != "PANEL")
     if menus not in _menu_items_cache:  # Blender keeps pointers to these strings: keep every list alive
-        _menu_items_cache[menus] = [(f"K:{uid}", f"{name}  ·  open this Key Ops menu", "", enum_icon(TYPE_ICON.get(t, 'NONE')), 10000 + i)
+        _menu_items_cache[menus] = [(f"K:{uid}", f"{name}{_SEP}KEY OPS MENU", "Open this Key Ops menu", enum_icon(TYPE_ICON.get(t, 'NONE')), 10000 + i)
                                     for i, (uid, name, t) in enumerate(menus)]
     return _menu_items_cache[menus]
 
@@ -5095,8 +6095,8 @@ def _blender_panel_items():
     if not _panel_items_cache:
         for i, name in enumerate(sorted(n for n in dir(bpy.types) if "_PT_" in n and not n.startswith("KEYOPS"))):
             cls = getattr(bpy.types, name)
-            label = getattr(cls, "bl_label", "") or name
-            _panel_items_cache.append((f"P:{name}", f"{label}  ·  panel {name}", "", 'MENU_PANEL', 30000 + i))
+            label = getattr(cls, "bl_label", "") or name.split("_PT_", 1)[-1].replace("_", " ").title()
+            _panel_items_cache.append((f"P:{name}", f"{label}{_SEP}{name.split('_PT_')[0]}", f"Panel {name}", 'NONE', 30000 + i))
     return _panel_items_cache
 
 
@@ -5108,8 +6108,8 @@ def _blender_menu_items():
     if not _blender_menu_cache:
         for i, name in enumerate(sorted(n for n in dir(bpy.types) if "_MT_" in n and not n.startswith("KEYOPS"))):
             cls = getattr(bpy.types, name)
-            label = getattr(cls, "bl_label", "") or name
-            _blender_menu_cache.append((f"M:{name}", f"{label}  ·  menu {name}", "", 'COLLAPSEMENU', 40000 + i))
+            label = getattr(cls, "bl_label", "") or name.split("_MT_", 1)[-1].replace("_", " ").title()
+            _blender_menu_cache.append((f"M:{name}", f"{label}{_SEP}{name.split('_MT_')[0]}", f"Menu {name}", 'NONE', 40000 + i))
     return _blender_menu_cache
 
 
@@ -5124,12 +6124,14 @@ def _search_items(self, context):
         return _blender_panel_items()
     if self.scope == "OPERATORS":
         return _all_operator_items()
+    if self.scope == "MENUS":
+        return _blender_menu_items()
     return base if self.scope == "KEYOPS" else base + _all_operator_items() + _blender_menu_items()
 
 
 def _active_item(prefs, slot):
-    pie = prefs.pies[max(0, min(prefs.active_pie, len(prefs.pies) - 1))]
-    return pie.items[slot] if 0 <= slot < len(pie.items) else None
+    pie = _active_pie(prefs)  # None when there are no menus at all
+    return pie.items[slot] if pie is not None and 0 <= slot < len(pie.items) else None
 
 
 _grabbed = None  # (menu uid, item index) picked up with Ctrl+click, waiting for a Ctrl+click on its new place
@@ -5173,7 +6175,7 @@ class KEYOPS_OT_pie_slot_search(Operator):
     slot: IntProperty() # type: ignore
     step: IntProperty(default=-1, options={'SKIP_SAVE'}) # type: ignore  # >= 0: a macro step
     scope: EnumProperty(items=(("KEYOPS", "Key Ops", ""), ("ALL", "All of Blender", ""), ("PANELS", "Blender Panels", ""),
-                               ("OPERATORS", "Operators", ""))) # type: ignore
+                               ("OPERATORS", "Operators", ""), ("MENUS", "Blender Menus", ""))) # type: ignore
     action: EnumProperty(items=_search_items) # type: ignore
 
     def invoke(self, context, event):
@@ -5252,7 +6254,17 @@ class KEYOPS_OT_pie_slot_select(Operator):
     def invoke(self, context, event):
         if event.ctrl:
             return ctrl_click_move(self, context, self.slot)
-        return self.execute(context)
+        prefs = get_keyops_prefs()
+        item = _active_item(prefs, self.slot)
+        again = prefs.pie_slot == self.slot
+        self.execute(context)
+        # like the preview: an empty button, or a click on the selected one, opens the search for what it does
+        kind = _active_pie(prefs).menu_type if item is not None else ""
+        # (an empty item in a popup menu or dialog is a separator, and a Modal Value's item is a setting)
+        if item is not None and (item.kind == O or (item.kind == N and kind not in ("MENU", "DIALOG", "PANEL"))) \
+                and (again or _is_empty(item)) and kind != "MODAL":
+            bpy.ops.keyops.pie_slot_search('INVOKE_DEFAULT', slot=self.slot, scope="ALL")
+        return {'FINISHED'}
 
     def execute(self, context):
         get_keyops_prefs().pie_slot = self.slot
@@ -5542,7 +6554,7 @@ def _slot_button(row, pie, index, prefs, width=SLOT_W):
         return
     item = pie.items[index]
     empty = _is_empty(item)
-    text = ("Separator" if pie.menu_type == "MENU" else "Empty") if empty else (item.label or item.idname or "Macro")
+    text = "Empty" if empty else (item.label or item.idname or KIND_NAMES.get(item.kind, "Item"))
     selected = prefs.pie_slot == index
     styled = not selected and not empty  # the preview shows each button the way the menu draws it
     if styled:
@@ -5587,7 +6599,7 @@ def _is_empty(item):
     if item.kind == MACRO:
         return not len(item.steps)
     if item.kind in (SCRIPT, DRAW):
-        return not item.script.strip()
+        return True  # kept as data, never run
     if item.kind == LABEL:
         return not item.label.strip()
     return item.kind == N or not item.idname.strip()
@@ -5645,7 +6657,7 @@ def draw_menu_overview(layout, pie, prefs):
             box, last_row = b.column(), None
             continue
         if it.kind == BOX_END:
-            _layout_marker(box or cols[c], pie, i, prefs, "End Box", 'REMOVE')
+            _layout_marker(box or cols[c], pie, i, prefs, "End Group", 'REMOVE')
             box, last_row = None, None
             continue
         dest = box or cols[c]
@@ -5669,6 +6681,7 @@ LIST_LABELS = {
     "STICKY": lambda i: ("While Held", "On Release")[i] if i < 2 else "",
     "MODAL": lambda i: "Setting",
     "MACRO_OP": lambda i: f"Step {i + 1}",
+    "HIDE_UI": lambda i: "Hides",
 }
 TYPE_HINT = {
     "DIALOG": "Opens a small window with these buttons and settings",
@@ -5676,7 +6689,8 @@ TYPE_HINT = {
     "STACK": "Each press runs the next item",
     "STICKY": "A toggle setting here is only changed while the key is held",
     "MODAL": "Move the mouse or scroll to change it. Options like step=0.1, min=0, max=1",
-    "MACRO_OP": "The key runs every step in order, stopping if one fails",
+    "MACRO_OP": "The key runs every step in order",
+    "HIDE_UI": "The key hides all of these; press it again to show them",
 }
 
 
@@ -5759,7 +6773,7 @@ def draw_canvas_overview(layout, context, pie, prefs):
     elif pie.menu_type == "PIE" and len(pie.items) < ITEM_LIMIT["PIE"]:  # beyond the 8 directions
         add = row.row()
         add.ui_units_x = 8.0
-        add.operator("keyops.menu_item_add", text="Add Extra", icon='ADD')
+        add.menu("KEYOPS_MT_extra_add", text="Add Extra", icon='ADD')
     if pie.menu_type != "PANEL":
         tryit = row.row()
         tryit.ui_units_x = 5.0
@@ -5791,12 +6805,6 @@ class KEYOPS_UL_menus(bpy.types.UIList):
         name = row.row(align=True)
         name.active = p.enabled or index == data.active_pie
         name.prop(p, "name", text="", emboss=False, **icon_kw(TYPE_ICON.get(p.menu_type, 'NONE')))
-        subs = len(menu_family(data, p)) - 1
-        if subs:  # its own submenus are inside it, not separate rows
-            n = name.row()
-            n.active = False
-            n.alignment = 'RIGHT'
-            n.label(text=f"+{subs}")
         k = row.row(align=True)
         k.ui_units_x = 4.2
         k.alignment = 'RIGHT'
@@ -5805,9 +6813,9 @@ class KEYOPS_UL_menus(bpy.types.UIList):
             k.label(text="Sidebar")
         else:
             capturing = KEYOPS_OT_pie_set_key.capturing == index
-            k.alert = capturing or (p.enabled and bool(key_conflicts(p)[0]))
+            k.alert = capturing
             k.active = capturing or p.enabled or index == data.active_pie
-            k.operator("keyops.pie_set_key", text="Press a key..." if capturing else key_text(p),
+            k.operator("keyops.pie_set_key", text=capture_text() if capturing else key_text(p),
                        emboss=False).index = index
 
     def filter_items(self, context, data, propname):
@@ -5833,21 +6841,40 @@ def draw_menu_path(prefs, layout, pie):
         path.operator("keyops.pie_select", text=up.name, emboss=False).index = index[up.uid]
         path.label(text="", icon='RIGHTARROW_THIN')
     path.label(text=pie.name)
+    # new submenus and groups: right-click an item in the preview (New Sub-pie Here, New Below > Submenu)
     if subs:
         row.separator(factor=1.0)
         dim = row.row()
         dim.alignment = 'LEFT'
         dim.active = False
         dim.label(text="Submenus:")
-        buttons = row.row(align=True)  # the submenus: one joined strip of buttons
+        buttons = row.row(align=True)  # the submenus: plain text, like the path, each one clickable
         buttons.alignment = 'LEFT'
         for sub in subs:
-            buttons.operator("keyops.pie_select", text=sub.name.removeprefix(pie.name + ": ")).index = index[sub.uid]
-    if pie.menu_type in ("MENU", "PIE", "DIALOG", "PANEL"):
-        row.separator(factor=0.5)
-        row.operator("keyops.submenu_add", text="Add Sub-pie" if pie.menu_type == "PIE" else "Add Submenu", icon='ADD')
-        if pie.menu_type == "PIE":
-            row.operator("keyops.submenu_add", text="Add Group", icon='MESH_PLANE').group = True
+            buttons.operator("keyops.pie_select", text=sub.name.removeprefix(pie.name + ": "),
+                             emboss=False).index = index[sub.uid]
+
+
+class KEYOPS_OT_panel_tab_rename(Operator):
+    bl_idname = "keyops.panel_tab_rename"
+    bl_label = "Rename Tab"
+    bl_description = "Rename the sidebar (N) tab this panel is in. A new name makes a new tab"
+    bl_options = {'INTERNAL'}
+
+    def invoke(self, context, event):
+        if _active_pie(get_keyops_prefs()) is None:
+            return {'CANCELLED'}
+        return context.window_manager.invoke_popup(self, width=220)
+
+    def draw(self, context):
+        pie = _active_pie(get_keyops_prefs())
+        if pie is None:
+            return
+        self.layout.activate_init = True  # ready to type
+        self.layout.prop(pie, "tab", text="Tab")
+
+    def execute(self, context):
+        return {'FINISHED'}
 
 
 class KEYOPS_OT_submenu_add(Operator):
@@ -5860,6 +6887,8 @@ class KEYOPS_OT_submenu_add(Operator):
     group: BoolProperty(name="Group", default=False, options={'SKIP_SAVE'},
                         description="A group of buttons drawn in place (in a pie: several buttons in one direction) "
                                     "instead of a button that opens a menu") # type: ignore
+    slot: IntProperty(default=-1, options={'SKIP_SAVE'},
+                      description="The empty pie slot to put its button in (-1: the first free one)") # type: ignore
 
     @classmethod
     def description(cls, context, props):
@@ -5873,7 +6902,13 @@ class KEYOPS_OT_submenu_add(Operator):
         parent = _active_pie(prefs)
         if parent is None:
             return {'CANCELLED'}
-        n = len(submenus_of(prefs, parent.uid)) + 1
+        has_free = parent.menu_type == "PIE" and any(_is_empty(it) and it.kind == N for it in parent.items[:PIE_SLOTS])
+        if not has_free and len(parent.items) >= ITEM_LIMIT.get(parent.menu_type, LIST_LIMIT):
+            self.report({'WARNING'}, f"{parent.name} is full: remove an item to make room")
+            return {'CANCELLED'}
+        # a number no submenu of this menu uses yet (a deleted one leaves a gap: no two get the same name)
+        used = {int(t) for t in (sub.name.rsplit(" ", 1)[-1] for sub in submenus_of(prefs, parent.uid)) if t.isdigit()}
+        n = next(k for k in range(1, len(used) + 2) if k not in used)
         # a pie opens another pie (a sub-pie, also in the Maya-style marking menu); other menus a popup menu.
         # A group is a popup menu drawn in place.
         kind = "PIE" if parent.menu_type == "PIE" and not self.group else "MENU"
@@ -5888,10 +6923,20 @@ class KEYOPS_OT_submenu_add(Operator):
         if kind == "PIE":
             for _i in range(ITEM_MIN["PIE"]):  # its 8 directions, empty, ready to fill
                 sub.items.add().kind = N
+        else:
+            sub.items.add()  # one empty button to fill, like New > Popup Menu
         # the button in the parent: in a free pie slot, else at the end
-        free = next((it for it in parent.items if _is_empty(it) and it.kind == N), None) if parent.menu_type == "PIE" else None
-        if free is None and len(parent.items) < ITEM_LIMIT.get(parent.menu_type, 64):
-            free = parent.items.add()
+        free = next((it for it in parent.items[:PIE_SLOTS] if _is_empty(it) and it.kind == N), None) if parent.menu_type == "PIE" else None
+        pie_slot = parent.menu_type == "PIE" and 0 <= self.slot < len(parent.items)
+        if pie_slot and _is_empty(parent.items[self.slot]):  # the right-clicked empty slot
+            free = parent.items[self.slot]
+        if free is None and len(parent.items) < ITEM_LIMIT.get(parent.menu_type, LIST_LIMIT):
+            parent.items.add()
+            last = len(parent.items) - 1
+            if parent.menu_type != "PIE" and 0 <= self.slot < last:  # other menus: below the right-clicked item
+                parent.items.move(last, self.slot + 1)
+                last = self.slot + 1
+            free = parent.items[last]
         if free is not None:
             free.kind, free.idname, free.label = SUB, sub.uid, f"{what} {n}"
             if self.group:
@@ -5923,6 +6968,8 @@ def draw_pies_tab(prefs, context, layout):
     srow = side.row(align=True)
     srow.prop(wm.keyops, "keyops_menu_filter", text="", icon='VIEWZOOM')
     srow.operator("keyops.pie_filter_popup", text="", icon='FILTER', depress=_filter_active(wm))
+    if _history["current"] is None:
+        history_record(prefs)  # menus made before any save (first run): the starting point for undo
     lrow = side.row(align=False)
     # Blender's own list: click a row to edit that menu, double-click its name to rename, scroll, resize
     lrow.template_list("KEYOPS_UL_menus", "", prefs, "pies", prefs, "active_pie", rows=5 if narrow else 12)
@@ -5939,7 +6986,8 @@ def draw_pies_tab(prefs, context, layout):
         empty = side.row()
         empty.active = False
         empty.label(text="No menus match")
-    if not narrow:
+    if not narrow:  # under the list: the selected menu's settings, then those for every menu, then your values
+        draw_menu_settings(prefs, side, prefs.pies[active])
         draw_pie_feel(prefs, side, prefs.pies[active])
         draw_values(context, side)
     layout = outer.column()
@@ -5974,7 +7022,8 @@ def draw_pies_tab(prefs, context, layout):
         tab = where.row(align=True)
         tab.ui_units_x = BAR_FIELD_UNITS
         tab.prop(pie, "tab", text="", icon='MENU_PANEL')
-        draw_panel_options(box, pie, prefs)
+        opts = where.row(align=True)  # icon, header, order, parent: in a popover, not always on screen
+        opts.popover("KEYOPS_PT_panel_options", text="Panel", icon='PREFERENCES')
 
     box.separator(factor=0.8)
     # the preview, and the selected item's settings beside it (a wide window) or under it
@@ -5995,8 +7044,8 @@ def draw_pies_tab(prefs, context, layout):
         draw_pie_overview(left, pie, prefs)
     card_w = width * (0.78 if not narrow else 1.0) * (0.38 if wide else 1.0)
     draw_item_card(prefs, context, right, pie, compact=card_w < 430)
-    draw_menu_settings(prefs, right, pie)
-    if narrow:  # the pie settings and your values, under everything
+    if narrow:  # the menu's settings, those for every menu and your values, under everything
+        draw_menu_settings(prefs, layout, pie)
         draw_pie_feel(prefs, layout, pie)
         draw_values(context, layout)
 
@@ -6013,7 +7062,7 @@ def item_title(pie, item):
     if item.kind == BOX:
         return GROUP_NAMES.get(item.group_type, "Group") + (f": {item.label}" if item.label.strip() else "")
     if _is_empty(item):
-        return "Separator" if pie.menu_type != "PIE" else "Empty slot"
+        return "Empty" if pie.menu_type != "PIE" else "Empty Slot"
     if item.kind in (BREAK, BOX_END):
         return KIND_NAMES[item.kind]
     return item.label or action_name(item) or KIND_NAMES.get(item.kind, "Item")
@@ -6024,7 +7073,7 @@ def card_kind(pie, item):
     if item.kind == BOX:
         return GROUP_NAMES.get(item.group_type, "Group")
     if _is_empty(item):
-        return "Separator" if pie.menu_type != "PIE" else "Empty Slot"
+        return "Empty" if pie.menu_type != "PIE" else "Empty Slot"
     return KIND_NAMES.get(item.kind, "Item")
 
 
@@ -6038,7 +7087,7 @@ def look_options(pie, item):
     if k == LABEL:
         return {"width", "height", "alert", "active", "enabled"}
     opts = {"width", "height", "emboss", "alert", "active", "enabled"}
-    if k in (O, M, SUB, SCRIPT, MACRO):
+    if k in (O, M, SUB, MACRO):
         opts.add("depress")
     if k == P:
         opts.add("decorate")
@@ -6102,9 +7151,10 @@ def draw_item_card(prefs, context, layout, pie, compact=False):
         op = col.operator("keyops.pie_slot_search", text="Operator", icon='VIEWZOOM')
         op.slot, op.scope = slot, "ALL"
     elif k == LABEL:
-        r = col.row(align=True)
-        r.prop(item, "label", text="")
-        r.operator("keyops.pie_icon_picker", text="", **icon_kw(item.icon or 'IMAGE_DATA')).slot = slot
+        # 'Label:' in the name column, then its icon and text, lined up with the Type and Poll rows below
+        r = _field(col, "Label")
+        r.operator("keyops.pie_icon_picker", text="", **icon_kw(item.icon or 'ADD')).slot = slot
+        _prop_hint(r, item, "label", "", "", "Heading text")
     else:
         if k == MACRO:
             r = col.row(align=True)
@@ -6120,6 +7170,8 @@ def draw_item_card(prefs, context, layout, pie, compact=False):
             r = _field(col, "Label")
             r.operator("keyops.pie_icon_picker", text="", **icon_kw(item.icon or 'ADD')).slot = slot
             _prop_hint(r, item, "label", "", "", "No label: icon only")
+            r.separator(factor=0.5)
+            r.prop(item, "item_type", text="")  # what kind of item: on the label's row
         if k == MACRO:  # its steps, stacked in the order they run
             draw_macro_steps(col, item, slot, pie)
 
@@ -6136,8 +7188,8 @@ def draw_item_card(prefs, context, layout, pie, compact=False):
             _field(adv, "Run As").prop(item, "call_mode", text="")
             if item.idname.strip() == "keyops.toggle_ui_element":
                 adv.operator("keyops.pick_ui_element", text="Pick Blender UI to Hide", icon='HIDE_ON').slot = slot
-        inline = item.kind == O and item.idname.strip() != "keyops.toggle_ui_element" \
-            and bool(item.idname.strip()) and _op_rna(item.idname) is not None
+        rna = _op_rna(item.idname) if item.kind == O and item.idname.strip() != "keyops.toggle_ui_element" else None
+        inline = rna is not None and bool(_param_names(rna))  # an operator without options shows no panel
         if inline or has_operator_settings(item):
             col.separator(factor=0.6)
             if _foldout(col, prefs, "pie_show_op_params", "Operator Parameters"):
@@ -6214,23 +7266,31 @@ def draw_operator_settings(prefs, layout, item):
 
 def draw_panel_options(layout, pie, prefs):
     """A sidebar panel's header: its icon, hidden or closed at first, its order, and the panel it sits in."""
-    row = layout.row(align=True)
-    row.alignment = 'LEFT'
-    ic = row.row(align=True)
-    ic.alignment = 'LEFT'  # label and button at their own width, not stretched across the row
-    ic.ui_units_x = 3
-    ic.label(text="Icon:")
-    ic.operator("keyops.panel_icon_picker", text="", emboss=False, **icon_kw(pie.panel_icon.strip() or 'IMAGE_DATA'))
-    row.prop(pie, "panel_hide_header", toggle=True)
-    row.prop(pie, "panel_closed", toggle=True)
-    order = row.row(align=True)
-    order.ui_units_x = 5
-    order.prop(pie, "panel_order")
-    inside = row.row(align=True)
-    inside.ui_units_x = 8
+    col = layout.column()
+    row = col.row(align=True)
+    row.label(text="Icon")
+    row.operator("keyops.panel_icon_picker", text="", **icon_kw(pie.panel_icon.strip() or 'IMAGE_DATA'))
+    col.prop(pie, "panel_hide_header")
+    col.prop(pie, "panel_closed")
+    col.prop(pie, "panel_order")
     parent = find_pie(pie.panel_parent.strip())
-    inside.operator_menu_enum("keyops.panel_parent_pick", "target", icon='MENU_PANEL',
-                              text=f"Inside {parent.name}" if parent else "Own Panel")
+    col.operator_menu_enum("keyops.panel_parent_pick", "target", icon='MENU_PANEL',
+                           text=f"Inside {parent.name}" if parent else "Own Panel")
+
+
+class KEYOPS_PT_panel_options(bpy.types.Panel):
+    """The Panel button in the bar above a sidebar panel's preview."""
+    bl_label = "Panel"
+    bl_space_type = 'TOPBAR'
+    bl_region_type = 'HEADER'
+    bl_options = {'INSTANCED'}
+    bl_ui_units_x = 11
+
+    def draw(self, context):
+        prefs = get_keyops_prefs()
+        pie = _active_pie(prefs)
+        if pie is not None and pie.menu_type == "PANEL":
+            draw_panel_options(self.layout, pie, prefs)
 
 
 def _parent_choices(self, context):
@@ -6264,29 +7324,31 @@ def _note(layout, text):
     r.label(text=text)
 
 
+def _problem_box(layout, problem):
+    """What's wrong with what was typed, explained right under the field."""
+    if not problem:
+        return
+    tip = layout.box().column(align=True)
+    tip.scale_y = 0.8
+    for n, line in enumerate(textwrap.wrap(problem, 70)):
+        tip.label(text=line, icon='ERROR' if n == 0 else 'BLANK1')
+
+
+def _type_beside_label(item):
+    """True when the item's Label row is shown, so its Type sits on that row (see draw_item_settings)."""
+    return item.kind not in (BOX, LABEL) and not _is_empty(item)         and not (item.kind == P and item.setting_style == "CHECKBOX")
+
+
 def draw_item_advanced(context, col, pie, item, slot, looks):
     """Less used: what kind of item it is, its command, Python and macros, when it shows."""
     k = item.kind
     if k == BOX:
         col.prop(item, "prop_split")
         return
-    _field(col, "Type").prop(item, "item_type", text="")
-    if k in (SCRIPT, DRAW):
-        if k == DRAW:
-            _note(col, "Runs on every redraw. Names: layout, context (C), bpy, D, icon(\"keyops:name\")")
-        lines = item.script.rstrip("\n").split("\n")
-        if len(lines) > 1:  # longer scripts: a read-only preview, edited in the Text Editor
-            pre = col.box().column(align=True)
-            pre.scale_y = 0.8
-            for line in lines[:8]:
-                pre.label(text=line.replace("\t", "    ") or " ")
-            if len(lines) > 8:
-                _note(pre, f"... {len(lines) - 8} more lines")
-        else:
-            col.prop(item, "script", text="", icon='SCRIPT')
-        r = col.row(align=True)
-        r.operator("keyops.script_edit", text="Edit in Text Editor", icon='TEXT')
-        r.operator("keyops.script_save", text="Save to Item", icon='FILE_TICK')
+    if not _type_beside_label(item):  # (otherwise it's on the Label row)
+        _field(col, "Type").prop(item, "item_type", text="")
+    if k in (SCRIPT, DRAW):  # one row of its own (a note), so the item's other settings still draw below
+        _note(col, "Key Ops doesn't run Python from menus. The item and its code are kept.")
     elif k == O:
         # One line: operator and options, e.g. bpy.ops.mesh.primitive_cube_add(size=2). Takes pasted Info commands too.
         row = _field(col, "Operator")
@@ -6294,12 +7356,13 @@ def draw_item_advanced(context, col, pie, item, slot, looks):
                    "Paste from the Info editor or Python Console, e.g. bpy.ops.mesh.primitive_cube_add(size=2)")
         op = row.operator("keyops.pie_slot_search", text="", icon='VIEWZOOM')  # or pick it from every operator
         op.slot, op.scope = slot, "OPERATORS"
+        _problem_box(col, operator_problem(item.idname))
     elif k in (M, PANEL_ITEM):
         row = _field(col, "Menu" if k == M else "Panel")
         _prop_hint(row, item, "idname", "", "",
                    "e.g. VIEW3D_MT_add" if k == M else "e.g. VIEW3D_PT_overlay")
         op = row.operator("keyops.pie_slot_search", text="", icon='VIEWZOOM')
-        op.slot, op.scope = slot, "ALL" if k == M else "PANELS"
+        op.slot, op.scope = slot, "MENUS" if k == M else "PANELS"
     elif k == SUB:
         target = find_pie(item.idname)
         op = _field(col, "Opens").operator("keyops.pie_slot_search", text=target.name if target else "Pick a menu",
@@ -6308,6 +7371,7 @@ def draw_item_advanced(context, col, pie, item, slot, looks):
     elif k != LABEL:
         if k == P:
             _field(col, "Setting").prop(item, "idname", text="")
+            _problem_box(col, setting_path_problem(item.idname) if item.idname.strip() else "")
             found = setting_rna(item, context)
             if found is not None and getattr(found[0], "array_length", 0):  # location, color, a layer mask
                 _field(col, "Index").prop(item, "index", text="Index" if item.index >= 0 else "All Values")
@@ -6357,31 +7421,72 @@ def _prop_with_help(layout, owner, prop, text, icon, docs_page, hint=""):
 
 
 def _draw_shortcut_row(prefs, layout, pie):
-    """'Shortcut  [W] + [Left Mouse]': the key to hold first (optional) and the menu's own key, each set by
-    clicking it and pressing a key. Lines up with the property-split rows above it."""
+    """'Shortcut  [Ctrl R]': one button that records the whole shortcut. While it records, a hint line
+    below says how to make a two-key shortcut. Lines up with the property-split rows above it."""
     index = next((i for i, p in enumerate(prefs.pies) if p.uid == pie.uid), -1)
+    capturing = KEYOPS_OT_pie_set_key.capturing == index
     sp = layout.split(factor=0.4)
     name = sp.row()
     name.alignment = 'RIGHT'
     name.label(text="Shortcut")
     row = sp.row(align=True)
-    hold = row.row(align=True)
-    holding = KEYOPS_OT_pie_set_hold_key.capturing == index
-    has_hold = pie.key_mod not in ("", "NONE")
-    hold.alert = holding
-    hold.active = holding or has_hold
-    hold.operator("keyops.pie_set_hold_key", depress=holding,
-                  text="Press a key..." if holding else (_KEY_NAMES.get(pie.key_mod, pie.key_mod) if has_hold else "Hold...")
-                  ).index = index
-    if has_hold and not holding:
-        clear = hold.operator("keyops.pie_set_hold_key", text="", icon='X')
-        clear.index, clear.clear = index, True
-    row.label(text="", icon='ADD')
-    main = row.row(align=True)
-    capturing = KEYOPS_OT_pie_set_key.capturing == index
-    main.alert = capturing or (pie.enabled and bool(key_conflicts(pie)[0]))
-    main.operator("keyops.pie_set_key", depress=capturing,
-                  text="Press a key..." if capturing else key_text(pie, hold=False)).index = index
+    row.alert = capturing
+    row.operator("keyops.pie_set_key", depress=capturing,
+                 text=capture_text() if capturing else key_text(pie)).index = index
+    ui = bpy.context.window_manager.keyops
+    advanced = ui.keyops_shortcut_advanced
+    row.prop(ui, "keyops_shortcut_advanced", text="", icon='OPTIONS', toggle=True)
+    if capturing:
+        sp = layout.split(factor=0.4)
+        sp.label(text="")
+        hint = sp.column(align=True)
+        hint.active = False
+        for line in ("Key, or Ctrl/Shift/Alt + key", "Two keys: hold one, press next", "Esc: cancel, Backspace: clear"):
+            hint.label(text=line)
+    elif pie.enabled:
+        _draw_key_conflicts(prefs, layout, pie)
+    if not advanced:
+        return
+    # Advanced: every part of the shortcut as its own field, for combos that are awkward to press
+    adv = layout.column(align=True)
+    adv.use_property_split = True
+    adv.prop(pie, "key_type", text="Key")
+    sp = adv.split(factor=0.4)
+    name = sp.row()
+    name.alignment = 'RIGHT'
+    name.label(text="Modifiers")
+    mods = sp.row(align=True)
+    for i, label in enumerate(_MOD_NAMES):
+        mods.prop(pie, "key_mods", index=i, text=label, toggle=True)
+    adv.prop(pie, "key_mod", text="Hold First")
+
+
+def _draw_key_conflicts(prefs, layout, pie):
+    """Under the Shortcut row: the other Key Ops menus on the same key, each with a button to edit it and one to
+    turn it off, and Blender's own shortcuts the key takes over. Only reads the keymaps, never changes them."""
+    clashes, replaces = key_conflicts(pie)
+    if not clashes and not replaces:
+        return
+    sp = layout.split(factor=0.4)
+    sp.label(text="")
+    col = sp.column(align=True)
+    for name in clashes:
+        index = next((i for i, p in enumerate(prefs.pies) if p.name == name and p.uid != pie.uid), -1)
+        row = col.row(align=True)
+        row.alert = True
+        row.label(text=f"Same key as {name}", icon='ERROR')
+        if index >= 0:  # another custom menu: edit it, or turn it off
+            row.operator("keyops.pie_select", text="", icon='GREASEPENCIL').index = index
+            row.prop(prefs.pies[index], "enabled", text="")
+    shown = replaces[:4]
+    for text in shown:
+        row = col.row(align=True)
+        row.active = False
+        row.label(text=f"Replaces {text}", icon='INFO')
+    if len(replaces) > len(shown):
+        row = col.row(align=True)
+        row.active = False
+        row.label(text=f"and {len(replaces) - len(shown)} more")
 
 
 def draw_menu_settings(prefs, layout, pie):
@@ -6393,31 +7498,36 @@ def draw_menu_settings(prefs, layout, pie):
     c.use_property_split = True
     c.use_property_decorate = False
     c.separator(factor=0.3)
-    _prop_with_help(c, pie, "condition", "Show When", 'SCRIPT', "pie-menus.html#poll",
+    _prop_with_help(c, pie, "condition", "Poll", 'SCRIPT', "pie-menus.html#poll",
                     "Open only when true, e.g. obj and obj.type == 'MESH'")
     if pie.menu_type not in {"PANEL", "STICKY", "MODAL"}:
         c.prop(pie, "key_event", text="Opens On")
     if pie.menu_type != "PANEL":
         _draw_shortcut_row(prefs, c, pie)
-    if pie.menu_type in {"DIALOG", "PANEL"}:
+    if pie.menu_type in {"DIALOG", "PANEL"} and pie.columns != 1:
+        # Next Column and the groups lay a menu out; this older setting only shows to set it back to 1
         c.prop(pie, "columns")
     if pie.menu_type == "DIALOG":
         c.row().prop(pie, "dialog_mode", expand=True)
     if pie.menu_type == "STACK":
         c.prop(pie, "stack_reset")
-    if pie.menu_type in ("PIE", "MENU", "DIALOG"):  # these can sit in Blender's own menus, headers and panels
+    if pie.menu_type in ("MENU", "DIALOG"):  # these can sit in Blender's own menus, headers and panels
         c.prop(pie, "append_to", text="Add To", icon='ADD')
-    if pie.menu_type in ("PIE", "MENU", "DIALOG") and pie.append_to.strip():
+    if pie.menu_type in ("MENU", "DIALOG") and pie.append_to.strip():
         c.row().prop(pie, "append_as", expand=True)
         if not hasattr(bpy.types, pie.append_to.strip()):
             warn = c.row()
             warn.alert = True
             warn.label(text="Blender has no menu, header or panel with that name", icon='ERROR')
+    if pie.menu_type == "PIE":  # each pie has its own style; a sub-pie opens the way its top menu does
+        chain = owner_chain(prefs, pie) if pie.owner else []
+        c.row().prop(chain[0] if chain else pie, "pie_style", expand=True,
+                     text=f"Style of {chain[0].name}" if chain else "Style")
     if uses_marking(pie):  # Blender's pies take these from its preferences
         feel = c.column(align=True)
         feel.prop(pie, "radius", text="Size")
         feel.prop(pie, "threshold", text="Flick Distance")
-    if pie.preset in PRESET_BY_ID:
+    if pie.preset in PRESET_BY_ID and differs_from_preset(pie):  # only once something was changed
         c.separator(factor=0.5)
         c.operator("keyops.pie_reset", text="Reset to Preset", icon='LOOP_BACK')
 
@@ -6455,26 +7565,22 @@ def draw_values(context, layout):
 
 
 def draw_pie_feel(prefs, layout, pie=None):
-    """The no-lag option. It's Blender's own pie animation setting, shown here so it's easy to find:
-    the person changes it, Key Ops never writes Blender's preferences itself.
-    Only shown while the selected menu is a pie menu."""
-    if pie is not None and pie.menu_type != "PIE":
-        return
+    """Settings for every menu, always under the list: how fast pies open (Blender's own pie animation setting,
+    shown here so it's easy to find: the person changes it, Key Ops never writes Blender's preferences itself)
+    and the look shared by every marking menu. A pie's own Style is in its Menu Settings."""
     box = layout.box()
-    box.label(text="Pie Menu Settings")
-    box.prop(bpy.context.preferences.view, "pie_animation_timeout", text="Animation Timeout (0 = No Lag)")
-    if pie is not None:  # each pie menu has its own style; a submenu opens the way its top menu does
-        chain = owner_chain(prefs, pie) if pie.owner else []
-        row = box.row(align=True)
-        row.label(text=f"Style of {chain[0].name}" if chain else "Style of this menu")
-        row.prop(chain[0] if chain else pie, "pie_style", expand=True)
-    # the marking look is shared by every marking menu
-    if (uses_marking(pie) if pie is not None else any(uses_marking(p) for p in prefs.pies)):
+    box.label(text="Global Menu Settings")
+    if pie is not None and pie.menu_type == "PIE" and not uses_marking(pie):
+        # only Blender-style pies animate when they open; a marking menu draws itself and never uses it
+        box.prop(bpy.context.preferences.view, "pie_animation_timeout", text="Open Animation Speed")
+    if uses_marking(pie):  # only with a marking menu selected, where it applies
+        # folded open only for this session: it always starts collapsed
+        wm = bpy.context.window_manager
+        shown = getattr(wm.keyops, "keyops_show_marking_look", False)
         look = box.row()
         look.alignment = 'LEFT'
-        look.prop(prefs, "pie_show_marking", emboss=False,
-                  icon='DOWNARROW_HLT' if prefs.pie_show_marking else 'RIGHTARROW')
-        if prefs.pie_show_marking:
+        look.prop(wm.keyops, "keyops_show_marking_look", emboss=False, icon='DOWNARROW_HLT' if shown else 'RIGHTARROW')
+        if shown:
             from . import marking_menu
             marking_menu.draw_look_settings(prefs, box.column())
 
@@ -6508,22 +7614,23 @@ def draw_macro_steps(layout, item, slot, pie=None):
             mv = r.operator("keyops.macro_step_move", text="", icon=icon)
             mv.step, mv.direction = n, d
         r.operator("keyops.macro_step_remove", text="", icon='X').step = n
-        if shown and _op_rna(step.idname or "") is not None:
+        step_rna = _op_rna(step.idname or "") if shown else None
+        if step_rna is not None and _param_names(step_rna):  # no box for an operator without options
             draw_inline_params(box.box(), pie, slot, n, step)
     box.operator("keyops.macro_step_add", text="Add Step", icon='ADD')
 
 
 property_classes = (KeyOpsValue, KeyOpsMacroStep, KeyOpsPieItem, KeyOpsPie, KeyOpsExportChoice)
-classes = (KEYOPS_OT_panel_parent_pick, KEYOPS_MT_pie_submenu, KEYOPS_OT_submenu_add, WM_OT_keyops_run_script, KEYOPS_OT_script_edit, KEYOPS_OT_script_save, KEYOPS_OT_slot_set_kind,
+classes = (KEYOPS_OT_panel_parent_pick, KEYOPS_PT_panel_options, KEYOPS_MT_pie_submenu, KEYOPS_OT_submenu_add, KEYOPS_OT_panel_tab_rename, KEYOPS_OT_slot_set_kind,
            KEYOPS_OT_pie_duplicate, KEYOPS_OT_value_add, KEYOPS_OT_value_remove,
-           WM_OT_keyops_call_pie, WM_OT_keyops_run_macro, KEYOPS_OT_menu_item_add, KEYOPS_OT_menu_item_remove,
-           KEYOPS_OT_menu_item_insert, KEYOPS_MT_item_insert, KEYOPS_OT_item_options, KEYOPS_OT_item_wrap, KEYOPS_MT_item_add,
+           WM_OT_keyops_call_pie, WM_OT_keyops_run_macro, WM_OT_keyops_run_macro_steps, KEYOPS_OT_menu_item_add, KEYOPS_OT_menu_item_remove,
+           KEYOPS_OT_menu_item_insert, KEYOPS_MT_item_insert, KEYOPS_MT_item_insert_at, KEYOPS_OT_item_options, KEYOPS_OT_item_wrap, KEYOPS_MT_item_add, KEYOPS_MT_extra_add,
            KEYOPS_OT_add_button_to_menu, KEYOPS_MT_add_to_menu, KEYOPS_MT_add_to_where, KEYOPS_OT_menu_append_here,
            KEYOPS_OT_panel_to_menu, KEYOPS_MT_extend_here, *_here_menu_classes,
            KEYOPS_OT_item_ungroup, KEYOPS_MT_item_wrap,
            KEYOPS_OT_menu_item_move, KEYOPS_OT_slot_make_macro, KEYOPS_OT_macro_step_add, KEYOPS_OT_macro_step_remove,
-           KEYOPS_OT_macro_step_move, KEYOPS_OT_operator_params, KEYOPS_PT_menu_preview_mode, KEYOPS_OT_operator_params_reset, KEYOPS_OT_macro_step_params, KEYOPS_OT_pie_new_popup, KEYOPS_OT_pie_move, KEYOPS_OT_component_mode, KEYOPS_OT_slot_swap, KEYOPS_OT_slot_copy, KEYOPS_OT_slot_paste, KEYOPS_OT_pie_filter_popup, KEYOPS_OT_pie_filter_clear, KEYOPS_OT_pie_select, KEYOPS_OT_pie_add, KEYOPS_OT_pie_remove,
-           KEYOPS_OT_pie_reset, KEYOPS_OT_pie_set_key, KEYOPS_OT_pie_set_hold_key, KEYOPS_OT_pie_preset_popup, KEYOPS_OT_pie_slot_search,
+           KEYOPS_OT_macro_step_move, KEYOPS_OT_operator_params, KEYOPS_PT_menu_preview_mode, KEYOPS_PT_rename, KEYOPS_OT_slot_duplicate, KEYOPS_OT_operator_params_reset, KEYOPS_OT_macro_step_params, KEYOPS_OT_pie_new_popup, KEYOPS_OT_pie_move, KEYOPS_OT_component_mode, KEYOPS_OT_select_all_here, KEYOPS_OT_slot_swap, KEYOPS_OT_slot_copy, KEYOPS_OT_slot_paste, KEYOPS_OT_pie_filter_popup, KEYOPS_OT_pie_filter_clear, KEYOPS_OT_pie_select, KEYOPS_OT_menu_undo, KEYOPS_OT_pie_add, KEYOPS_OT_pie_remove,
+           KEYOPS_OT_pie_reset, KEYOPS_OT_pie_set_key, KEYOPS_OT_pie_preset_popup, KEYOPS_OT_pie_slot_search,
            KEYOPS_OT_pie_slot_select, KEYOPS_PT_icon_palette, KeyOpsIconRow, KEYOPS_UL_icon_rows, KEYOPS_UL_menus, KEYOPS_MT_menu_list_specials, KEYOPS_OT_pie_icon_picker, KEYOPS_OT_panel_icon_picker, KEYOPS_OT_pie_set_icon, KEYOPS_OT_pie_icon_search,
            KEYOPS_OT_settings_export, KEYOPS_OT_settings_import)
 
@@ -6562,12 +7669,21 @@ def register():
         ("ALL", "All", "Enabled and disabled menus"),
         ("ON", "Enabled", "Only menus whose checkbox in the list is ticked"),
         ("OFF", "Disabled", "Only menus whose checkbox in the list is not ticked")])
+    KeyOpsWindowProperties.keyops_menu_filter_source = EnumProperty(name="Source", items=[
+        ("ALL", "All", "Built-in and custom menus"),
+        ("BUILTIN", "Built-in", "Only the menus that come with Key Ops"),
+        ("CUSTOM", "Custom", "Only menus you made yourself (new, duplicated or imported)")])
     KeyOpsWindowProperties.keyops_menu_filter_tag = StringProperty(
         name="Tag", description="Show only menus with this tag",
         search=lambda self, context, text: [t for t in all_tags() if text.strip().lower() in t])
     KeyOpsWindowProperties.keyops_menu_filter_editor = EnumProperty(
         name="Works In", items=[("ANY", "Anywhere", "Menus for any editor", 'WORLD', 0)] + [(e[0], e[1], e[2], e[3], i + 1) for i, e in enumerate(EDITORS)])
-    KeyOpsWindowProperties.keyops_script_text = StringProperty()
+    KeyOpsWindowProperties.keyops_shortcut_advanced = BoolProperty(
+        name="Advanced", description="Set the shortcut's key, Ctrl/Shift/Alt/Cmd and held key one by one",
+        options={'SKIP_SAVE'})
+    KeyOpsWindowProperties.keyops_insert_at = IntProperty(default=-1)  # the + clicked in the preview
+    KeyOpsWindowProperties.keyops_insert_row = StringProperty()
+    KeyOpsWindowProperties.keyops_show_marking_look = BoolProperty(name="Marking Menu Look", default=False)
     KeyOpsWindowProperties.keyops_paste_command = StringProperty(
         name="Paste Command", description="Paste a bpy.ops command copied from Blender's Info editor", update=_paste_command)
     KeyOpsWindowProperties.keyops_icon_filter = StringProperty(
@@ -6579,9 +7695,11 @@ def register():
         name="Category", items=[(c[0], c[1], f"{c[1]} icons") for c in ICON_CATEGORIES] + [("OTHER", "Other", "Everything else")],
         update=_icon_rows_update)
     sync_keymaps()
+    register_editor_keys()
 
 
 def unregister():
+    remove_blender_macros()
     remove_user_panels()
     if bpy.app.timers.is_registered(_inline_sync):
         bpy.app.timers.unregister(_inline_sync)
@@ -6597,6 +7715,8 @@ def unregister():
     from . import settings_store
     settings_store.flush_now()  # don't lose a change made just before disabling
     _remove_pie_keymaps()
+    unregister_editor_keys()
+    history_clear()
     del KeyOpsWindowProperties.keyops_icon_category
     del KeyOpsWindowProperties.keyops_icon_filter
     del KeyOpsWindowProperties.keyops_icon_rows
@@ -6609,9 +7729,13 @@ def unregister():
     del KeyOpsWindowProperties.keyops_menu_filter
     del KeyOpsWindowProperties.keyops_menu_filter_types
     del KeyOpsWindowProperties.keyops_menu_filter_state
+    del KeyOpsWindowProperties.keyops_menu_filter_source
     del KeyOpsWindowProperties.keyops_menu_filter_editor
     del KeyOpsWindowProperties.keyops_menu_filter_tag
-    del KeyOpsWindowProperties.keyops_script_text
+    del KeyOpsWindowProperties.keyops_shortcut_advanced
+    del KeyOpsWindowProperties.keyops_insert_at
+    del KeyOpsWindowProperties.keyops_insert_row
+    del KeyOpsWindowProperties.keyops_show_marking_look
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
     menu_canvas.unregister()
@@ -6656,7 +7780,7 @@ def values_from_data(prefs, data, merge):
 
 def _register_section():
     from . import settings_store
-    settings_store.register_section("pie_menus", pies_to_data, pies_from_data, own_file=True,
+    settings_store.register_section("pie_menus", _save_pies, pies_from_data, own_file=True,
                                     schema=PIE_SCHEMA, migrations=PIE_MIGRATIONS, oldest=PIE_OLDEST)
     settings_store.register_section("values", values_to_data, values_from_data, own_file=True, schema=1)
 

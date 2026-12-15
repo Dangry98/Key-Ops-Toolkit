@@ -4,6 +4,9 @@ import bpy
 from bpy.app.handlers import persistent
 from ..utils.utilities import BLENDER_VERSION
 
+# The feature only runs below this version (Blender 5.2 and older)
+MAX_VERSION = (5, 3, 0)
+
 previous_selected_objects = []
 clicked_in_outliner = False
 
@@ -106,7 +109,7 @@ def draw_options_in_outliner(self, context):
         return
     layout = self.layout
     layout.label(text="Selection")
-    if BLENDER_VERSION < (5, 2, 0):
+    if BLENDER_VERSION < MAX_VERSION:
         row = layout.row()
         row.prop(context.scene.keyops, 'auto_focus_in_outliner')
         row = layout.row()
@@ -143,7 +146,7 @@ class OutlinerClick(bpy.types.Operator):
 
 
 def register():
-    if BLENDER_VERSION < (5, 2, 0):
+    if BLENDER_VERSION < MAX_VERSION:
         bpy.utils.register_class(OutlinerClick)
         bpy.types.OUTLINER_PT_filter.prepend(draw_options_in_outliner)
 
@@ -154,14 +157,14 @@ def unregister():
         bpy.app.timers.unregister(selection_option_handler)
     if register_handler in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(register_handler)
-    if BLENDER_VERSION < (5, 2, 0):
+    if BLENDER_VERSION < MAX_VERSION:
         bpy.types.OUTLINER_PT_filter.remove(draw_options_in_outliner)
         bpy.utils.unregister_class(OutlinerClick)
 
 
 def set_enabled(on):
     """The selection options run from a timer, started again after each file load, while the feature is on."""
-    if BLENDER_VERSION >= (5, 2, 0):
+    if BLENDER_VERSION >= MAX_VERSION:
         return
     if on:
         bpy.app.timers.register(register_handler)

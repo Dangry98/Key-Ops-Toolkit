@@ -28,7 +28,7 @@ from .operators import (
     flatten, legacy_shortcuts, looptools_menu, material_index, maya_navigation, maya_pivot, mesh_cleanup,
     modi_key, offset_extrude_edge, origin_to_selection, outliner_options,
     parent_used_objects, poly_count_list, quick_bake_name, quick_export, realign_rotation, rebevel, resample_edges, select_similar,
-    set_cylinder_sides, set_flow, slide_scale, smart_apply_scale, smart_extrude, snap_to_floor, subobject_modes, toggle_retopology, toolkit_panel,
+    set_cylinder_sides, set_flow, slide_scale, smart_apply_scale, smart_extrude, snap_to_floor, subobject_modes, toolkit_panel,
     uv_tools, viewport_menu,
 )
 from .operators.xray_select import register_xray_select, unregister_xray_select
@@ -104,7 +104,6 @@ def register():
     register_module(maya_navigation)
     register_module(maya_pivot)
     register_module(double_click_select_island)
-    register_module(toggle_retopology)
 
     # Game art
     register_module(quick_export)
@@ -144,8 +143,13 @@ def register():
 
 
 def unregister():
-    toggle_retopology.reset_retopo_themes_on_unregister_addon()
-    features.switch_all_off()
+    # Undo what Key Ops changed in Blender first. A failure here must never stop the modules
+    # below from unregistering, or enabling the add-on again would fail with "already registered".
+    try:
+        features.switch_all_off()
+    except Exception:
+        import traceback
+        traceback.print_exc()
 
     unregister_module(hide_ui)
     unregister_module(welcome)
@@ -170,7 +174,6 @@ def unregister():
     unregister_module(quick_bake_name)
     unregister_module(quick_export)
 
-    unregister_module(toggle_retopology)
     unregister_module(double_click_select_island)
     unregister_module(maya_pivot)
     unregister_module(maya_navigation)

@@ -14,7 +14,7 @@ addon_utils.enable(MOD, default_set=True)
 PM = sys.modules[MOD + ".pie_menus"]
 p = bpy.context.preferences.addons[MOD].preferences
 if not p.pies_installed:
-    PM.install_presets(p, "BLENDER_PLUS")
+    PM.install_presets(p, "PRO")
 win = bpy.context.window_manager.windows[0]
 
 def v3d():

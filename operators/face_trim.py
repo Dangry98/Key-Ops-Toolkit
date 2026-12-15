@@ -6,11 +6,22 @@ an exact copy of the marked faces lifted by Offset, plus a wall of Width running
 over the faces beside it, with trim sheet UVs in one row. A sibling of Live Edge Trim.
 """
 import bpy
-from bpy.props import FloatProperty
+from bpy.props import BoolProperty, FloatProperty
 
 FACE_TRIM_GROUP = "Face Trim"  # resources/node_groups.blend
 FACE_TRIM_MOD = "Face Trim"
 ATTR_PREFIX = "keyops_face_trim"
+
+
+def face_trim_group():
+    """The Face Trim group for a new trim: the file's own when it's this add-on's build, else a fresh copy from
+    resources/ (an older one is renamed and left to the trims that use it, so they keep working as they were)."""
+    from ..utils.node_groups import get_node_group
+    from .edge_trim import LIVE_BUILD  # (one fingerprint for every group the build script makes)
+    group = bpy.data.node_groups.get(FACE_TRIM_GROUP)
+    if group is not None and LIVE_BUILD is not None and group.get("keyops_build") != LIVE_BUILD:
+        group.name = FACE_TRIM_GROUP + " (older)"
+    return get_node_group(FACE_TRIM_GROUP)
 
 
 def face_select_mode(context):
@@ -37,21 +48,28 @@ class KEYOPS_OT_face_trim(bpy.types.Operator):
                                      "in metres") # type: ignore
     offset: FloatProperty(name="Offset", default=0.002, min=0.0, soft_max=0.1, subtype='DISTANCE',
                           description="Gap between the trim and the surface, in metres") # type: ignore
+    flat_borders: BoolProperty(name="Wall on Flat Borders", default=True,
+                               description="Also run the wall where the faces beside the selection carry on flat "
+                                           "(like the trim's open ends); off: no wall there") # type: ignore
 
     @classmethod
     def poll(cls, context):
         obj = context.edit_object
         return obj is not None and obj.type == 'MESH' and face_select_mode(context)
 
+    def invoke(self, context, event):
+        from ..utils.node_groups import load_before_redo
+        load_before_redo(FACE_TRIM_GROUP, load=face_trim_group)
+        return self.execute(context)
+
     def execute(self, context):
-        from ..utils.node_groups import get_node_group
         from .toolkit_panel import set_gn_input
         src = context.edit_object
         if src.data.total_face_sel == 0:
             self.report({'WARNING'}, "Select the faces to put the trim on")
             return {'CANCELLED'}
         try:
-            group = get_node_group(FACE_TRIM_GROUP)  # before anything changes: nothing to undo if it's missing
+            group = face_trim_group()  # before anything changes: nothing to undo if it's missing
         except (KeyError, OSError) as e:
             self.report({'ERROR'}, f"Face Trim: {e}")
             return {'CANCELLED'}
@@ -79,6 +97,7 @@ class KEYOPS_OT_face_trim(bpy.types.Operator):
         set_gn_input(mod, "Face Attribute", name)
         set_gn_input(mod, "Width", self.width)
         set_gn_input(mod, "Offset", self.offset)
+        set_gn_input(mod, "Wall on Flat Borders", self.flat_borders)
         # the trim gets the source's material (its active one, else its first), and a slot for it
         mat = src.active_material or next((m for m in me.materials if m is not None), None)
         if mat is not None:

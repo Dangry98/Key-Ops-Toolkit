@@ -5,7 +5,7 @@ import os
 
 import bpy
 from ..properties import KeyOpsWindowProperties
-from bpy.props import EnumProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, StringProperty
 
 from .. import features as F
 from ..utils.pref_utils import get_addon_name, get_keyops_prefs
@@ -21,9 +21,9 @@ _MODE_KEYMAPS = {
 
 # The keyboard presets on the welcome screen: id, name, what it does (shown without icons)
 PRESETS = (
-    ("ESSENTIALS", "Essentials", "Tools, panels and menus. No shortcuts. Recommended"),
-    ("BLENDER_PLUS", "Blender+", "Shortcuts and pies only on keys Blender leaves free"),
-    ("INDUSTRY", "Industry", "Maya-style keys: Alt navigation, D pivot and Delete"),
+    ("ESSENTIALS", "Essentials", "Core modeling tools and N-panel toolkits. No new shortcuts: Blender's keys stay as they are"),
+    ("INDUSTRY", "Industry", "Alt navigation, D pivot, Delete and fast loop cut. For artists from other 3D apps"),
+    ("PRO", "Advanced", "Everything on, every shortcut set: cutter, UV, merge and game export. The full Key Ops workflow"),
 )
 HIGHLIGHTS = (
     ("Modeling tools", "Merge, fast loop cut, cutter,", "bevel, mirror and more", 'MESH_CUBE'),
@@ -39,18 +39,89 @@ def _seen_path():
     return os.path.join(user_dir(), _SEEN_FILE)
 
 
-def read_seen():
-    """Whether the welcome screen was shown. Kept in the add-on's own user folder, so it holds even when
-    Blender's preferences aren't saved."""
-    path = _seen_path()
-    if not os.path.isfile(path):  # first run; checked up front so a debugger doesn't stop on the error
-        return {}
+def _load_seen(path):
     try:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
-        return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
+    if not isinstance(data, dict):
+        return {}
+    if "welcome_version" in data:  # read as a number everywhere: a file edited by hand must not stop the add-on loading
+        try:
+            data["welcome_version"] = int(data["welcome_version"])
+        except (TypeError, ValueError):
+            del data["welcome_version"]
+    return data
+
+
+def _is_keyops_folder(name):
+    """Key Ops' user folder under any package name: the extension id ("Key_Ops_Toolkit"), a development
+    checkout ("Key-Ops-Toolkit") and other editions built from it."""
+    return "".join(c for c in name.lower() if c.isalnum()).startswith("keyopstoolkit")
+
+
+def _is_version_folder(name):
+    major, dot, minor = name.partition(".")
+    return bool(dot) and major.isdigit() and minor.isdigit()
+
+
+_previous_record = None
+
+
+def _find_previous_seen():
+    """The welcome record of an earlier Key Ops install, if one is left anywhere.
+
+    Uninstalling an extension deletes its user folder, so a reinstall finds no seen.json of its own, and
+    each extension repository (and each Blender version) has its own folder. Look in the other
+    repositories of this Blender version and of the other Blender versions next to it. Read only: nothing
+    is written outside the add-on's own folder. Looked up once per session."""
+    global _previous_record
+    if _previous_record is not None:
+        return dict(_previous_record)
+    found = {}
+    try:
+        own = os.path.normcase(os.path.abspath(_seen_path()))
+        extensions = bpy.utils.user_resource('EXTENSIONS')
+        user_dirs = [os.path.join(extensions, ".user")]
+        version_root = os.path.dirname(extensions)
+        if _is_version_folder(os.path.basename(version_root)):
+            parent = os.path.dirname(version_root)
+            user_dirs += [os.path.join(parent, v, "extensions", ".user") for v in os.listdir(parent)
+                          if _is_version_folder(v) and v != os.path.basename(version_root)]
+        for user_dir in user_dirs:
+            if not os.path.isdir(user_dir):
+                continue
+            for repo in os.listdir(user_dir):
+                repo_dir = os.path.join(user_dir, repo)
+                if not os.path.isdir(repo_dir):
+                    continue
+                for name in os.listdir(repo_dir):
+                    path = os.path.join(repo_dir, name, _SEEN_FILE)
+                    if (not _is_keyops_folder(name) or not os.path.isfile(path)
+                            or os.path.normcase(os.path.abspath(path)) == own):
+                        continue
+                    data = _load_seen(path)
+                    try:
+                        version = int(data.get("welcome_version", 0) or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if version > int(found.get("welcome_version", 0) or 0):
+                        found = {k: data[k] for k in ("welcome_version", "style") if k in data}
+    except Exception:
+        found = {}  # never let the lookup stop the add-on from starting
+    _previous_record = found
+    return dict(found)
+
+
+def read_seen():
+    """Whether the welcome screen was shown. Kept in the add-on's own user folder, so it holds even when
+    Blender's preferences aren't saved. With no record of its own (a new install, or a reinstall after an
+    uninstall deleted the folder), an earlier install's record is used, so the welcome screen shows once ever."""
+    path = _seen_path()
+    if not os.path.isfile(path):  # no own record; checked up front so a debugger doesn't stop on the error
+        return _find_previous_seen()
+    return _load_seen(path)
 
 
 def write_seen(**fields):
@@ -140,12 +211,12 @@ def schedule_welcome():
 
 
 class KEYOPS_OT_welcome(bpy.types.Operator):
-    """Welcome screen: pick which shortcuts Key Ops starts with"""
+    """Open the welcome screen again to pick which features and shortcuts Key Ops turns on"""
     bl_idname = "keyops.welcome"
     bl_label = "Welcome to Key Ops"
     bl_options = {'INTERNAL'}
 
-    choice: EnumProperty(name="Keyboard", default="ESSENTIALS",
+    choice: EnumProperty(name="Preset", default="ESSENTIALS",
                          items=[(sid, name, desc) for sid, name, desc in PRESETS]) # type: ignore
     _maybe_upgrade = False
 
@@ -155,13 +226,24 @@ class KEYOPS_OT_welcome(bpy.types.Operator):
         # 0.2's shortcuts to be safe. Then the welcome screen starts on them and says so.
         self.__class__._maybe_upgrade = bool(read_seen().get("undecided"))
         if self._maybe_upgrade and not self.properties.is_property_set("choice"):
-            self.choice = "INDUSTRY"
+            self.choice = "PRO"
+        elif p.welcome_version and not self.properties.is_property_set("choice"):
+            # Opened again from Preferences: start on the current keyboard preset, so Get Started
+            # without a new pick keeps the shortcuts as they are
+            if p.shortcut_style in {sid for sid, _n, _d in PRESETS}:
+                self.choice = p.shortcut_style
         mark_seen(p)  # shown once: as soon as it opens, even if Blender is closed before Get Started
-        return context.window_manager.invoke_props_dialog(self, width=560, title="Welcome to Key Ops",
-                                                          confirm_text="Get Started")
+        # A popup, not a dialog: a dialog always has a Cancel button. Get Started is drawn by hand below.
+        return context.window_manager.invoke_popup(self, width=560)
 
     def draw(self, context):
         layout = self.layout
+        top = layout.row()
+        top.label(text="Welcome to Key Ops")
+        ver = top.row()
+        ver.active = False
+        ver.alignment = 'RIGHT'
+        ver.label(text=f"v{branding.version_text()}")
         logo = layout.row()
         logo.alignment = 'CENTER'
         branding.draw_logo(logo, scale=5.0)
@@ -181,7 +263,7 @@ class KEYOPS_OT_welcome(bpy.types.Operator):
         layout.separator()
 
         box = layout.box()
-        box.label(text="How should Key Ops use your keyboard?")
+        box.label(text="Pick a starting preset: which features and shortcuts Key Ops turns on")
         row = box.row(align=True)
         row.scale_y = 1.4
         row.prop(self, "choice", expand=True)
@@ -191,15 +273,34 @@ class KEYOPS_OT_welcome(bpy.types.Operator):
         if self._maybe_upgrade:
             hint = box.row()
             hint.active = False
-            hint.label(text="Used Key Ops 0.2 before? Industry keeps the shortcuts and pies it had.", icon='INFO')
+            hint.label(text="Used Key Ops 0.2 before? Advanced keeps the shortcuts and pies it had.", icon='INFO')
 
         note = layout.row()
         note.active = False
         note.alignment = 'CENTER'
         note.label(text="Every shortcut and menu can be turned on or off later in Preferences.")
-        ver = layout.row()
-        ver.active = False
-        ver.label(text=f"v{branding.version_text()}")
+        # centered, the middle 40% of the width
+        left = layout.split(factor=0.3)
+        left.separator()
+        middle = left.split(factor=0.57)
+        go = middle.row()
+        middle.separator()
+        go.scale_y = 1.45
+        go.operator_context = 'EXEC_DEFAULT'
+        go.operator("keyops.welcome_get_started", text="Get Started", depress=True).choice = self.choice
+
+    def execute(self, context):
+        return bpy.ops.keyops.welcome_get_started(choice=self.choice)
+
+
+class KEYOPS_OT_welcome_get_started(bpy.types.Operator):
+    """Turn on the features and shortcuts of the picked preset"""
+    bl_idname = "keyops.welcome_get_started"
+    bl_label = "Get Started"
+    bl_options = {'INTERNAL'}
+
+    choice: EnumProperty(name="Preset", default="ESSENTIALS",
+                         items=[(sid, name, desc) for sid, name, desc in PRESETS]) # type: ignore
 
     def execute(self, context):
         p = get_keyops_prefs()
@@ -240,14 +341,33 @@ class KEYOPS_OT_welcome_wait_for_splash(bpy.types.Operator):
 class KEYOPS_OT_toggle_feature_card(bpy.types.Operator):
     bl_idname = "keyops.toggle_feature_card"
     bl_label = "Show Details"
-    bl_description = "Show this feature's shortcuts and settings"
+    bl_description = "Show this feature's shortcuts and settings.\nShift-click to keep the other open cards open"
     bl_options = {'INTERNAL'}
     feature_id: StringProperty() # type: ignore
+    extend: BoolProperty(options={'SKIP_SAVE'}) # type: ignore
+
+    def invoke(self, context, event):
+        self.extend = event.shift
+        return self.execute(context)
 
     def execute(self, context):
+        # Open cards are kept as comma-separated feature ids. Like the Extensions list in Blender's
+        # preferences: a click opens only this card (or closes it when it is the only one open),
+        # Shift-click opens or closes this card and leaves the others as they are.
         wm = context.window_manager
-        wm.keyops.keyops_open_feature = "" if wm.keyops.keyops_open_feature == self.feature_id else self.feature_id
+        open_ids = open_feature_cards(wm)
+        fid = self.feature_id
+        if self.extend:
+            open_ids = [i for i in open_ids if i != fid] if fid in open_ids else open_ids + [fid]
+        else:
+            open_ids = [] if open_ids == [fid] else [fid]
+        wm.keyops.keyops_open_feature = ",".join(open_ids)
         return {'FINISHED'}
+
+
+def open_feature_cards(wm):
+    """The feature ids whose cards are open in the preferences."""
+    return [i for i in getattr(wm.keyops, "keyops_open_feature", "").split(",") if i]
 
 
 def _key_group(context, items):
@@ -390,6 +510,7 @@ class KEYOPS_OT_shortcut_cheatsheet(bpy.types.Operator):
 
 classes = (
     KEYOPS_OT_welcome,
+    KEYOPS_OT_welcome_get_started,
     KEYOPS_OT_welcome_wait_for_splash,
     KEYOPS_OT_toggle_feature_card,
     KEYOPS_OT_shortcut_group_toggle,

@@ -332,7 +332,9 @@ class AddMesh(bpy.types.Operator):
         if self.mesh_type not in {"BLEND", "MODCYLINDER", "CYLINDER"}:
             draw_scale_prop(self, layout)
 
-        if is_orthographic_view(context) and self.mesh_type == "MODCYLINDER":
+        # outside a 3D View (e.g. a menu item's settings in the preferences) it's shown too, as it may apply later
+        in_3d_view = getattr(context.space_data, "type", None) == 'VIEW_3D'
+        if self.mesh_type == "MODCYLINDER" and (is_orthographic_view(context) or not in_3d_view):
             layout.prop(self, "align_to_view")
 
     def invoke(self, context, event):

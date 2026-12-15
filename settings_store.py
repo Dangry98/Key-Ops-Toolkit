@@ -228,36 +228,63 @@ def export_file(path, names=None, options=None):
     return names
 
 
-def import_file(path, merge=False, names=None):
-    """Apply the sections found in an exported file (any older format). Returns the imported names."""
+def read_import_file(path):
+    """Read an exported file and check it is a Key Ops settings file (nothing is applied)."""
     with open(path, encoding="utf-8") as f:
         bundle = json.load(f)
     if not isinstance(bundle, dict) or bundle.get("format") != FORMAT:
         raise ValueError("This is not a Key Ops settings file")
+    return bundle
+
+
+def import_file(path, merge=False, names=None, transforms=None):
+    """Apply the sections found in an exported file (any older format). Returns the imported names.
+    transforms[name] is called with a section's (migrated) data before it is applied, e.g. to leave
+    out parts the person chose not to import."""
+    bundle = read_import_file(path)
+    version = bundle.get("version", 1)
+    sections_in_file = bundle.get("sections", {})
+    if not isinstance(version, int) or not isinstance(sections_in_file, dict):
+        raise ValueError("This Key Ops settings file is damaged and can't be imported")
     if bundle.get("version", 1) > FORMAT_VERSION:
         raise ValueError("This file was made by a newer Key Ops. Update Key Ops to import it")
     if bundle.get("version", 1) < 2:
         raise ValueError("This file was made by a development build of Key Ops and can't be imported")
     prefs = get_keyops_prefs()
     todo = []
-    for name, entry in bundle.get("sections", {}).items():
+    for name, entry in sections_in_file.items():
         if name not in _sections or (names is not None and name not in names) or not isinstance(entry, dict):
             continue
         sec = _sections[name]
-        schema = int(entry.get("schema", 1))
         label = name.replace('_', ' ')
+        try:
+            schema = int(entry.get("schema", 1))
+        except (TypeError, ValueError):
+            raise ValueError(f"The {label} in this file are damaged and can't be imported") from None
+        if not isinstance(entry.get("data", {}), dict):
+            raise ValueError(f"The {label} in this file are damaged and can't be imported")
         if schema > sec["schema"]:
             raise ValueError(f"The {label} in this file need a newer Key Ops")
         if schema < sec["oldest"]:
             raise ValueError(f"The {label} in this file are from a development build of Key Ops and can't be imported")
         todo.append((name, sec, entry, schema))
-    done = []
-    for name, sec, entry, schema in todo:  # checked first, so a file is imported whole or not at all
-        data = migrate(name, entry.get("data", {}), schema)
-        sec["load"](prefs, data, merge)
-        if sec["file"]:
-            save_section(name)
-        done.append(name)
+    done, failed = [], []
+    for name, sec, entry, schema in todo:  # every section is checked first, so a damaged file changes nothing
+        try:
+            data = migrate(name, entry.get("data", {}), schema)
+            if transforms and name in transforms:
+                data = transforms[name](data)
+            sec["load"](prefs, data, merge)
+            if sec["file"]:
+                save_section(name)
+            done.append(name)
+        except Exception:  # one section that can't be read must not leave the others half imported
+            import traceback
+            traceback.print_exc()
+            failed.append(name.replace('_', ' '))
+    if failed:
+        raise ValueError(f"Could not import the {', '.join(failed)} from this file (see the console). "
+                         f"Imported: {', '.join(n.replace('_', ' ') for n in done) or 'nothing'}")
     return done
 
 
@@ -292,18 +319,20 @@ def _save_preferences(prefs):
 def _load_preferences(prefs, data, merge):
     from . import features
     known = dict(_simple_props(prefs))
-    with features.suspended():
-        for name, value in data.items():
-            prop = known.get(name)
-            if prop is None:
-                continue  # setting from another version: ignore
-            try:
-                if prop.type == 'ENUM' and prop.is_enum_flag:
-                    value = set(value)
-                setattr(prefs, name, value)
-            except (TypeError, ValueError, AttributeError):
-                pass
-    features.apply_all()
+    try:
+        with features.suspended():
+            for name, value in data.items():
+                prop = known.get(name)
+                if prop is None:
+                    continue  # setting from another version: ignore
+                try:
+                    if prop.type == 'ENUM' and prop.is_enum_flag:
+                        value = set(value)
+                    setattr(prefs, name, value)
+                except (TypeError, ValueError, AttributeError):
+                    pass
+    finally:
+        features.apply_all()  # switches and shortcuts always match whatever was set
 
 
 register_section("preferences", _save_preferences, _load_preferences, own_file=False)

@@ -66,7 +66,7 @@ AD_DOMAINS = r"patreon\.com|gumroad\.com|ko-fi\.com|buymeacoffee|paypal\.(com|me
              r"bit\.ly|tinyurl|linktr\.ee|github\.com/sponsors|opencollective"
 
 
-AGGREGATE = {"bpy-ops", "bpy-data", "stray-props", "addon-dir-write"}
+AGGREGATE = {"bpy-ops", "bpy-data", "stray-props"}  # addon-dir-write stays per line: each hit is reviewed by its text
 
 
 class Scanner:
@@ -312,6 +312,8 @@ class Scanner:
          "eval()/exec() are not accepted (security); use getattr/setattr, json, ast.literal_eval"),
         ("BLOCKER", "eval-exec", r"\bcompile\s*\([^)]*['\"]exec['\"]",
          "compile(..., 'exec') is code execution; not accepted"),
+        ("BLOCKER", "eval-exec", r"(text\.run_script|script\.python_file_run)",
+         "running user Python through Blender's Run Script operators is exec by another name; not accepted"),
         ("BLOCKER", "sys-manipulation", r"\bsys\.(path|modules|meta_path|path_hooks)\s*(\[.*\])?\s*(=|\.(append|insert|extend|pop|remove|clear|update)|\bdel\b)",
          "modifying sys.path/sys.modules affects other add-ons; import sub-modules relatively and ship wheels"),
         ("BLOCKER", "sys-manipulation", r"^\s*del\s+sys\.modules",

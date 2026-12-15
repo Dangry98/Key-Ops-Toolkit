@@ -1,6 +1,6 @@
 """GUI test: the first-install welcome screen, a Blender dialog, in a real window.
 
-It opens, is marked as seen at once, Get Started (Enter) applies the chosen keyboard preset and opens the
+It opens, is marked as seen at once, Get Started applies the chosen keyboard preset and opens the
 preferences, Esc closes it without changing anything. Saves a screenshot (welcome.png) to KEYOPS_SHOT_DIR
 when that is set. Run by scripts/test.sh --gui.
 """
@@ -77,9 +77,17 @@ def maybe_upgrade(c):
 
 
 def after_maybe_upgrade(c):
-    check("command-line install: the welcome screen starts on Industry and says why (drawn without errors)",
-          W.KEYOPS_OT_welcome._maybe_upgrade and prefs().shortcut_style == "INDUSTRY")
+    check("command-line install: the welcome screen says why it starts on Pro (drawn without errors), "
+          "and Esc changes nothing", W.KEYOPS_OT_welcome._maybe_upgrade and prefs().shortcut_style == "INDUSTRY")
     check("...and is done with once seen", "undecided" not in W.read_seen() and W.first_screen(prefs()) is None)
+
+
+def get_started(style):
+    """The welcome screen is a popup with its own Get Started button (no Cancel): close it and run
+    what that button runs."""
+    def go(c):
+        bpy.ops.keyops.welcome_get_started(choice=style)
+    return go
 
 
 results = {}
@@ -88,12 +96,12 @@ steps = [("wait", 0.5), ("key", 'ESC'), ("move", 0.5, 0.5, 0.1), ("click", 'LEFT
          ("call", open_welcome()), ("wait", 1.0)]
 if SHOTS:
     steps.append(("shot", os.path.join(SHOTS, "welcome.png")))
-steps += [("key", 'RET'), ("wait", 1.0), ("call", after_get_started("ESSENTIALS")), ("wait", 0.5),
+steps += [("key", 'ESC'), ("call", get_started("ESSENTIALS")), ("wait", 1.0), ("call", after_get_started("ESSENTIALS")), ("wait", 0.5),
           ("call", open_welcome("INDUSTRY")), ("wait", 0.8)]
 if SHOTS:
     steps.append(("shot", os.path.join(SHOTS, "welcome_industry.png")))
-steps += [("key", 'RET'), ("wait", 1.0), ("call", after_get_started("INDUSTRY")), ("wait", 0.5),
-          ("call", open_welcome("BLENDER_PLUS")), ("wait", 0.8), ("key", 'ESC'), ("wait", 0.5),
+steps += [("key", 'ESC'), ("call", get_started("INDUSTRY")), ("wait", 1.0), ("call", after_get_started("INDUSTRY")), ("wait", 0.5),
+          ("call", open_welcome("PRO")), ("wait", 0.8), ("key", 'ESC'), ("wait", 0.5),
           ("call", after_cancel),
           ("call", maybe_upgrade), ("call", open_welcome()), ("wait", 0.8), ("key", 'ESC'), ("wait", 0.5),
           ("call", after_maybe_upgrade),

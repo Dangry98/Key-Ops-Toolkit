@@ -8,6 +8,7 @@ import math
 from ..utils.utilities import BLENDER_VERSION_MAJOR_POINT_MINOR, select_loop, select_ring, operator_exists, safe_icon
 from ..utils.pref_utils import get_icon
 from .add_modifier import AddModifier
+from . import none_live_booleans
 from .none_live_booleans import ENTERING_TRANSFORM_OT_None_Live_Booleans
 from .add_modifier import BooleanScroll, AddBooleanModifier
 from ..utils.node_groups import get_node_group
@@ -163,13 +164,17 @@ def select_atribute(attribute_name):
 
 def get_description(type: str) -> str:
     if type == "offset_uv":
-        return "Offset UV"
+        return ("Offset UV.\n"
+                "In Edit Mode only the selected faces are added")
     elif type == "Remove_Offset_UV":
-        return "Remove the Offset UV modifier"
+        return ("Remove the Offset UV modifier.\n"
+                "In Edit Mode only the selected faces are taken out, the modifier stays")
     elif type == "Triplanar_UV_Mapping":
-        return "Triplanar UV Mapping"
+        return ("Triplanar UV Mapping.\n"
+                "In Edit Mode only the selected faces are added")
     elif type == "Remove_Triplanar_UV_Mapping":
-        return "Remove the Triplanar UV Mapping modifier"
+        return ("Remove the Triplanar UV Mapping modifier.\n"
+                "In Edit Mode only the selected faces are taken out, the modifier stays")
     elif type == "Instant_Apply_Modifiers":
         return "Apply All Modifiers on currently Selected Objects (very fast, since it only returns whats on screen)"
     elif type == "clear_custom_normals":
@@ -192,6 +197,14 @@ def get_description(type: str) -> str:
 TRIPLANAR_GROUP = "Triplanar UV"   # rebuilt group (scripts/build_node_groups.py); files keep the old one
 TRIPLANAR_MOD = "Triplanar UV"
 TRIPLANAR_ATTR = "Triplanar_UV_Mapping"
+OFFSET_UV_ATTR = "Offset_UV"
+
+
+def get_offset_uv_value(mod):
+    """The plain value of the Offset UV modifier's selection input (Socket_2)."""
+    if BLENDER_VERSION_MAJOR_POINT_MINOR >= 5.2 and hasattr(mod, "properties"):
+        return getattr(mod.properties.inputs.Socket_2, "value", False)
+    return mod.get("Socket_2", False)
 
 
 def gn_input_id(mod, name):
@@ -234,6 +247,65 @@ def set_gn_attribute_input(obj, mod, name, attribute):
         mod[ident + "_attribute_name"] = attribute
     obj.update_tag()
     return True
+
+
+def gn_ident_uses_attribute(mod, ident):
+    """True when the modifier input (by identifier) reads a named attribute instead of a value."""
+    if BLENDER_VERSION_MAJOR_POINT_MINOR >= 5.2 and hasattr(mod, "properties"):
+        sock = getattr(mod.properties.inputs, ident, None)
+        return sock is not None and getattr(sock, "type", "") == "ATTRIBUTE"
+    return bool(mod.get(ident + "_use_attribute"))
+
+
+def set_gn_ident_attribute(obj, mod, ident, attribute):
+    """Make a modifier input (by identifier) read a named attribute instead of a value."""
+    if BLENDER_VERSION_MAJOR_POINT_MINOR >= 5.2 and hasattr(mod, "properties"):
+        sock = getattr(mod.properties.inputs, ident)
+        sock.attribute_name = attribute
+        sock.type = "ATTRIBUTE"
+    else:
+        mod[ident + "_use_attribute"] = True
+        mod[ident + "_attribute_name"] = attribute
+    obj.update_tag()
+
+
+def set_selected_faces_flag(objects, attribute, value, fill=None):
+    """Edit Mode: set a boolean face attribute to `value` on the selected faces of each object.
+
+    fill: {obj: bool} - for objects listed here the attribute is first set to that value on every face
+    (used when a modifier switches from a plain value to the attribute, so the unselected faces keep
+    what they had). The attribute is made when it is missing. Hidden faces count by their select state.
+    """
+    fill = fill or {}
+    objects = [o for o in objects if o.type == 'MESH']
+    if not objects:
+        return
+    # write the mesh data directly: Blender 4.2's bmesh has no boolean layers
+    bpy.ops.object.mode_set(mode='OBJECT')
+    try:
+        for obj in objects:
+            me = obj.data
+            n = len(me.polygons)
+            attr = me.attributes.get(attribute)
+            if attr is not None and (attr.domain != 'FACE' or attr.data_type != 'BOOLEAN'):
+                me.attributes.remove(attr)
+                attr = None
+            if attr is None:
+                attr = me.attributes.new(name=attribute, type='BOOLEAN', domain='FACE')
+            vals = [False] * n
+            if obj in fill:
+                vals = [fill[obj]] * n
+            else:
+                attr.data.foreach_get("value", vals)
+            sel = [False] * n
+            me.polygons.foreach_get("select", sel)
+            for i, s in enumerate(sel):
+                if s:
+                    vals[i] = value
+            attr.data.foreach_set("value", vals)
+            me.update()
+    finally:
+        bpy.ops.object.mode_set(mode='EDIT')
 
 
 def make_instances_real(context, instances):
@@ -464,39 +536,28 @@ class ToolkitPanel(bpy.types.Operator):
                         mod["Socket_2_use_attribute"] = True
                         mod["Socket_2_attribute_name"] = "Offset_UV"
 
-        def set_offset_uv_true_false(obj, true_false=True):
-            if obj.data.total_vert_sel > 0:
-                bpy.context.view_layer.objects.active = obj  # select_atribute works on the active object
-                named_attributes = obj.data.attributes
-                attribute_name = "Offset_UV"
-                set_act = named_attributes.get(attribute_name)
-                if set_act is not None:
-                    select_atribute(attribute_name)
-                else:
-                    obj.data.attributes.new(name="Offset_UV", domain='FACE', type='BOOLEAN')
-                    select_atribute(attribute_name)
-
-                bpy.context.view_layer.objects.active = obj
-                bpy.ops.mesh.attribute_set(value_bool=true_false)
-
-        
         if self.type == "Triplanar_UV_Mapping":
             active_object = bpy.context.active_object
             group = get_node_group(TRIPLANAR_GROUP)
             edit = context.mode == 'EDIT_MESH'
-            for obj in [o for o in bpy.context.selected_objects if o.type == 'MESH']:
+            meshes = [o for o in bpy.context.selected_objects if o.type == 'MESH']
+            fill = {}
+            for obj in meshes:
                 bpy.context.view_layer.objects.active = obj
                 if obj.data.uv_layers.active is None:
                     obj.data.uv_layers.new(name="UVMap")
                 uv_name = obj.data.uv_layers.active.name
                 mod = obj.modifiers.get(TRIPLANAR_MOD)
+                existed = mod is not None
                 if mod is None:
                     mod = obj.modifiers.new(TRIPLANAR_MOD, 'NODES')
                 mod.node_group = group
                 if edit:
-                    # only the selected faces: the Selection input reads a face attribute set on them
-                    if obj.data.attributes.get(TRIPLANAR_ATTR) is None:
-                        obj.data.attributes.new(name=TRIPLANAR_ATTR, domain='FACE', type='BOOLEAN')
+                    # only the selected faces: the Selection input reads a face attribute set on them.
+                    # A modifier that covered the whole object keeps covering it (attribute starts all on)
+                    ident = gn_input_id(mod, "Selection")
+                    if ident and not gn_ident_uses_attribute(mod, ident):
+                        fill[obj] = existed
                     set_gn_attribute_input(obj, mod, "Selection", TRIPLANAR_ATTR)
                 else:
                     set_gn_input(mod, "Selection", True)
@@ -510,9 +571,8 @@ class ToolkitPanel(bpy.types.Operator):
                 set_gn_input(mod, "Offset Y", self.tri_offset_y)
                 mod.show_group_selector = False
                 obj.data.update()
-                if edit:
-                    select_atribute(TRIPLANAR_ATTR)
-                    bpy.ops.mesh.attribute_set(value_bool=True)
+            if edit:
+                set_selected_faces_flag(meshes, TRIPLANAR_ATTR, True, fill)
 
             if self.appy_triplanar and not edit:
                 for obj in [o for o in bpy.context.selected_objects if o.modifiers.get(TRIPLANAR_MOD)]:
@@ -523,6 +583,23 @@ class ToolkitPanel(bpy.types.Operator):
 
         elif self.type == "Remove_Triplanar_UV_Mapping":
             active_object = bpy.context.active_object
+
+            if context.mode == 'EDIT_MESH':
+                # Edit Mode: take the selected faces out of the mapping, keep the modifier
+                targets, fill = [], {}
+                for obj in [o for o in bpy.context.selected_objects if o.type == 'MESH']:
+                    mod = obj.modifiers.get(TRIPLANAR_MOD)
+                    if mod is None or mod.node_group is None:
+                        continue
+                    ident = gn_input_id(mod, "Selection")
+                    if ident is None:
+                        continue
+                    if not gn_ident_uses_attribute(mod, ident):
+                        fill[obj] = True  # it covered the whole object
+                        set_gn_attribute_input(obj, mod, "Selection", TRIPLANAR_ATTR)
+                    targets.append(obj)
+                set_selected_faces_flag(targets, TRIPLANAR_ATTR, False, fill)
+                return {'FINISHED'}
 
             for obj in bpy.context.selected_objects:
                 if obj.type == 'MESH':
@@ -542,6 +619,7 @@ class ToolkitPanel(bpy.types.Operator):
                         if not area.spaces.active.uv_editor.show_modified_edges:
                             area.spaces.active.uv_editor.show_modified_edges = True
 
+            offset_targets, offset_fill = [], {}
             for obj in bpy.context.selected_objects:
                 #add option to ctrl click for forcing adding a new modifier
                 if obj.type == 'MESH':
@@ -549,8 +627,14 @@ class ToolkitPanel(bpy.types.Operator):
                         add_UV_offset_modifier(obj)
                     if bpy.context.mode == 'EDIT_MESH':
                         if obj.data.total_vert_sel > 0:
+                            existed = obj.modifiers.get("Offset UV") is not None
                             add_UV_offset_modifier(obj)
-                            set_offset_uv_true_false(obj, True)
+                            mod = obj.modifiers["Offset UV"]
+                            if not gn_ident_uses_attribute(mod, "Socket_2"):
+                                # it offset the whole object (or nothing): the unselected faces keep that
+                                offset_fill[obj] = existed and bool(get_offset_uv_value(mod))
+                                set_gn_ident_attribute(obj, mod, "Socket_2", OFFSET_UV_ATTR)
+                            offset_targets.append(obj)
 
                     for mod in obj.modifiers:
                         if mod.name == "Offset UV":
@@ -570,6 +654,9 @@ class ToolkitPanel(bpy.types.Operator):
 
                 bpy.context.view_layer.objects.active = active_object
 
+            if offset_targets:
+                set_selected_faces_flag(offset_targets, OFFSET_UV_ATTR, True, offset_fill)
+
         elif self.type == "Remove_Offset_UV":
             if context.mode != 'EDIT_MESH':
                 active_object = bpy.context.active_object
@@ -581,9 +668,17 @@ class ToolkitPanel(bpy.types.Operator):
                             bpy.context.object.modifiers.remove(bpy.context.object.modifiers['Offset UV'])
                 bpy.context.view_layer.objects.active = active_object
             else:
-                for obj in bpy.context.selected_objects:
-                    if obj.type == 'MESH':
-                        set_offset_uv_true_false(obj, False)
+                # Edit Mode: take the selected faces out of the offset, keep the modifier
+                targets, fill = [], {}
+                for obj in [o for o in bpy.context.selected_objects if o.type == 'MESH']:
+                    mod = obj.modifiers.get("Offset UV")
+                    if mod is None or mod.node_group is None:
+                        continue
+                    if not gn_ident_uses_attribute(mod, "Socket_2"):
+                        fill[obj] = bool(get_offset_uv_value(mod))  # it covered the whole object (or nothing)
+                        set_gn_ident_attribute(obj, mod, "Socket_2", OFFSET_UV_ATTR)
+                    targets.append(obj)
+                set_selected_faces_flag(targets, OFFSET_UV_ATTR, False, fill)
 
         elif self.type == "set_sphere_normal":
             current_selectded_objects = [obj for obj in bpy.context.selected_objects if obj.type == 'MESH']
@@ -1095,12 +1190,10 @@ class OBJECT_OT_duplicate_linked_modifiers(bpy.types.Operator):
 
 def toggle_realtime_booleans(self, context):
     # Update callbacks fire on every assignment, not only when the value changes.
-    is_registered = ENTERING_TRANSFORM_OT_None_Live_Booleans.is_registered
     if not bpy.context.window_manager.keyops.live_booleans:
-        if not is_registered:
-            bpy.utils.register_class(ENTERING_TRANSFORM_OT_None_Live_Booleans)
-    elif is_registered:
-        bpy.utils.unregister_class(ENTERING_TRANSFORM_OT_None_Live_Booleans)
+        none_live_booleans.enable()
+    elif ENTERING_TRANSFORM_OT_None_Live_Booleans.is_registered:
+        none_live_booleans.disable()
         
 def update_vertex_color(self, context):
     bpy.ops.keyops.toolkit_panel(type="set_vertex_color")  
@@ -1159,16 +1252,16 @@ def draw_modifier_panel(self, context, draw_header=False):
             op = row.operator("keyops.add_modifier", text=f"FFD {n}x")
             op.subdivisions = n
             op.type = "LATTICE"
-        # a Geometry Nodes trim that follows the selected edges (Edit Mode) or the sharp edges (Object Mode)
-        if context.mode in {'EDIT_MESH', 'OBJECT'}:
+        # a live trim over the selected faces (Edit Mode, face select mode only); otherwise a Geometry Nodes trim
+        # that follows the selected edges (Edit Mode) or the sharp edges (Object Mode). Never both at once.
+        if context.mode == 'EDIT_MESH' and context.tool_settings.mesh_select_mode[2]:
+            row = grid.row(align=False)
+            row.operator("keyops.face_trim", text="Face Trim", icon_value=get_icon("ops_face_trim"))
+        elif context.mode in {'EDIT_MESH', 'OBJECT'}:
             row = grid.row(align=True)  # (the preview toggle joined to its operation)
             row.operator("keyops.edge_trim_live", text="Edge Trim Modifier", icon_value=get_icon("ops_edge_trim"))
             if hasattr(context.window_manager.keyops, "keyops_trim_preview"):
                 row.prop(context.window_manager.keyops, "keyops_trim_preview", text="", icon_value=get_icon("ops_trim_preview"))
-        # a live trim over the selected faces (Edit Mode, face select mode only)
-        if context.mode == 'EDIT_MESH' and context.tool_settings.mesh_select_mode[2]:
-            row = grid.row(align=False)
-            row.operator("keyops.face_trim", text="Face Trim", icon="MOD_SOLIDIFY")
 
         # UV
         col = box.column(align=False)
@@ -1322,23 +1415,24 @@ def draw_edit_mode_panel(self, context, draw_header=False):
             items["bridge"] = _op("mesh.bridge_edge_loops", "Bridge")
         items["fill"] = _op("mesh.edge_face_add", "Fill")
         items["flow"] = _op("mesh.set_mesh_edge_flow", "Set Flow", icon="ops_set_flow")
-        items["dissolve"] = _op("mesh.dissolve_limited", "Limited Dissolve")
+        items["dissolve"] = _op("mesh.dissolve_limited", "Dissolve")
         if vert_mode or edge_mode:
-            items["resample"] = _op("keyops.resample_edges", "Resample Edges", icon="ops_resample_edges")
-            items["trim"] = _op("keyops.edge_trim", "Make Edge Trim", icon="ops_edge_trim")
+            items["resample"] = _op("keyops.resample_edges", "Resample", icon="ops_resample_edges")
+            if not face_mode:  # Face Trim takes its place
+                items["trim"] = _op("keyops.edge_trim", "Edge Trim", icon="ops_edge_trim")
         if edge_mode:
-            items["to_curve"] = _op("keyops.edges_to_curve", "Edges to Curve", icon="curve")
+            items["to_curve"] = _op("keyops.edges_to_curve", "To Curve", icon="curve")
         if face_mode:
-            items["face_trim"] = _op("keyops.face_trim", "Make Face Trim", icon="MOD_SOLIDIFY")
+            items["face_trim"] = _op("keyops.face_trim", "Face Trim", icon="ops_face_trim")
         _section(box, title, list(items.values()))
     else:
         _section(box, "Edit Mesh", [
             _op("mesh.connect2", "Connect", icon="ops_connect") if fast_merge else None,
             _op("mesh.set_mesh_edge_flow", "Set Flow", icon="ops_set_flow"),
-            _op("keyops.resample_edges", "Resample Edges", icon="ops_resample_edges"),
-            _op("keyops.edge_trim", "Make Edge Trim", icon="ops_edge_trim"),
-            _op("keyops.edges_to_curve", "Edges to Curve", icon="curve") if edge_mode else None,
-            _op("keyops.face_trim", "Make Face Trim", icon="MOD_SOLIDIFY") if face_mode else None,
+            _op("keyops.resample_edges", "Resample", icon="ops_resample_edges"),
+            _op("keyops.edge_trim", "Edge Trim", icon="ops_edge_trim") if not face_mode else None,
+            _op("keyops.edges_to_curve", "To Curve", icon="curve") if edge_mode else None,
+            _op("keyops.face_trim", "Face Trim", icon="ops_face_trim") if face_mode else None,
         ])
 
     # UV: Preserve UVs sits on the header row, right of the label
@@ -1538,11 +1632,17 @@ def register():
 
 
 def unregister():
-    bpy.types.VIEW3D_MT_object.remove(object_menu_duplicate)
+    try:
+        bpy.types.VIEW3D_MT_object.remove(object_menu_duplicate)
+    except (ValueError, RuntimeError):
+        pass  # never added (register stopped early)
     clear_registered_keymaps(registered_toolkit_panel_keymaps)
     clear_registered_keymaps(registered_edit_toolkit_keymaps)
     for cls in reversed(classes):
-        bpy.utils.unregister_class(cls)
-    del KeyOpsWindowProperties.live_booleans
-    if ENTERING_TRANSFORM_OT_None_Live_Booleans.is_registered:
-        bpy.utils.unregister_class(ENTERING_TRANSFORM_OT_None_Live_Booleans)
+        if cls.is_registered:
+            bpy.utils.unregister_class(cls)
+    if hasattr(KeyOpsWindowProperties, "live_booleans"):
+        del KeyOpsWindowProperties.live_booleans
+    none_live_booleans.disable()  # its G/R/S keys and handlers too, not only the operator
+    if bpy.app.timers.is_registered(none_live_booleans._after_load):
+        bpy.app.timers.unregister(none_live_booleans._after_load)

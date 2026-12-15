@@ -306,6 +306,7 @@ def run():
     before = len(p.pies)
     r = bpy.ops.keyops.submenu_add(group=True)
     new = p.pies[-1] if len(p.pies) > before else None
+    pie = next(x for x in p.pies if x.name == "Pie with group (rebuilt)")  # the list grew: find it again
     slot2 = next((it for it in pie.items if it.kind == PM.SUB and new is not None and it.idname == new.uid), None)
     check("Add Group: makes a group menu and puts it in a free pie direction",
           r == {'FINISHED'} and new is not None and new.menu_type == "MENU" and new.owner == pie.uid

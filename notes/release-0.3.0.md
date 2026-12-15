@@ -29,7 +29,7 @@ Paste-ready text for the extensions.blender.org "Release notes" field. Edit free
 - All shortcuts are Key Ops' own: turning a feature off or disabling the add-on gives Blender's keys back unchanged. The old Rebind tab is gone.
 - Alt Navigation's Tablet and Sculpt options no longer edit Blender's keymap.
 - Pie animation speed is now Blender's own Animation Timeout setting, shown in Pie Menu Settings.
-- Retopology Toggle is deprecated and off by default.
+- Retopology Toggle is removed. It changed Blender's theme colors, which extensions may not do.
 
 ## Upgrading from 0.2
 

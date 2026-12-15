@@ -180,7 +180,8 @@ def get_poly_count(context, force_update_all=False):
     total_tris = 0
 
     allowed = {'MESH', 'CURVE', 'SURFACE', 'FONT', 'META'}  # objects with geometry to count
-    filter_type = [obj for obj in filter_type if obj.type in allowed]
+    # getattr: an object freed by Undo / Redo shows up as a plain ID without a type
+    filter_type = [obj for obj in filter_type if getattr(obj, "type", None) in allowed]
     
     old, new = list_cache, {}
     for obj in filter_type:
@@ -247,6 +248,9 @@ def _listen():
     if handler not in handlers and feature_on("polycount_list"):
         list_cache.clear()  # (changes made while not listening were missed)
         handlers.append(handler)
+        for handlers, handler in _cache_handlers():
+            if handler not in handlers:
+                handlers.append(handler)
 
 
 def _stop_listening():
@@ -255,7 +259,17 @@ def _stop_listening():
     handler = get_latest_updated_objects_in_depsgraph_poly_count_list
     if handler in handlers:
         handlers.remove(handler)
+    for handlers, handler in _cache_handlers():
+        if handler in handlers:
+            handlers.remove(handler)
     return None
+
+
+def _cache_handlers():
+    """Undo, Redo and file loads replace the objects, so the cached counts are dropped then (while listening)."""
+    return ((bpy.app.handlers.undo_post, clear_poly_count_cache),
+            (bpy.app.handlers.redo_post, clear_poly_count_cache),
+            (bpy.app.handlers.load_post, clear_poly_count_cache))
 
 class PolyCountList(bpy.types.Operator):
     bl_idname = "keyops.poly_count_list"
@@ -308,6 +322,13 @@ def unregister():
     bpy.utils.unregister_class(POLYCOUNT_OT_select_all)
     bpy.utils.unregister_class(POLYCOUNT_OT_hide_key)
     bpy.utils.unregister_class(POLYCOUNT_OT_walk)
+
+
+@persistent
+def clear_poly_count_cache(*_args):
+    """Undo, Redo and file loads replace the objects: drop the cached counts that point at the old ones."""
+    list_cache.clear()
+    polycount.clear()
 
 
 def set_enabled(on):
@@ -945,7 +966,14 @@ class POLYCOUNT_OT_item_action(bpy.types.Operator):
         elif a == 'COPY_NAME':
             context.window_manager.clipboard = obj.name
         elif a == 'DELETE':
-            bpy.data.objects.remove(obj)
+            # like Object > Delete: out of this scene only. It is removed from the file only when no
+            # other scene uses it
+            scene_colls = {context.scene.collection, *context.scene.collection.children_recursive}
+            for coll in list(obj.users_collection):
+                if coll in scene_colls:
+                    coll.objects.unlink(obj)
+            if not obj.users_collection:
+                bpy.data.objects.remove(obj)
         _redraw_lists(context)
         return {'FINISHED'}
 

@@ -82,6 +82,8 @@ Picked on the welcome screen and changeable from the Home tab. A style is a pres
 
 **Upgrade rule.** If saved preferences exist and `prefs_version < 2`, the style becomes **Custom (kept from 0.2.x)** and nothing changes. The "What's new" dialog explains the new tabs and offers Essentials for anyone who wants to trim down.
 
+**Saved 0.2.x values.** Settings that 0.2.x stored under names 0.3 no longer has (the per-pie switches such as `enable_workspace_pie`) are read raw from the saved preferences. From Blender 5.0 these raw values live in `bl_system_properties_get()`, not in `get()`, so both are checked (`features._saved_value`). Scene settings that 0.2.x put straight on the Scene (CAD Decimate, Polycount, Auto LOD and so on) keep their names inside `scene.keyops`. The first time a 0.2.x file is opened, each old value is copied in and the old copy is removed (`properties.migrate_scene_values`, run on load and when the add-on is enabled).
+
 ## 4. Preferences window
 
 Four tabs instead of three shape-shifting ones: **Home · Features · Shortcuts · Pie Menus**. They no longer change with window width. Narrow windows stack columns using `context.region.width` instead of scanning every window.
@@ -128,7 +130,7 @@ Two related changes:
 
 ## 5. Welcome screen
 
-Shown once after the first install (`prefs.welcome_version < WELCOME_VERSION`), opened through `bpy.app.timers.register(..., first_interval=0.5)` so it appears after the UI has loaded. It is an `invoke_props_dialog(width=560)` operator with a `step` property. "Next" re-invokes it at the next step.
+Shown once after the first install (`prefs.welcome_version < WELCOME_VERSION`), opened through `bpy.app.timers.register(..., first_interval=0.5)` so it appears after the UI has loaded. "Shown" is also recorded in `seen.json` in the add-on's user folder. Uninstalling an extension deletes that folder, so when there is no `seen.json` of its own, Key Ops reads (never writes) the `seen.json` of any earlier Key Ops install in the other extension repositories and Blender versions. A reinstall, or a new Blender version, then skips the welcome screen and restores the shortcut style picked before. It is an `invoke_props_dialog(width=560)` operator with a `step` property. "Next" re-invokes it at the next step.
 
 1. **Welcome.** One sentence: "Key Ops adds modeling tools, pie menus and panels. Nothing changes your shortcuts until you choose." Then the four style cards: *Essentials* (recommended), *Blender+*, *Industry* and *Custom*.
 2. **Review.** Lists exactly which keys the chosen style adds and which Blender keys it replaces, each with a checkbox. This is the consent step the complaint calls for.

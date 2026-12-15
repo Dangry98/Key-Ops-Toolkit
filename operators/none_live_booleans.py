@@ -6,6 +6,8 @@ was_transforming = False
 booleon_cutter_info_dict = {}
 temp_cutter_clones = []
 obj_to_delete = []
+made_temp_cutters = False  # set once a copy was made this session, so undo skips the scan otherwise
+TEMP_CUTTER_TAG = "keyops_temp_cutter_of"
 
 def reset_globals():
     global is_transforming, was_transforming, booleon_cutter_info_dict, temp_cutter_clones
@@ -25,6 +27,9 @@ def create_copy_of_cutter_object(cutting_object):
     c.collection.objects.link(new_cutter)
     
     new_cutter.name = "temp_boolean_cutter_" + cutting_object.name
+    # Tag the copy with its cutter's name. Undo/redo can bring the copy back in any later step, and its
+    # name may carry a ".001" suffix, so the tag is what finds it and its cutter again.
+    new_cutter[TEMP_CUTTER_TAG] = cutting_object.name
 
     # hide all modifiers
     # for mod in new_cutter.modifiers:
@@ -137,26 +142,39 @@ def delete_temp_objs_on_redo_undo(dummy1, dummy2): # need to do this since the b
     """Undo/redo can land on the step where a transform's temporary cutter copies still exist. Remove the
     copies that are really in the scene in that step and show their cutters again; a cutter is only
     selected when its copy was (it stood in for it). Copies from earlier transforms that aren't in the
-    scene are left alone, so undo never touches other booleans' cutters or the selection."""
-    global obj_to_delete
+    scene are left alone, so undo never touches other booleans' cutters or the selection.
+
+    Copies are found by their tag, not only by the remembered names: undo past the transform and then
+    redo brings a copy back after it was gone, so a name list pruned on undo would miss it."""
+    if not made_temp_cutters and not obj_to_delete:
+        return
     all_objects = bpy.data.objects
     view_layer_objects = bpy.context.view_layer.objects
-    live = []
+    live = {}
+    for obj in view_layer_objects:
+        if TEMP_CUTTER_TAG in obj:
+            live[obj.name] = obj
     for obj_name in obj_to_delete:
         temp = all_objects.get(obj_name)
         if temp is not None and temp.users_collection and temp.name in view_layer_objects:
-            live.append((temp, temp.select_get()))
-    # forget copies that no longer exist at all
-    obj_to_delete = [n for n in obj_to_delete if n in all_objects]
+            live[temp.name] = temp
+    # forget names that no longer exist at all; the tag still finds a copy that redo brings back
+    obj_to_delete[:] = [n for n in obj_to_delete if n in all_objects]
     if not live:
         return
+    live = [(temp, temp.select_get(), temp.get(TEMP_CUTTER_TAG)) for temp in live.values()]
 
-    faster_objs_delete([temp for temp, _sel in live])
+    faster_objs_delete([temp for temp, _sel, _cutter in live])
 
-    for temp, was_selected in live:
-        cutter = all_objects.get(temp.name.replace("temp_boolean_cutter_", "", 1))
+    for temp, was_selected, cutter_name in live:
+        if not isinstance(cutter_name, str):
+            cutter_name = temp.name.replace("temp_boolean_cutter_", "", 1)
+        cutter = all_objects.get(cutter_name)
         if cutter is None or cutter.name not in view_layer_objects:
             continue
+        # This step was saved when the transform finished, before the cutter took the copy's place,
+        # so the cutter is still where it was. Give it the copy's transform, as the end of a transform does.
+        cutter.matrix_basis = temp.matrix_basis.copy()
         cutter.hide_set(False)
         if was_selected:
             cutter.select_set(True)
@@ -176,8 +194,10 @@ class ENTERING_TRANSFORM_OT_None_Live_Booleans(bpy.types.Operator):
         # bpy.ops.ed.undo_push()
         # print("Entering Transform")
         if bpy.context.selected_objects:
-            global booleon_cutter_info_dict, temp_cutter_clones
+            global booleon_cutter_info_dict, temp_cutter_clones, made_temp_cutters
             booleon_cutter_info_dict = find_boolean_relationships()
+            if booleon_cutter_info_dict:
+                made_temp_cutters = True
             
             for cutting_object, links in booleon_cutter_info_dict.items():
                 # for link in links:
@@ -191,47 +211,61 @@ class ENTERING_TRANSFORM_OT_None_Live_Booleans(bpy.types.Operator):
                     temp_cutter_clones.append(new_cutter)
         return {'PASS_THROUGH'}
 
-    def register():
-        # add the keymap
-        wm = bpy.context.window_manager
-        km = wm.keyconfigs.addon.keymaps.new(name='Object Mode', space_type='EMPTY')
-        kmi = km.keymap_items.new(ENTERING_TRANSFORM_OT_None_Live_Booleans.bl_idname, type='G', value='PRESS', shift=False, ctrl=False, alt=False, oskey=False)
-        kmi = km.keymap_items.new(ENTERING_TRANSFORM_OT_None_Live_Booleans.bl_idname, type='R', value='PRESS', shift=False, ctrl=False, alt=False, oskey=False)
-        kmi = km.keymap_items.new(ENTERING_TRANSFORM_OT_None_Live_Booleans.bl_idname, type='S', value='PRESS', shift=False, ctrl=False, alt=False, oskey=False)
 
-        handlers = [
-            (bpy.app.handlers.depsgraph_update_pre, is_current_running_modal_transform_none_live_booleans),
-            (bpy.app.handlers.load_post, unregister_none_live_booleans),
-            (bpy.app.handlers.undo_post, delete_temp_objs_on_redo_undo),
-            (bpy.app.handlers.redo_post, delete_temp_objs_on_redo_undo)]
+_keymap_items = []  # (keymap, item) for G, R and S while Realtime Booleans is off
 
-        for handler_list, handler in handlers:
-            if handler not in handler_list:
-                handler_list.append(handler)
 
-    def unregister():
-        handlers = [
-            (bpy.app.handlers.depsgraph_update_pre, is_current_running_modal_transform_none_live_booleans),
-            (bpy.app.handlers.load_post, unregister_none_live_booleans),
-            (bpy.app.handlers.undo_post, delete_temp_objs_on_redo_undo),
-            (bpy.app.handlers.redo_post, delete_temp_objs_on_redo_undo)]
-        
-        for handler_list, handler in handlers:
-            if handler in handler_list:
-                handler_list.remove(handler)
+def _handlers():
+    return [
+        (bpy.app.handlers.depsgraph_update_pre, is_current_running_modal_transform_none_live_booleans),
+        (bpy.app.handlers.load_post, unregister_none_live_booleans),
+        (bpy.app.handlers.undo_post, delete_temp_objs_on_redo_undo),
+        (bpy.app.handlers.redo_post, delete_temp_objs_on_redo_undo)]
 
-        # remove the keymap
-        wm = bpy.context.window_manager
-        km = wm.keyconfigs.addon.keymaps['Object Mode']
 
-        for kmi in km.keymap_items:
-            if kmi.idname == ENTERING_TRANSFORM_OT_None_Live_Booleans.bl_idname:
-                km.keymap_items.remove(kmi)
+def enable():
+    """Realtime Booleans off: G, R and S in Object Mode first swap each moved cutter for a plain copy, so
+    the booleans are only recalculated once the move ends. Only while the Toolkit's switch is off."""
+    if not ENTERING_TRANSFORM_OT_None_Live_Booleans.is_registered:
+        bpy.utils.register_class(ENTERING_TRANSFORM_OT_None_Live_Booleans)
+    kc = bpy.context.window_manager.keyconfigs.addon
+    if kc is not None and not _keymap_items:
+        km = kc.keymaps.new(name='Object Mode', space_type='EMPTY')
+        for key in ('G', 'R', 'S'):
+            kmi = km.keymap_items.new(ENTERING_TRANSFORM_OT_None_Live_Booleans.bl_idname, type=key, value='PRESS')
+            _keymap_items.append((km, kmi))
+    for handler_list, handler in _handlers():
+        if handler not in handler_list:
+            handler_list.append(handler)
 
-        reset_globals()
-    
 
-@persistent
-def unregister_none_live_booleans(dummy, dummy2):
+def disable():
+    """Realtime Booleans on again (or Key Ops disabled, or a file loaded): back to Blender's own keys."""
+    for handler_list, handler in _handlers():
+        if handler in handler_list:
+            handler_list.remove(handler)
+    for km, kmi in _keymap_items:
+        try:
+            km.keymap_items.remove(kmi)
+        except (ReferenceError, RuntimeError):
+            pass
+    _keymap_items.clear()
     if ENTERING_TRANSFORM_OT_None_Live_Booleans.is_registered:
         bpy.utils.unregister_class(ENTERING_TRANSFORM_OT_None_Live_Booleans)
+    reset_globals()
+
+
+def _after_load():
+    disable()
+    keyops = getattr(bpy.context.window_manager, "keyops", None)
+    if keyops is not None and not keyops.live_booleans:
+        keyops.live_booleans = True  # the switch shows what is really going on
+    return None
+
+
+@persistent
+def unregister_none_live_booleans(dummy, dummy2=None):
+    # A loaded file starts with Realtime Booleans on. Done in a timer: this handler can't take itself
+    # off the list Blender is going through right now
+    if not bpy.app.timers.is_registered(_after_load):
+        bpy.app.timers.register(_after_load, first_interval=0.0)

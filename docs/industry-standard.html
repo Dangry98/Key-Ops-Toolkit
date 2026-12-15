@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Industry Standard · Key Ops: Toolkit</title>
-<meta name="description" content="Maya-style navigation, island selection, instant delete, Maya pivot and retopology toggle for Blender.">
+<meta name="description" content="Maya-style navigation, island selection, instant delete and Maya pivot for Blender.">
 <script>try{var t=localStorage.getItem("kot-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
 <link rel="icon" href="assets/icon-k.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -47,14 +47,6 @@
   <p class="tagline">Move and rotate the pivot in place, like Maya.</p>
   <figure class="media"><img src="assets/notion/maya-pivot.gif" alt="Moving the pivot with D" loading="lazy"></figure>
   <details class="details"><summary>More info</summary><ul class='plain'><li><b>Behavior</b>: <i>Hold</i> (default) or <i>Toggle</i>.</li><li><b>Show Gizmo</b>: show the pivot gizmo.</li><li>While <kbd>D</kbd> is held, a click places the pivot instead of drawing an annotation.</li><li>Edit Mode support needs <a href='preferences.html#experimental'>Experimental</a>.</li></ul><p class="pref">Toggle in preferences: <b>Maya Pivot</b></p></details>
-</section>
-
-<section class="feature" id="toggle-retopology">
-  <div class="feature-head"><h2>Toggle Retopology</h2><span class="badge key">5</span></div>
-  <p class="tagline">One key for a full retopology setup. Press again to go back.</p>
-  <div class='callout warn'>Deprecated: off by default and will be removed in a later version. Turn on <b>Retopology Toggle</b> in the preferences to keep using it.</div>
-  <figure class="media"><img src="assets/notion/retopo-polyquilt.gif" alt="Retopology with PolyQuilt" loading="lazy"><figcaption>With <a href='https://github.com/sakana3/PolyQuilt' target='_blank' rel='noopener'>PolyQuilt</a> as the tool</figcaption></figure>
-  <details class="details"><summary>More info</summary><p class="where">Edit Mode</p><ul class='plain'><li><b>Tool</b>: any edit-mode tool, e.g. <a href='https://github.com/sakana3/PolyQuilt' target='_blank' rel='noopener'>PolyQuilt</a> or the <a href='modeling-tools.html#merge-tool'>Merge Tool</a>.</li><li><b>Theme</b>: Maya, Blender Default or Custom Color. <b>Snapping</b>: vertex, face, face project, face nearest.</li><li>The Toolkit panel also has <b>New Retopology at Active</b>.</li></ul><div class='callout warn'>Saving preferences while retopology is on can keep its theme colors. Use <b>Reset Theme to Backup</b> in the Toolkit panel.</div><p class="pref">Toggle in preferences: <b>Retopology Mode</b></p></details>
 </section>
 
 <nav id="pager"></nav>

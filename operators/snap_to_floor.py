@@ -1,5 +1,5 @@
 import bpy
-from mathutils import Vector
+from mathutils import Matrix, Vector
 from ..utils.pref_utils import clear_registered_keymaps
 
 registered_snap_to_floor_keymaps = []
@@ -11,6 +11,31 @@ def register_snap_to_floor_keymaps():
     km = wm.keyconfigs.addon.keymaps.new(name='Object Mode', space_type='EMPTY')
     kmi = km.keymap_items.new('keyops.snap_to_floor', 'THREE', 'PRESS', alt=True)
     registered_snap_to_floor_keymaps.append((km, kmi))
+
+
+def _top_selected(objs):
+    """Objects from objs with no ancestor in objs, so each one moves exactly once."""
+    selected = set(objs)
+    top = []
+    for obj in objs:
+        parent = obj.parent
+        while parent is not None and parent not in selected:
+            parent = parent.parent
+        if parent is None:
+            top.append(obj)
+    return top
+
+
+def _move_z(obj, dz):
+    """Move an object by dz along world Z, keeping rotation, scale and world X/Y.
+
+    Solves the new local transform from the current parent part of the world
+    matrix, so the result is exact for every parent type (object, bone, vertex)
+    and for parents with any rotation or scale. matrix_world must be up to date.
+    """
+    world = obj.matrix_world.copy()
+    parent_part = world @ obj.matrix_basis.inverted_safe()
+    obj.matrix_basis = parent_part.inverted_safe() @ Matrix.Translation((0, 0, dz)) @ world
 
 
 class SnapToFloor(bpy.types.Operator):
@@ -77,16 +102,19 @@ class SnapToFloor(bpy.types.Operator):
             all_bounds = get_AABB_bounding_box_coords(new_selected_objects)
 
             for obj in empty:
-                all_bounds.append(obj.location)
+                # World position, not obj.location: that is local for a parented object
+                all_bounds.append(obj.matrix_world.translation.copy())
 
             if not all_bounds:
                 return {'CANCELLED'}
 
             z_min = min(v[2] for v in all_bounds)
 
-            roots = [o for o in context.selected_objects if o.parent is None]
-            for obj in roots:
-                obj.matrix_world.translation -= Vector((0, 0, z_min))
+            # Move every selected object that has no selected ancestor. Objects
+            # parented to an unselected object must move too, and objects under a
+            # selected ancestor already follow it.
+            for obj in _top_selected(context.selected_objects):
+                _move_z(obj, -z_min)
         else:
             selection = bpy.context.selected_objects
 
@@ -103,15 +131,17 @@ class SnapToFloor(bpy.types.Operator):
                                 if z < minz:
                                     minz = z
 
-                            obj.matrix_world.translation.z -= minz
+                            _move_z(obj, -minz)
                         m.to_mesh_clear()
 
-                    elif obj.type == 'EMPTY':
-                        obj.matrix_world.translation.z -= obj.location.z
+                    elif obj.type in {'EMPTY', 'LATTICE'}:
+                        _move_z(obj, -obj.matrix_world.translation.z)
 
             move_individual_to_floor(selection)
             selection = [child for obj in selection for child in obj.children]
             if selection:
+                # Children followed their moved parents; refresh their world matrices
+                context.view_layer.update()
                 selection = [obj for obj in selection if obj in bpy.context.selected_objects]
                 move_individual_to_floor(selection)
 
@@ -181,7 +211,7 @@ class SnapToFloor(bpy.types.Operator):
 
         def move(objs, offset):
             for obj in objs:
-                obj.matrix_world.translation.z -= offset
+                _move_z(obj, -offset)
 
         if not self.individual:
             points = world_points(selected)
@@ -191,7 +221,7 @@ class SnapToFloor(bpy.types.Operator):
             if dist is None:
                 missed += 1
                 dist = min(p.z for p in points)
-            move([o for o in selected if o.parent not in selected_set], dist)
+            move(_top_selected(selected), dist)
         else:
             def drop_each(objs):
                 nonlocal missed

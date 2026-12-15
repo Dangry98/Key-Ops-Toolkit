@@ -58,3 +58,20 @@ def get_node_group(name):
         node_group.use_fake_user = False
         return node_group
     raise KeyError(f"Node group '{name}' not found in {RESOURCES}")
+
+
+def load_before_redo(name, load=None):
+    """Append the node group `name` (with `load()`, default get_node_group(name)) and, when that added anything,
+    push an undo step right after it. Call it from an operator's invoke, before execute.
+
+    Each change in the redo panel undoes the operator and runs execute again. Without this step the undo also
+    takes the appended group away, so every change reads the group back from the .blend in resources/ and Blender
+    compiles it anew: slow, even on a cube. Blender's redo looks back for the operator's own undo step by name, so
+    the extra step in between is fine; it shows once in the undo history, the first time the group comes in."""
+    count = len(bpy.data.node_groups)
+    try:
+        (load or (lambda: get_node_group(name)))()
+    except (KeyError, OSError):
+        return  # (execute reports it)
+    if len(bpy.data.node_groups) != count:
+        bpy.ops.ed.undo_push(message=f"Load {name}")

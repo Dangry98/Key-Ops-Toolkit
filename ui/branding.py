@@ -14,12 +14,19 @@ EXTENSION_URL = "https://extensions.blender.org/add-ons/key-ops-toolkit/"
 _previews = None
 
 
+_version = None
+
+
 def version_text():
-    try:
-        with open(os.path.join(os.path.dirname(__file__), "..", "blender_manifest.toml"), "rb") as f:
-            return tomllib.load(f).get("version", "")
-    except OSError:
-        return ""
+    """The version from blender_manifest.toml, read once (the header draws it on every redraw)."""
+    global _version
+    if _version is None:
+        try:
+            with open(os.path.join(os.path.dirname(__file__), "..", "blender_manifest.toml"), "rb") as f:
+                _version = tomllib.load(f).get("version", "")
+        except OSError:
+            return ""
+    return _version
 
 
 def _icons():

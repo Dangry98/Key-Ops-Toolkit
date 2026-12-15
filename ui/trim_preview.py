@@ -274,13 +274,47 @@ def _thumb_key(img):
         return None
 
 
+def _open_small(oiio, path):
+    """The image at `path` as an ImageBuf, plus the width and height of its full-size level. When the file
+    holds MIP levels (tiled EXR, TX), the smallest level still at least THUMB pixels is read instead of the
+    full-size one, so a big sheet isn't decoded whole. Without MIP levels (or on an OpenImageIO that lacks
+    any of these calls) the full-size image is read, as before; the result is kept in _thumbs either way, so
+    each file is decoded only once per session."""
+    try:
+        inp = oiio.ImageInput.open(path)
+        if inp is None:
+            raise RuntimeError("cannot open")
+        try:
+            spec = inp.spec()
+            w, h = spec.width, spec.height
+            level = 0
+            m = 1
+            while inp.seek_subimage(0, m):
+                ms = inp.spec()
+                if max(ms.width, ms.height) < THUMB:
+                    break
+                level = m
+                m += 1
+        finally:
+            inp.close()
+        if level > 0:
+            buf = oiio.ImageBuf(path, 0, level)
+            if buf.spec().width > 0:
+                return buf, w, h
+    except Exception:  # noqa: BLE001 - an older OpenImageIO or an odd file: read it whole, as before
+        pass
+    buf = oiio.ImageBuf(path)
+    spec = buf.spec()
+    return buf, spec.width, spec.height
+
+
 def _decode(path, job):
     """(timer, main thread) The image at `path` read small, RGBA, bottom row first, as floats."""
     try:
         import OpenImageIO as oiio
-        buf = oiio.ImageBuf(path)
+        buf, w, h = _open_small(oiio, path)
         spec = buf.spec()
-        w, h, ch = spec.width, spec.height, spec.nchannels
+        ch = spec.nchannels
         if w <= 0 or h <= 0 or ch <= 0:
             raise ValueError("empty image")
         s = min(1.0, THUMB / max(w, h))

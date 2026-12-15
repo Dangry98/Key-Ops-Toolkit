@@ -224,6 +224,11 @@ def run():
     except Exception as e:  # noqa: BLE001
         traceback.print_exc()
         check("Never sticks out: ran without errors", False, repr(e))
+    try:
+        fast_mode()
+    except Exception as e:  # noqa: BLE001
+        traceback.print_exc()
+        check("Exact off: ran without errors", False, repr(e))
 
 
 def new_version_alongside():
@@ -385,6 +390,51 @@ def never_sticks_out():
         check(f"Never sticks out: a {name}, trims up to 1 m wide, every flange end stays on the surface",
               worst[0] < 0.005, f"{worst[0]:.4f} off it ({worst[1]})")
         bpy.data.objects.remove(obj)
+
+
+def fast_mode():
+    """Exact off (the default) skips the surface passes: on a Monkey it makes the same faces as the exact trim, all
+    finite and not collapsed, near the surface, and evaluates faster."""
+    import statistics
+    import time
+    et = sys.modules[MOD + ".operators.edge_trim"]
+    tp = sys.modules[MOD + ".operators.toolkit_panel"]
+    for o in list(bpy.data.objects):
+        o.select_set(False)
+    bpy.ops.mesh.primitive_monkey_add(location=(0, 200, 0))
+    monkey = bpy.context.object
+    out = {}
+    for fast in (True, False):
+        for o in list(bpy.context.selected_objects):
+            o.select_set(False)
+        monkey.select_set(True)
+        bpy.context.view_layer.objects.active = monkey
+        res = bpy.ops.keyops.edge_trim_live(width=0.05, offset=0.002, exact=not fast)
+        trim = bpy.context.active_object
+        mod = et.live_mod(trim)
+        check(f"Exact {'off' if fast else 'on'}: the modifier's Exact input follows the setting",
+              res == {'FINISHED'} and mod is not None and et.get_live_input(mod, "Exact") == (not fast))
+        dg = bpy.context.evaluated_depsgraph_get()
+        times = []
+        for i in range(5):
+            tp.set_gn_input(mod, "Width", 0.05 + 0.001 * (i % 2))
+            t0 = time.perf_counter()
+            dg.update()
+            times.append(time.perf_counter() - t0)
+        ev = trim.evaluated_get(dg).data
+        coords = [trim.matrix_world @ v.co for v in ev.vertices]
+        tree = world_bvh(monkey, dg)
+        far = max((tree.find_nearest(c)[3] for c in coords), default=1.0)
+        out[fast] = (len(ev.polygons), statistics.median(times), far,
+                     all(math.isfinite(x) for c in coords for x in c), min((p.area for p in ev.polygons), default=0.0))
+        bpy.data.objects.remove(trim)
+    bpy.data.objects.remove(monkey)
+    on, off = out[True], out[False]
+    check("Exact off: the same faces as the exact trim", on[0] == off[0] and on[0] > 0, f"{on[0]} / {off[0]}")
+    check("Exact off: every point finite, no collapsed faces", on[3] and on[4] > 1e-9, f"min area {on[4]:.2e}")
+    check("Exact off: every point near the surface (within twice Width)", on[2] < 0.1, f"{on[2]:.4f}")
+    check("Exact off: evaluates faster than the exact trim", on[1] < off[1],
+          f"{1000 * on[1]:.1f} ms against {1000 * off[1]:.1f} ms")
 
 
 def tight_spots():

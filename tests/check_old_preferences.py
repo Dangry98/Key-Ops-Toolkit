@@ -14,7 +14,7 @@ MOD = "bl_ext.user_default.Key_Ops_Toolkit"
 EXPECTED = dict(
     enable_auto_delete=False, enable_maya_navigation=False, enable_legacy_shortcuts=False,
     enable_polycount_list=False, maya_pivot_behavior='TOGGLE', add_object_pie_relative_scale=12.0,
-    fast_merge_soft_limit='no_limit', material_list_type='PREVIEW_ICONS', toggle_retopology_edge_width=4,
+    fast_merge_soft_limit='no_limit', material_list_type='PREVIEW_ICONS',
     experimental=True, auto_delete_dissolv_edge=True,
 )
 PIES = {"cursor": False, "workspace": True, "add_objects": True, "add_modifier": True, "flatten": True}

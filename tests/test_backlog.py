@@ -286,6 +286,26 @@ def test_none_live_booleans_undo():
     check("non-live booleans undo: other booleans' cutters are not selected",
           not objs["CutB"].select_get() and not objs["A"].select_get() and not objs["B"].select_get())
 
+    # undo past the transform, then redo: the copy comes back after its name was forgotten, and it may
+    # carry a ".001" suffix. The tag still finds it and its cutter.
+    for o in bpy.context.selected_objects:
+        o.select_set(False)
+    objs["CutB"].hide_set(True)
+    back = objs["CutB"].copy()
+    bpy.context.collection.objects.link(back)
+    back.name = "temp_boolean_cutter_CutB.001"
+    back[nlb.TEMP_CUTTER_TAG] = "CutB"
+    back.location.x = 9  # where the transform left the copy
+    back.select_set(True)
+    nlb.obj_to_delete = []
+    nlb.made_temp_cutters = True
+    nlb.delete_temp_objs_on_redo_undo(None, None)
+    check("non-live booleans redo: a copy whose name was forgotten still goes, its cutter shows",
+          not back.users_collection and not objs["CutB"].hide_get() and objs["CutB"].select_get(),
+          f"in scene {bool(back.users_collection)} hidden {objs['CutB'].hide_get()}")
+    check("non-live booleans redo: the cutter takes the copy's place, so the move is kept",
+          abs(objs["CutB"].location.x - 9) < 1e-5, f"x {objs['CutB'].location.x}")
+
 
 def test_smart_apply_scale():
     clear_scene()
@@ -387,6 +407,43 @@ def test_rebevel():
           res == {'FINISHED'} and len([f for f in bm.faces if f.select and len(f.verts) == 4]) == 24 * 4,
           f"{res} {len([f for f in bm.faces if f.select and len(f.verts) == 4])}")
     bpy.ops.object.mode_set(mode='OBJECT')
+    test_rebevel_s_key()
+
+
+def test_rebevel_s_key():
+    """Re-Bevel's S: segments with the mouse, like W / P. Runs the modal on a stand-in, so no window is needed."""
+    from types import SimpleNamespace as NS
+    op_cls = sys.modules[MOD + ".operators.rebevel"].KEYOPS_OT_rebevel
+    headers, updates = [], []
+
+    class Fake:
+        modal, _enter, _status, _apply_typed = (op_cls.__dict__[k] for k in ("modal", "_enter", "_status", "_apply_typed"))
+
+        def _update(self, context):
+            updates.append(self.segments)
+
+    op = Fake()
+    op.mode, op.typed, op.segments, op.width, op.profile, op.follow_loops = 'SEGMENTS', "", 3, 0.1, 0.5, True
+    ctx = NS(area=NS(header_text_set=headers.append))
+
+    def send(t, v='PRESS', x=0):
+        return op.modal(ctx, NS(type=t, value=v, mouse_region_x=x, shift=False, ctrl=False, alt=False))
+
+    send('S', x=100)
+    check("Re-Bevel S: segments with the mouse", op.mode == 'DRAG_SEGMENTS' and "Segments: move the mouse" in headers[-1],
+          headers[-1] if headers else "")
+    send('MOUSEMOVE', 'NOTHING', x=100 + 12 * 4)
+    check("Re-Bevel S: moving right adds segments", op.segments == 7 and updates[-1:] == [7], op.segments)
+    send('MOUSEMOVE', 'NOTHING', x=100 - 12 * 10)
+    check("Re-Bevel S: down to 0 removes, never below", op.segments == 0, op.segments)
+    send('FIVE')
+    check("Re-Bevel S: typed number sets segments", op.segments == 5, op.segments)
+    send('RIGHTMOUSE')
+    check("Re-Bevel S: right click goes back to the old count", op.mode == 'SEGMENTS' and op.segments == 3,
+          f"{op.mode} {op.segments}")
+    send('S', x=0)
+    send('S', x=0)
+    check("Re-Bevel S again: back to the wheel", op.mode == 'SEGMENTS')
 
 
 def test_alt_c_screw_and_instances():
@@ -866,7 +923,7 @@ def test_realign_rotation():
     bpy.ops.object.transform_apply(location=False, rotation=True, scale=False)  # rotation frozen
     bpy.context.view_layer.update()
     before = sorted(tuple(round(c, 4) for c in obj.matrix_world @ v.co) for v in obj.data.vertices)
-    res = bpy.ops.keyops.realign_rotation()
+    res = bpy.ops.keyops.realign_rotation(straighten=False)
     bpy.context.view_layer.update()
     after = sorted(tuple(round(c, 4) for c in obj.matrix_world @ v.co) for v in obj.data.vertices)
     dims = sorted(round(d, 3) for d in obj.dimensions)
@@ -875,6 +932,41 @@ def test_realign_rotation():
           dims == [1.0, 2.0, 4.0] and abs(obj.rotation_euler.z) > 0.1, f"{dims} {tuple(round(r, 3) for r in obj.rotation_euler)}")
     check("Re-Align Rotation: stays upright (the axis closest to up is still up)",
           (obj.matrix_world.to_3x3() @ Vector((0, 0, 1))).z > 0.9)
+
+
+def test_realign_rotation_mirrored_mesh():
+    import math
+    clear_scene()
+    bpy.ops.mesh.primitive_monkey_add()
+    obj = bpy.context.object
+    turn = Matrix.Rotation(math.radians(30), 4, 'Z') @ Matrix.Rotation(math.radians(20), 4, 'X')
+    bpy.ops.object.mode_set(mode='EDIT')
+    bpy.ops.mesh.select_all(action='SELECT')
+    bpy.ops.object.mode_set(mode='OBJECT')
+    obj.data.transform(turn)  # turned in Edit Mode: the object's own axes stay put
+    bpy.ops.object.mode_set(mode='EDIT')
+    res = bpy.ops.keyops.realign_rotation(straighten=False)
+    bpy.ops.object.mode_set(mode='OBJECT')
+    err = max((obj.matrix_world.to_3x3().col[i] - turn.to_3x3().col[i]).length for i in range(3))
+    check("Re-Align Rotation: a mirrored organic mesh (Suzanne) gets back the exact rotation from its mirror plane",
+          res == {'FINISHED'} and err < 1e-3, f"{tuple(round(math.degrees(r), 2) for r in obj.rotation_euler)}")
+
+    # Transform: same, then the rotation is cleared, so the mesh is back where it was before the turn
+    clear_scene()
+    bpy.ops.mesh.primitive_monkey_add()
+    obj = bpy.context.object
+    obj.location = (1, 2, 3)
+    straight = sorted(tuple(round(c, 3) for c in v.co) for v in obj.data.vertices)
+    obj.data.transform(turn)
+    res = bpy.ops.keyops.realign_rotation()
+    bpy.context.view_layer.update()
+    now = sorted(tuple(round(c, 3) for c in v.co) for v in obj.data.vertices)
+    moved = max(max(abs(a - b) for a, b in zip(p, q)) for p, q in zip(now, straight))
+    rot_err = max(abs(obj.matrix_world[i][j] - (1.0 if i == j else 0.0)) for i in range(3) for j in range(3))
+    loc_err = (obj.location - Vector((1, 2, 3))).length
+    check("Re-Align Rotation: Transform (default) clears the rotation and turns the mesh back straight, keeping "
+          "the location", res == {'FINISHED'} and moved < 2e-3 and rot_err < 1e-4 and loc_err < 1e-5,
+          f"moved {moved:.4f} rot {rot_err:.5f} loc {loc_err:.5f}")
 
 
 def test_slide_scale():
@@ -1051,6 +1143,23 @@ def test_macro_operator_params():
     pm._inline_request(key)
     pm._inline_sync()
     follows = last.type == 'MIRROR'
+    # text that reads back differently (a 32-bit float, an int for a float) loads once and settles: a reload on
+    # every tick redraws every editor nonstop, which made the Custom Menus preview flicker
+    step.idname, step.props = "mesh.primitive_uv_sphere_add", "radius=0.1, segments=8"
+    pm._inline_request(key)
+    pm._inline_sync()
+    borrows = []
+    orig_borrow = pm._borrow_params
+    pm._borrow_params = lambda *a: borrows.append(a) or orig_borrow(*a)
+    for _ in range(3):
+        pm._inline_request(key)
+        pm._inline_sync()
+    pm._borrow_params = orig_borrow
+    sphere = bpy.context.window_manager.operator_properties_last("mesh.primitive_uv_sphere_add")
+    settled = (not borrows and step.props == pm._inline["text"]
+               and pm._serialize_params(sphere) == pm._inline["synced"])
+    check("Operator Parameters dropdown: float options typed as text load once, no reload every tick",
+          settled, f"reloads={len(borrows)} props={step.props!r} synced={pm._inline['synced']!r}")
     pm._inline_close()
     check("Operator Parameters dropdown: loads the step's options, stores edited fields, follows typed text",
           loaded and stored and follows, f"{loaded} {stored} {follows} {step.props}")
@@ -1081,6 +1190,23 @@ def test_hide_ui():
     items = hu.ui_element_items(None, bpy.context)
     check("Hide Blender UI: the picker lists Blender's panels, menus and headers",
           any(i[0] == "VIEW3D_PT_overlay" for i in items) and any(i[0] == "VIEW3D_HT_header" for i in items), len(items))
+    # New > Hide Blender UI: one key hides everything it lists, the next press shows it all again
+    PM = sub("pie_menus")
+    check("Hide Blender UI is a menu type in New, not an item in the Add menu",
+          any(t[0] == "HIDE_UI" for t in PM.MENU_TYPES) and not any(k[0] == "HIDE_UI" for k in PM.INSERT_KINDS))
+    bpy.ops.keyops.pie_add(menu_type="HIDE_UI")
+    key = prefs.pies[-1]
+    uid = key.uid
+    key.items[0].props = f"element={name!r}"
+    it = key.items.add()
+    it.kind, it.idname, it.props = PM.O, PM.HIDE_OP, f"element={menu!r}"
+    res = bpy.ops.wm.keyops_call_pie('EXEC_DEFAULT', pie=uid, direct=True)
+    check("Hide Blender UI key: the first press hides all it lists",
+          res == {'FINISHED'} and hu.is_hidden(name) and hu.is_hidden(menu), str(res))
+    bpy.ops.wm.keyops_call_pie('EXEC_DEFAULT', pie=uid, direct=True)
+    check("Hide Blender UI key: the next press shows them all again", not hu.is_hidden(name) and not hu.is_hidden(menu))
+    hu.show_all()
+    prefs.pies.remove([p.uid for p in prefs.pies].index(uid))
 
 
 def test_triplanar():
@@ -1128,6 +1254,46 @@ def test_triplanar():
     check("Triplanar (Edit Mode): only the selected faces get the new UVs",
           res == {'FINISHED'} and abs(top_span - 4.0) < 1e-4 and abs(side_span - 4.0) > 1e-3, f"top {top_span:.3f} side {side_span:.3f}")
     obj.evaluated_get(dg).to_mesh_clear()
+    test_uv_modifiers_edit_mode_remove()
+
+
+def test_uv_modifiers_edit_mode_remove():
+    """Offset UV / Triplanar UV in Edit Mode: the button adds the selected faces, Remove takes them out
+    (the modifier stays). A modifier added in Object Mode (whole object) keeps the unselected faces."""
+    def select_top(obj):
+        bm = bmesh.from_edit_mesh(obj.data)
+        for f in bm.faces:
+            f.select_set(f.normal.z > 0.5)
+        bmesh.update_edit_mesh(obj.data)
+
+    def flags(obj, attr):
+        a = obj.data.attributes.get(attr)
+        return None if a is None else [d.value for d in a.data]
+
+    for add, remove, mod_name, attr in (("Triplanar_UV_Mapping", "Remove_Triplanar_UV_Mapping", "Triplanar UV", "Triplanar_UV_Mapping"),
+                                        ("offset_uv", "Remove_Offset_UV", "Offset UV", "Offset_UV")):
+        # Object Mode on the whole object, then Edit Mode Remove on the top face
+        clear_scene()
+        bpy.ops.mesh.primitive_cube_add(size=2)
+        obj = bpy.context.object
+        bpy.ops.keyops.toolkit_panel(type=add)
+        bpy.ops.object.mode_set(mode='EDIT')
+        select_top(obj)
+        res = bpy.ops.keyops.toolkit_panel(type=remove)
+        in_edit = bpy.context.mode == 'EDIT_MESH'
+        bpy.ops.object.mode_set(mode='OBJECT')
+        vals = flags(obj, attr)
+        top = [p.normal.z > 0.5 for p in obj.data.polygons]
+        check(f"{mod_name} (Edit Mode Remove): modifier stays, only the top face is taken out, still in Edit Mode",
+              res == {'FINISHED'} and in_edit and obj.modifiers.get(mod_name) is not None
+              and vals == [not t for t in top], f"{res} {vals}")
+        # add it back on the top face only
+        bpy.ops.object.mode_set(mode='EDIT')
+        select_top(obj)
+        bpy.ops.keyops.toolkit_panel(type=add)
+        bpy.ops.object.mode_set(mode='OBJECT')
+        check(f"{mod_name} (Edit Mode add): the top face is back in, every face on", flags(obj, attr) == [True] * 6,
+              str(flags(obj, attr)))
 
 
 def test_edge_trim_live():
@@ -1719,7 +1885,7 @@ def test_realign_linked_scales():
     a.select_set(True)
     b.select_set(True)
     bpy.context.view_layer.objects.active = a
-    bpy.ops.keyops.realign_rotation(source='SHAPE')
+    bpy.ops.keyops.realign_rotation(source='SHAPE', straighten=False)
     bpy.context.view_layer.update()
     check("Re-Align: linked duplicates with different scales keep their shape",
           (world_box(a), world_box(b)) == before, f"a {world_box(a)[:1]} b {world_box(b)[:1]}")
@@ -1768,7 +1934,7 @@ def test_realign_fresh_cube():
     o = bpy.context.object
     o.rotation_euler = (0.3, 0.2, 0.7)
     bpy.ops.object.transform_apply(rotation=True)
-    bpy.ops.keyops.realign_rotation()
+    bpy.ops.keyops.realign_rotation(straighten=False)
     d = o.dimensions
     check("Re-Align: a cube whose rotation was applied gets its tight 2x2x2 box back (Object Mode)",
           all(abs(c - 2.0) < 1e-3 for c in d), f"{tuple(round(c, 3) for c in d)}")
@@ -1776,7 +1942,7 @@ def test_realign_fresh_cube():
     bpy.ops.object.transform_apply(rotation=True)
     for p in o.data.polygons:
         p.select = p.index == 0
-    bpy.ops.keyops.realign_rotation(source='SELECTION')
+    bpy.ops.keyops.realign_rotation(source='SELECTION', straighten=False)
     d = o.dimensions
     check("Re-Align: Selected Faces works from Object Mode too", all(abs(c - 2.0) < 1e-3 for c in d),
           f"{tuple(round(c, 3) for c in d)}")
@@ -1961,7 +2127,7 @@ def test_realign_keeps_location():
         x.select_set(False)
     o.select_set(True)
     bpy.context.view_layer.objects.active = o
-    res = bpy.ops.keyops.realign_rotation()
+    res = bpy.ops.keyops.realign_rotation(straighten=False)
     bpy.context.view_layer.update()
     check("Re-Align: one run does it, and only the rotation changes (location stays, also parented)",
           res == {'FINISHED'} and (o.location - loc_before).length < 1e-5
@@ -1982,7 +2148,7 @@ def test_realign_keeps_location():
     con.use_offset = True
     bpy.context.view_layer.update()
     world_before = o.matrix_world.translation.copy()
-    res = bpy.ops.keyops.realign_rotation()
+    res = bpy.ops.keyops.realign_rotation(straighten=False)
     bpy.context.view_layer.update()
     check("Re-Align: an object with a location constraint keeps its location",
           res == {'FINISHED'} and (o.location - Vector((4, 5, 6))).length < 1e-5
@@ -2088,7 +2254,7 @@ def test_experimental_tools():
     p.experimental = False
     f = F.FEATURE_BY_ID["push_pull"]
     check("Push / Pull is experimental and off by default", f.experimental and not f.default_on)
-    check("... and no preset switches it on", not any(F.style_values(s, f)[0] for s in ("ESSENTIALS", "BLENDER_PLUS", "INDUSTRY")))
+    check("... and no preset switches it on", not any(F.style_values(s, f)[0] for s in ("ESSENTIALS", "INDUSTRY", "PRO")))
     check("Experimental off: Push / Pull is off (even with its own switch on) and its card is hidden",
           not PU.feature_on("push_pull") and not F.is_enabled("push_pull", p)
           and "push_pull" not in [f.id for f in F.visible_features(p)])
@@ -2161,7 +2327,7 @@ def run():
               test_cylinder_sides_partial, test_none_live_booleans_undo, test_smart_apply_scale, test_rebevel,
               test_alt_c_screw_and_instances, test_edge_trim,
               test_attribute_ops, test_parent_used_objects_unique, test_lattice_min_box,
-              test_modifier_order, test_realign_rotation, test_slide_scale,
+              test_modifier_order, test_realign_rotation, test_realign_rotation_mirrored_mesh, test_slide_scale,
               test_full_edge_loop, test_macro_operator_params, test_attribute_view, test_menu_preview_mode, test_menu_preview_submenu_edit, test_hide_ui,
               test_triplanar, test_edge_trim_live, test_edge_trim_live_object_mode, test_edge_trim_live_settings, test_edge_trim_uv_controls, test_edge_trim_static_options, test_edge_trim_parent_and_updates, test_smart_extrude, test_node_group_versions,
               test_cutter_mirror_preview_joined, test_cutter_array, test_edge_trim_small_scale,

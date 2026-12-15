@@ -328,19 +328,34 @@ class SharpFromUVIslands(bpy.types.Operator):
         else:
             active_object = bpy.context.active_object
 
-            has_toggled = False
-            if self.apply_modifier:
-                if context.mode == 'EDIT_MESH':
-                    bpy.ops.object.mode_set(mode='OBJECT')
-                    has_toggled = True
-
+            # linked or library override objects can't take new modifiers: skip them up front
+            targets = []
+            skipped = 0
             for obj in bpy.context.selected_objects:
-                if obj.type == 'MESH':
+                if obj.type != 'MESH':
+                    continue
+                if obj.library or obj.override_library or obj.data.library or obj.data.override_library:
+                    skipped += 1
+                    continue
+                targets.append(obj)
+            if skipped:
+                self.report({'WARNING'}, f"Skipped {skipped} linked or library override object(s)")
+
+            has_toggled = False
+            added = []  # (object, modifier name) for every modifier this run created
+            try:
+                if self.apply_modifier:
+                    if context.mode == 'EDIT_MESH':
+                        bpy.ops.object.mode_set(mode='OBJECT')
+                        has_toggled = True
+
+                for obj in targets:
                     if "SharpFromUVIslands" not in obj.modifiers:
                         obj.modifiers.new(name = "SharpFromUVIslands", type = 'NODES')
+                        added.append((obj, "SharpFromUVIslands"))
                         obj.modifiers["SharpFromUVIslands"].node_group = bpy.data.node_groups["SharpFromUVIslands"]
                         obj.modifiers["SharpFromUVIslands"].show_viewport = False
-                        
+
                     context.view_layer.objects.active = obj
                     get_active_uv_layer = obj.data.uv_layers.active
 
@@ -355,19 +370,34 @@ class SharpFromUVIslands(bpy.types.Operator):
                         if self.apply_modifier:
                             instances = [o for o in bpy.data.objects if o.data == obj.data]
                             if len(instances) == 1:
-                                bpy.ops.object.modifier_apply(modifier="SharpFromUVIslands")
+                                # applying fails on meshes with shape keys: report it and move on
+                                try:
+                                    with context.temp_override(object=obj, active_object=obj):
+                                        bpy.ops.object.modifier_apply(modifier="SharpFromUVIslands")
+                                except RuntimeError as e:
+                                    self.report({'WARNING'}, f"{obj.name}: " + str(e).replace("Error: ", "").strip())
                             else:
                                 self.report({'WARNING'}, "The modifier can't be applied to some linked objects, make it single user or apply manually")
                         else:
                             obj.modifiers["SharpFromUVIslands"].show_viewport = True
                     else:
                         self.report({'WARNING'}, "One or more Objects did not have a UV map!")
+            finally:
+                # with Apply Modifier on, remove any modifier this run added but could not apply
+                if self.apply_modifier:
+                    for obj, name in added:
+                        try:
+                            mod = obj.modifiers.get(name)
+                            if mod is not None:
+                                obj.modifiers.remove(mod)
+                        except (ReferenceError, RuntimeError):
+                            pass
 
-
-            if has_toggled:
-                bpy.ops.object.mode_set(mode='EDIT')  
-
-            context.view_layer.objects.active = active_object
+                try:
+                    if has_toggled:
+                        bpy.ops.object.mode_set(mode='EDIT')
+                finally:
+                    context.view_layer.objects.active = active_object
         return {'FINISHED'}
 
 

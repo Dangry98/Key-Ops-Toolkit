@@ -5,7 +5,6 @@ from ..utils.pref_utils import feature_on
 from ..operators.poly_count_list import draw_polycount_list_ui
 from ..operators.auto_lod import draw_lod_panel
 from ..operators.quick_bake_name import draw_quick_bake_name
-from ..operators.toggle_retopology import draw_retopology_panel
 from ..operators.cad_decimate import draw_cad_decimate_panel
 from ..operators.toolkit_panel import draw_edit_mode_panel, draw_modifier_panel
 from ..utils.pref_utils import get_keyops_prefs
@@ -16,7 +15,7 @@ startup = True
 def set_default_panels():
     prefs = get_keyops_prefs()
     wm = bpy.context.window_manager
-    if feature_on("toolkit_panel") or feature_on("quick_bake_name") or feature_on("toggle_retopology"):
+    if feature_on("toolkit_panel") or feature_on("quick_bake_name"):
         wm.keyops.toolkit_panel_mode |= {'OBJECT'}
 
     if feature_on("edit_toolkit"):
@@ -30,7 +29,7 @@ def get_toolkit_panel_items(scene, context):
     prefs = get_keyops_prefs()
     
     items = []
-    if feature_on("toolkit_panel") or feature_on("quick_bake_name") or feature_on("toggle_retopology"):
+    if feature_on("toolkit_panel") or feature_on("quick_bake_name"):
         items.append(('OBJECT', "", "Object Toolkit (in Object Mode)", get_icon("mesh_cube"), 1))
     if feature_on("edit_toolkit"):
         items.append(('EDIT', "", "Edit Toolkit (in Edit Mode)", get_icon("editmode"), 32))
@@ -197,37 +196,48 @@ def draw_object_panel(self, context):
 
 
 
-ev = []
+# Object and Edit share the first tab button (one shows in Object Mode, the other in Edit Mode)
+_PAIRED = {'OBJECT': {'OBJECT', 'EDIT'}, 'EDIT': {'OBJECT', 'EDIT'}}
+
 
 class ToggleToolkitPanelEnum(bpy.types.Operator):
     bl_idname = "keyops.toggle_toolkit_panel_enum"
     bl_label = "Toggle Toolkit Panel Enum"
-    bl_description = "Toggle the visibility of the toolkit panel enum"
+    bl_description = "Show this section.\nShift-click to show several sections"
+    bl_options = {'INTERNAL'}
 
     type: bpy.props.StringProperty(
         name="ID",
         description="ID of the panel to toggle",
         default="OBJECT"
-    )
+    ) # type: ignore
+    extend: bpy.props.BoolProperty(options={'SKIP_SAVE'}) # type: ignore
+
+    @classmethod
+    def description(cls, context, properties):
+        for item in get_toolkit_panel_items(None, context):
+            if item[0] == properties.type:
+                return item[2] + ".\nShift-click to show several sections"
+        return cls.bl_description
 
     def invoke(self, context, event):
-        if event.shift:
-            ev.append("shift")
+        self.extend = event.shift
         return self.execute(context)
 
     def execute(self, context):
+        # Click shows only this section and hides the others; Shift-click shows or hides it and keeps the rest
         wm = context.window_manager
-        global ev
-        if self.type not in {item[0] for item in get_toolkit_panel_items(None, context)}:
-            ev = []
+        available = {item[0] for item in get_toolkit_panel_items(None, context)}
+        if self.type not in available:
             self.report({'WARNING'}, f"Unknown or disabled toolkit panel: {self.type}")
             return {'CANCELLED'}
-        if "shift" in ev:
-            wm.keyops.toolkit_panel_mode ^= {self.type}
+        ids = _PAIRED.get(self.type, {self.type}) & available
+        mode = set(wm.keyops.toolkit_panel_mode)
+        if self.extend:
+            mode = mode - ids if self.type in mode else mode | ids
         else:
-            wm.keyops.toolkit_panel_mode = {self.type}
-
-        ev = []
+            mode = set(ids)
+        wm.keyops.toolkit_panel_mode = mode
         return {'FINISHED'}
 
 
@@ -269,15 +279,18 @@ class NewToolkitPanel(bpy.types.Panel):
         row = layout.row(align=True)
         layout = self.layout
         row = layout.row(align=True)
-        row.scale_x = 12
+        # Fixed-size tab buttons aligned left, so a few tabs do not stretch across the panel
+        row.scale_x = 2.0
         row.scale_y = 1.4
-        row.alignment = 'EXPAND'
+        row.alignment = 'LEFT'
         # The Object button shows only in Object Mode and the Edit button only in Edit Mode
         in_edit = context.mode == 'EDIT_MESH'
         hidden = 'OBJECT' if in_edit else 'EDIT'
         for item in get_toolkit_panel_items(None, context):
             if item[0] != hidden:
-                row.prop_enum(wm.keyops, "toolkit_panel_mode", item[0], text="")
+                # click shows only this section, Shift-click shows several (keyops.toggle_toolkit_panel_enum)
+                row.operator("keyops.toggle_toolkit_panel_enum", text="", icon_value=item[3],
+                             depress=item[0] in wm.keyops.toolkit_panel_mode).type = item[0]
         prefs = get_keyops_prefs()
         # row = layout.row(align=True)
         # row.scale_x = 12
@@ -297,8 +310,6 @@ class NewToolkitPanel(bpy.types.Panel):
         # row.operator("keyops.toggle_toolkit_panel_enum", text="", icon="SORTSIZE", depress=polycount_list, emboss=polycount_list).type = "POLYCOUNT_LIST"
         
         # Object Toolkit in Object Mode, Edit Toolkit in Edit Mode: each with its own button
-        if (object and not in_edit) or (edit and in_edit):
-            draw_retopology_panel(self, context, draw_header=True)
         if object and not in_edit:
             if feature_on("toolkit_panel"):
                 draw_object_panel(self, context)

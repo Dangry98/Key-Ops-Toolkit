@@ -1,3 +1,5 @@
+import traceback
+
 import bpy
 import bmesh
 from math import radians, degrees
@@ -734,6 +736,21 @@ class FastBevel(bpy.types.Operator):
         self.drag = 0.0
 
     def modal(self, context, event):
+        try:
+            return self._modal(context, event)
+        except Exception:
+            # Blender ends the operator when modal raises; cancel cleanly instead so
+            # created bevels, shading and the status bar keymap are not left behind
+            traceback.print_exc()
+            for step in (self.restore, lambda: self.finish(context)):
+                try:
+                    step()
+                except Exception:
+                    traceback.print_exc()
+            self.report({'ERROR'}, "Fast Bevel hit an error and was cancelled (see the system console)")
+            return {'CANCELLED'}
+
+    def _modal(self, context, event):
         # Let viewport navigation through
         if event.type in {'MIDDLEMOUSE', 'TRACKPADPAN', 'TRACKPADZOOM'} or event.type.startswith('NDOF'):
             self.skip_next_move = True
@@ -795,11 +812,39 @@ class FastBevel(bpy.types.Operator):
             self.capture_base()
 
         elif t == 'S' and event.alt and not self.edit_mode:
-            try:
-                bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
-                self.report({'INFO'}, "Applied Scale")
-            except RuntimeError as e:
-                self.report({'WARNING'}, str(e).replace("Error: ", "").strip())
+            # Apply scale to the bevel targets only, not every selected object.
+            # Shared or linked data can't have scale applied, so those are skipped.
+            targets = [
+                o for o in self.objects
+                if o.library is None and (o.data is None or (o.data.users == 1 and o.data.library is None))
+            ]
+            skipped = len(self.objects) - len(targets)
+            if targets:
+                view_layer = context.view_layer
+                selected = list(context.selected_objects)
+                active = view_layer.objects.active
+                try:
+                    for o in selected:
+                        o.select_set(False)
+                    for o in targets:
+                        o.select_set(True)
+                    view_layer.objects.active = targets[0]
+                    bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+                    if skipped:
+                        self.report({'INFO'}, f"Applied Scale (skipped {skipped} with shared or linked data)")
+                    else:
+                        self.report({'INFO'}, "Applied Scale")
+                except RuntimeError as e:
+                    self.report({'WARNING'}, str(e).replace("Error: ", "").strip())
+                finally:
+                    # Put the selection and active object back as they were
+                    for o in targets:
+                        o.select_set(False)
+                    for o in selected:
+                        o.select_set(True)
+                    view_layer.objects.active = active
+            else:
+                self.report({'WARNING'}, "Can't apply scale: objects have shared or linked data")
             self.capture_base()
         elif t == 'S':
             self.set_mode('SEGMENTS')

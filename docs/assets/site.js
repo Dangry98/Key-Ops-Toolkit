@@ -14,7 +14,7 @@ const NAV = [
   ]},
   { page: "industry-standard.html", title: "Industry Standard", items: [
     ["alt-navigation", "Alt Navigation"], ["select-island", "Double Click Select Island"], ["auto-delete", "Fast Delete"],
-    ["maya-pivot", "Maya Pivot"], ["toggle-retopology", "Toggle Retopology"],
+    ["maya-pivot", "Maya Pivot"],
   ]},
   { page: "modeling-tools.html", title: "Modeling Tools", items: [
     ["merge-tool", "Merge Tool"], ["fast-loop-cut", "Fast Loop Cut"], ["cutter", "Cutter"], ["fast-mirror", "Fast Mirror"],
@@ -25,7 +25,7 @@ const NAV = [
   { page: "pie-menus.html", title: "Pie Menus", items: [
     ["add-objects-pie", "Add Objects Pie"], ["add-modifier-pie", "Add Modifier Pie"], ["cursor-pie", "Cursor Pie"],
     ["flatten-pie", "Flatten Pie"], ["workspace-pie", "Workspace Pie"], ["view-camera-pie", "View Camera Pie"],
-    ["utility-pie", "Utility Pie"], ["uv-pies", "UV Pies"], ["q-menu", "Q Menu"], ["poll", "Poll"], ["sidebar-panels", "Sidebar Panels"], ["hide-ui", "Hide Blender UI"], ["operator-parameters", "Operator Parameters"], ["draw-as", "Draw As"],
+    ["utility-pie", "Utility Pie"], ["uv-pies", "UV Pies"], ["q-menu", "Q Context Menu"], ["maya-marking-menus", "Maya Marking Menus"], ["poll", "Poll"], ["sidebar-panels", "Sidebar Panels"], ["hide-ui", "Hide Blender UI"], ["operator-parameters", "Operator Parameters"], ["draw-as", "Draw As"],
   ]},
   { page: "toolkit.html", title: "Toolkit Panel", items: [
     ["toolkit-panel", "Toolkit Panel"], ["object-toolkit", "Object Toolkit"], ["edit-toolkit", "Edit Mode Toolkit"], ["modifier-toolkit", "Modifier Toolkit"],

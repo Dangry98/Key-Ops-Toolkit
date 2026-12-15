@@ -7,8 +7,8 @@ operator finds the sharp corner the bevel was made from: the point where the fla
 it again and again moves nothing). It folds the cross-section back into that corner and bevels the corner again.
 0 segments or 0 width leaves the corner sharp (removes the bevel).
 
-It runs as a modal: it starts from the bevel's own segments and width, the wheel changes the segments, W and P
-jump into changing the width / profile with the mouse and back out.
+It runs as a modal: it starts from the bevel's own segments and width, the wheel changes the segments, S, W and P
+jump into changing the segments / width / profile with the mouse and back out.
 """
 
 import bmesh
@@ -307,9 +307,11 @@ def rebuild(bm, data, segments, width, profile):
 DIGITS = {'ZERO': "0", 'ONE': "1", 'TWO': "2", 'THREE': "3", 'FOUR': "4", 'FIVE': "5", 'SIX': "6",
           'SEVEN': "7", 'EIGHT': "8", 'NINE': "9"}
 
+SEGMENT_PIXELS = 12  # mouse pixels per segment after S
+
 
 class KEYOPS_OT_rebevel(bpy.types.Operator):
-    """Change a bevel that's already in the mesh: wheel for segments, W for width, P for profile (0 segments or
+    """Change a bevel that's already in the mesh: wheel or S for segments, W for width, P for profile (0 segments or
     0 width removes it). Select the bevel's faces, or an edge ring across it"""
     bl_idname = "keyops.rebevel"
     bl_label = "Re-Bevel"
@@ -437,11 +439,12 @@ class KEYOPS_OT_rebevel(bpy.types.Operator):
             what = "Removed"
         else:
             what = f"Segments {self.segments}   Width {self.width:.4f}   Profile {self.profile:.2f}"
-        mode = {'SEGMENTS': "", 'WIDTH': "   [Width: move the mouse, click to go back]",
+        mode = {'SEGMENTS': "", 'DRAG_SEGMENTS': "   [Segments: move the mouse, click to go back]",
+                'WIDTH': "   [Width: move the mouse, click to go back]",
                 'PROFILE': "   [Profile: move the mouse, click to go back]"}[self.mode]
         typed = f"   typed: {self.typed}" if self.typed else ""
         context.area.header_text_set(
-            f"Re-Bevel: {what}{mode}{typed}    Wheel Segments   W Width   P Profile   "
+            f"Re-Bevel: {what}{mode}{typed}    Wheel / S Segments   W Width   P Profile   "
             f"F Follow Loops {'on' if self.follow_loops else 'off'}   LMB Confirm   RMB Cancel")
 
     def _finish(self, context, cancel):
@@ -457,14 +460,14 @@ class KEYOPS_OT_rebevel(bpy.types.Operator):
         self.mode = mode
         self.typed = ""
         self.start_mouse = event.mouse_region_x
-        self.start_value = self.width if mode == 'WIDTH' else self.profile
+        self.start_value = {'WIDTH': self.width, 'PROFILE': self.profile}.get(mode, self.segments)
 
     def _apply_typed(self):
         try:
             value = float(self.typed)
         except ValueError:
             return
-        if self.mode == 'SEGMENTS':
+        if self.mode in {'SEGMENTS', 'DRAG_SEGMENTS'}:
             self.segments = max(0, min(128, int(value)))
         elif self.mode == 'WIDTH':
             self.width = max(0.0, value)
@@ -482,6 +485,11 @@ class KEYOPS_OT_rebevel(bpy.types.Operator):
             dx = (event.mouse_region_x - self.start_mouse) * (0.1 if event.shift else 1.0)
             if self.mode == 'WIDTH':
                 self.width = max(0.0, self.start_value + dx * self.pixel)
+            elif self.mode == 'DRAG_SEGMENTS':
+                segments = max(0, min(128, int(self.start_value + dx / SEGMENT_PIXELS)))
+                if segments == self.segments:
+                    return {'RUNNING_MODAL'}  # rebuild only when the count changes
+                self.segments = segments
             else:
                 self.profile = max(0.0, min(1.0, self.start_value + dx / 300.0))
             self._update(context)
@@ -510,6 +518,12 @@ class KEYOPS_OT_rebevel(bpy.types.Operator):
             else:
                 self._enter('WIDTH', event)
             self._status(context)
+        elif t == 'S':
+            if self.mode == 'DRAG_SEGMENTS':
+                self.mode = 'SEGMENTS'
+            else:
+                self._enter('DRAG_SEGMENTS', event)
+            self._status(context)
         elif t == 'P':
             if self.mode == 'PROFILE':
                 self.mode = 'SEGMENTS'
@@ -530,6 +544,8 @@ class KEYOPS_OT_rebevel(bpy.types.Operator):
             if self.mode != 'SEGMENTS':
                 if self.mode == 'WIDTH':
                     self.width = self.start_value
+                elif self.mode == 'DRAG_SEGMENTS':
+                    self.segments = int(self.start_value)
                 else:
                     self.profile = self.start_value
                 self.mode = 'SEGMENTS'

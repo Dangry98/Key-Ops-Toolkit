@@ -459,145 +459,166 @@ def _boolean(rig, bm, cutter, op, mode, min_change, cache):
                         f.select_set(True)
                 cutter.faces.layers.int.remove(layer)
             tmp = bpy.data.meshes.new(".keyops_bool_tmp")
-            cutter.to_mesh(tmp)
-            bm.from_mesh(tmp)
-            bpy.data.meshes.remove(tmp)
+            try:
+                cutter.to_mesh(tmp)
+                bm.from_mesh(tmp)
+            finally:
+                bpy.data.meshes.remove(tmp)
             return 'NONE', None
         return 'NONE', None
 
     # the reachable islands, on their own and closed
     keep = {f.index for f in affected}
     work = bm.copy()
-    work.faces.ensure_lookup_table()
-    drop = [f for f in work.faces if f.index not in keep]
-    if drop:
-        bmesh.ops.delete(work, geom=drop, context='FACES')
-    delete_loose(work)
-    counts = {}
-    for v in work.verts:
-        k = _key(v.co, tol)
-        counts[k] = counts.get(k, 0) + 1
-    single_keys = {k for k, c in counts.items() if c == 1}
-    _cap_holes(work)
-    work.normal_update()
-    scratch = bpy.data.meshes.new(".keyops_bool_stats")
-    b0, m0, vol0 = mesh_stats(work, scratch)
-    contiguous = all(e.is_contiguous for e in work.edges if len(e.link_faces) == 2)
-    wlo, whi = _bbox([v.co for v in work.verts])
-    ext = whi - wlo
-    if b0 == 0 and m0 == 0 and abs(vol0) <= 1e-6 * max(ext.x * ext.y * ext.z, ext.length ** 3 * 1e-6) + 1e-12:
-        work.free()
-        bpy.data.meshes.remove(scratch)
-        return None, SHEET
-    # an inside-out mesh: turn it the right way for the boolean, and back again afterwards
-    flipped = b0 == 0 and m0 == 0 and contiguous and vol0 < 0
-    if flipped:
-        bmesh.ops.reverse_faces(work, faces=work.faces[:])
-        vol0 = -vol0
-        op = {'UNION': 'DIFFERENCE', 'DIFFERENCE': 'UNION'}[op]
-    before = (b0, m0, vol0)
-    cutter_vol = abs(signed_volume(cutter))
-
-    items = solver_items()
-    fast = fast_name()
-    exact_tail = [('EXACT', 0.0, False), ('EXACT', 0.0, True), ('EXACT', 4e-5, False)]
-    if mode == 'EXACT':
-        attempts = exact_tail
-    elif mode == 'AUTO' and 'MANIFOLD' in items and b0 == 0 and m0 == 0 and contiguous:
-        attempts = [('MANIFOLD', 0.0, False), ('MANIFOLD', 4e-5, False)] + exact_tail
-    else:
-        # Fast first (Blender 4.2, or a mesh Manifold can't take). Fast breaks where the cutter's faces lie on
-        # the mesh's faces or its walls run exactly through the mesh's edges; then it runs on a cutter widened
-        # by a hair and the hair-thin sliver is welded away again. Exact only when that fails too.
+    # Everything made here is freed in the finally below, on errors too; set to None once freed by hand
+    scratch = cut = out = result = tmp = None
+    try:
         work.faces.ensure_lookup_table()
-        wfaces = work.faces
-        cpolys = [[v.co for v in f.verts] for f in cutter.faces]
-        coincident = _lies_on(BVHTree.FromBMesh(work), lambda i: wfaces[i].normal, cpolys,
-                              [f.normal for f in cutter.faces], tol)
-        attempts = ([] if coincident else [(fast, 0.0, False)])
-        attempts += [(fast, 4e-5, False), (fast, 1e-4, False), (fast, 4e-4, False)]
-        attempts += exact_tail
+        drop = [f for f in work.faces if f.index not in keep]
+        if drop:
+            bmesh.ops.delete(work, geom=drop, context='FACES')
+        delete_loose(work)
+        counts = {}
+        for v in work.verts:
+            k = _key(v.co, tol)
+            counts[k] = counts.get(k, 0) + 1
+        single_keys = {k for k, c in counts.items() if c == 1}
+        _cap_holes(work)
+        work.normal_update()
+        scratch = bpy.data.meshes.new(".keyops_bool_stats")
+        b0, m0, vol0 = mesh_stats(work, scratch)
+        contiguous = all(e.is_contiguous for e in work.edges if len(e.link_faces) == 2)
+        wlo, whi = _bbox([v.co for v in work.verts])
+        ext = whi - wlo
+        if b0 == 0 and m0 == 0 and abs(vol0) <= 1e-6 * max(ext.x * ext.y * ext.z, ext.length ** 3 * 1e-6) + 1e-12:
+            work.free()
+            work = None
+            bpy.data.meshes.remove(scratch)
+            scratch = None
+            return None, SHEET
+        # an inside-out mesh: turn it the right way for the boolean, and back again afterwards
+        flipped = b0 == 0 and m0 == 0 and contiguous and vol0 < 0
+        if flipped:
+            bmesh.ops.reverse_faces(work, faces=work.faces[:])
+            vol0 = -vol0
+            op = {'UNION': 'DIFFERENCE', 'DIFFERENCE': 'UNION'}[op]
+        before = (b0, m0, vol0)
+        cutter_vol = abs(signed_volume(cutter))
 
-    # during a drag, start from what worked on the previous update (the mesh is the same, only the distance
-    # changes), then try the rest in order
-    if cache is not None and cache.get("attempt") in attempts:
-        first = cache["attempt"]
-        attempts = [first] + [a for a in attempts if a != first]
-
-    cutter_bvh = _poly_bvh([[v.co for v in f.verts] for f in cutter.faces])
-    result = used = None
-    for attempt in attempts:
-        solver, k, hole_tolerant = attempt
-        if hole_tolerant and not hasattr(rig.mod, "use_hole_tolerant"):
-            continue
-        if hasattr(rig.mod, "use_hole_tolerant") and rig.mod.use_hole_tolerant != hole_tolerant:
-            rig.mod.use_hole_tolerant = hole_tolerant
-        if k:
-            cut, slack = _widened(cutter, k)
+        items = solver_items()
+        fast = fast_name()
+        exact_tail = [('EXACT', 0.0, False), ('EXACT', 0.0, True), ('EXACT', 4e-5, False)]
+        if mode == 'EXACT':
+            attempts = exact_tail
+        elif mode == 'AUTO' and 'MANIFOLD' in items and b0 == 0 and m0 == 0 and contiguous:
+            attempts = [('MANIFOLD', 0.0, False), ('MANIFOLD', 4e-5, False)] + exact_tail
         else:
-            cut, slack = cutter, 0.0
-        out = rig.run(work, cut, op, solver)
-        if k:
-            cut.free()
-            _weld_slivers(out, cutter_bvh, slack * 3.0)
-        else:  # zero-length edges and zero-area faces some solvers leave where the cut meets existing edges
-            bmesh.ops.dissolve_degenerate(out, dist=tol * 0.01, edges=out.edges[:])
-            delete_loose(out)
-            out.normal_update()
-        after = mesh_stats(out, scratch)
-        ok = len(out.faces) and _valid(before, after, op, cutter_vol, min_change)
+            # Fast first (Blender 4.2, or a mesh Manifold can't take). Fast breaks where the cutter's faces lie on
+            # the mesh's faces or its walls run exactly through the mesh's edges; then it runs on a cutter widened
+            # by a hair and the hair-thin sliver is welded away again. Exact only when that fails too.
+            work.faces.ensure_lookup_table()
+            wfaces = work.faces
+            cpolys = [[v.co for v in f.verts] for f in cutter.faces]
+            coincident = _lies_on(BVHTree.FromBMesh(work), lambda i: wfaces[i].normal, cpolys,
+                                  [f.normal for f in cutter.faces], tol)
+            attempts = ([] if coincident else [(fast, 0.0, False)])
+            attempts += [(fast, 4e-5, False), (fast, 1e-4, False), (fast, 4e-4, False)]
+            attempts += exact_tail
+
+        # during a drag, start from what worked on the previous update (the mesh is the same, only the distance
+        # changes), then try the rest in order
+        if cache is not None and cache.get("attempt") in attempts:
+            first = cache["attempt"]
+            attempts = [first] + [a for a in attempts if a != first]
+
+        cutter_bvh = _poly_bvh([[v.co for v in f.verts] for f in cutter.faces])
+        result = used = None
+        for attempt in attempts:
+            solver, k, hole_tolerant = attempt
+            if hole_tolerant and not hasattr(rig.mod, "use_hole_tolerant"):
+                continue
+            if hasattr(rig.mod, "use_hole_tolerant") and rig.mod.use_hole_tolerant != hole_tolerant:
+                rig.mod.use_hole_tolerant = hole_tolerant
+            if k:
+                cut, slack = _widened(cutter, k)
+            else:
+                cut, slack = None, 0.0  # the cutter itself, which belongs to the caller
+            out = rig.run(work, cut if k else cutter, op, solver)
+            if k:
+                cut.free()
+                cut = None
+                _weld_slivers(out, cutter_bvh, slack * 3.0)
+            else:  # zero-length edges and zero-area faces some solvers leave where the cut meets existing edges
+                bmesh.ops.dissolve_degenerate(out, dist=tol * 0.01, edges=out.edges[:])
+                delete_loose(out)
+                out.normal_update()
+            after = mesh_stats(out, scratch)
+            ok = len(out.faces) and _valid(before, after, op, cutter_vol, min_change)
+            if DEBUG:
+                print("BOOLDBG", solver, op, f"widened {k}" if k else "", "tolerant" if hole_tolerant else "",
+                      "before", before, "after", after, "cutter", cutter_vol, "ok", bool(ok))
+            if ok:
+                result, used = out, solver + ("+widened" if k else "") + ("+tolerant" if hole_tolerant else "")
+                out = None
+                if cache is not None:
+                    cache["attempt"] = attempt
+                break
+            out.free()
+            out = None
+        if hasattr(rig.mod, "use_hole_tolerant"):
+            rig.mod.use_hole_tolerant = False
+        bpy.data.meshes.remove(scratch)
+        scratch = None
+        work.free()
+        work = None
+        if result is None:
+            return None, "The boolean failed on this mesh"
+
+        layer = result.faces.layers.int.get(CAP)
         if DEBUG:
-            print("BOOLDBG", solver, op, f"widened {k}" if k else "", "tolerant" if hole_tolerant else "",
-                  "before", before, "after", after, "cutter", cutter_vol, "ok", bool(ok))
-        if ok:
-            result, used = out, solver + ("+widened" if k else "") + ("+tolerant" if hole_tolerant else "")
-            if cache is not None:
-                cache["attempt"] = attempt
-            break
-        out.free()
-    if hasattr(rig.mod, "use_hole_tolerant"):
-        rig.mod.use_hole_tolerant = False
-    bpy.data.meshes.remove(scratch)
-    work.free()
-    if result is None:
-        return None, "The boolean failed on this mesh"
+            from collections import Counter
+            print("BOOLDBG tags", layer is not None and Counter(f[layer] for f in result.faces))
+        if layer is not None:
+            want = 2 if any(f[layer] == 2 for f in result.faces) else 3
+            for f in result.faces:  # deselect everything first: deselecting a face also clears its edges
+                f.select_set(False)
+            for f in result.faces:
+                if f[layer] == want:
+                    f.select_set(True)
+            caps = [f for f in result.faces if f[layer] == 1]
+            if caps:
+                bmesh.ops.delete(result, geom=caps, context='FACES_ONLY')
+            result.faces.layers.int.remove(layer)
+        delete_loose(result)
+        if flipped:
+            bmesh.ops.reverse_faces(result, faces=result.faces[:])
 
-    layer = result.faces.layers.int.get(CAP)
-    if DEBUG:
-        from collections import Counter
-        print("BOOLDBG tags", layer is not None and Counter(f[layer] for f in result.faces))
-    if layer is not None:
-        want = 2 if any(f[layer] == 2 for f in result.faces) else 3
-        for f in result.faces:  # deselect everything first: deselecting a face also clears its edges
+        # vertices that were one vertex before and came back as several (Manifold splits a vertex where two parts
+        # touch at a point): one again
+        _reweld(result, single_keys, tol * 0.01)
+
+        # merge back: the untouched part of the mesh stays exactly as it was; vertices it shares with the rebuilt
+        # part (islands touching at a point) are welded again
+        aff_set = set(affected)
+        seam_keys = {_key(v.co, tol) for f in affected for v in f.verts if any(lf not in aff_set for lf in v.link_faces)}
+        for f in bm.faces:
             f.select_set(False)
-        for f in result.faces:
-            if f[layer] == want:
-                f.select_set(True)
-        caps = [f for f in result.faces if f[layer] == 1]
-        if caps:
-            bmesh.ops.delete(result, geom=caps, context='FACES_ONLY')
-        result.faces.layers.int.remove(layer)
-    delete_loose(result)
-    if flipped:
-        bmesh.ops.reverse_faces(result, faces=result.faces[:])
-
-    # vertices that were one vertex before and came back as several (Manifold splits a vertex where two parts
-    # touch at a point): one again
-    _reweld(result, single_keys, tol * 0.01)
-
-    # merge back: the untouched part of the mesh stays exactly as it was; vertices it shares with the rebuilt
-    # part (islands touching at a point) are welded again
-    aff_set = set(affected)
-    seam_keys = {_key(v.co, tol) for f in affected for v in f.verts if any(lf not in aff_set for lf in v.link_faces)}
-    for f in bm.faces:
-        f.select_set(False)
-    bmesh.ops.delete(bm, geom=affected, context='FACES')
-    tmp = bpy.data.meshes.new(".keyops_bool_tmp")
-    result.to_mesh(tmp)
-    result.free()
-    bm.from_mesh(tmp)
-    bpy.data.meshes.remove(tmp)
-    if seam_keys:
-        seam = [v for v in bm.verts if _key(v.co, tol) in seam_keys]
-        bmesh.ops.remove_doubles(bm, verts=seam, dist=tol * 0.01)
-    return used, None
+        bmesh.ops.delete(bm, geom=affected, context='FACES')
+        tmp = bpy.data.meshes.new(".keyops_bool_tmp")
+        result.to_mesh(tmp)
+        result.free()
+        result = None
+        bm.from_mesh(tmp)
+        bpy.data.meshes.remove(tmp)
+        tmp = None
+        if seam_keys:
+            seam = [v for v in bm.verts if _key(v.co, tol) in seam_keys]
+            bmesh.ops.remove_doubles(bm, verts=seam, dist=tol * 0.01)
+        return used, None
+    finally:
+        for b in (cut, out, result, work):
+            if b is not None:
+                b.free()
+        for m in (scratch, tmp):
+            if m is not None:
+                bpy.data.meshes.remove(m)

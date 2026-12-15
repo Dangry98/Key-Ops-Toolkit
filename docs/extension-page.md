@@ -11,10 +11,9 @@ Industry standard tools and shortcuts for Blender: Maya-style navigation and sel
 Navigation and selection that work like Maya and 3ds Max.
 
 - **Alt Navigation** (`Alt` + mouse): orbit, pan and zoom like Maya in the 3D Viewport, UV, Image and 2D editors. Optional tablet mode.
-- **Double-Click Select** (double-click): select an island or edge loop. `Shift` adds, `Ctrl` deselects. Works on meshes, UVs and curves.
+- **Double-Click Select** (double-click): select an island, or in edge mode a full edge loop or ring that carries on through poles, triangles and n-gons. `Shift` adds, `Ctrl` deselects. Works on meshes, UVs and curves.
 - **Auto Delete** (`Delete`): delete the selection without the menu, with optional dissolve in edge mode.
 - **Maya Pivot** (`D`): move and rotate the pivot in place. Hold or toggle.
-- **Toggle Retopology** (`5`): one key for a full retopology setup (tool, theme, snapping). Press again to go back.
 
 ![Double-click to select an island](https://dangry98.github.io/Key-Ops-Toolkit/assets/notion/select-island.gif)
 
@@ -36,7 +35,12 @@ Fast, interactive tools. While a tool runs, its keys are listed in the status ba
 - **Fast Mirror** (`Alt X`): click a block to mirror on that axis. Hold a modifier key to bisect, symmetrize or flip instead.
 - **Fast Bevel, Array and Solidify**: drag and scroll to set up modifiers interactively from the Add Modifier pie.
 - **Booleans** (`Ctrl Numpad - + * /`): difference, union, intersect and slice on the selection.
-- **Snap to Floor** (`Alt 3`), **Select Similar** and **X-Ray Select**.
+- **Slide Scale**: scale or rotate with every vertex sliding along its edges.
+- **Re-Bevel**: change a bevel that's already in the mesh (segments, width, profile).
+- **Make Edge Trim** and **Make Face Trim**: trim strips with trim-sheet UVs from edges, or a live trim over selected faces.
+- **Snap to Floor** (`Alt 3`): drop the selection onto the grid floor as one group, or each object on its own.
+- **Select Similar** and **X-Ray Select**.
+- **Push / Pull** and **Decal Tool** (experimental): CAD-style push / pull on faces, and decals placed and slid on surfaces with UVs edited in the viewport.
 
 ![Snap to Floor](https://dangry98.github.io/Key-Ops-Toolkit/assets/gifs/snap-to-floor.gif)
 
@@ -54,7 +58,8 @@ Everything lives in the **Toolkit** tab of the 3D Viewport sidebar (`N`).
 - **Freeze Scale**: apply object scale without breaking modifiers. Modifier values are adjusted so the shape stays the same, including Geometry Nodes inputs.
 - **Duplicate Linked Modifiers**: duplicates share one modifier stack. Add modifiers on top to override single objects.
 - **Live Booleans**: pause boolean evaluation while you move objects and resume when you confirm. Keeps heavy boolean stacks responsive.
-- **Edit Toolkit**: subdivide and un-subdivide cylinders, set flow, offset extrude edge, LoopTools integration.
+- **Edit Toolkit**: change the number of sides on round shapes, subdivide and un-subdivide cylinders, set flow, offset extrude edge, edges to curve, LoopTools integration.
+- **Modifier Toolkit**: fast modifiers, lattices and UV modifiers in one place.
 
 ![Freeze Scale keeps modifiers intact](https://dangry98.github.io/Key-Ops-Toolkit/assets/gifs/smart-apply-scale.gif)
 
@@ -86,6 +91,8 @@ Everything lives in the **Toolkit** tab of the 3D Viewport sidebar (`N`).
 - **Flatten** (`Alt 3` in Edit Mode and the UV Editor): flatten the selection from the view.
 - **Workspace** (`Shift \`, off by default).
 - **View Camera** (`Space`, via the Rebind tab).
+- **Q Menu** (`Q`, off by default): one popup with the tools that fit your selection.
+- **Custom Menus**: edit the menus or make your own. Each pie can open as a Blender pie or a Maya-style marking menu.
 - **Utility and UV pies** (`U`, `Space`, `Q`, experimental).
 
 [More on Pie Menus](https://dangry98.github.io/Key-Ops-Toolkit/pie-menus.html)

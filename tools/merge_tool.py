@@ -164,7 +164,9 @@ def edge_merge(operator):
         
         edge1, edge2 = operator.start_comp, operator.end_comp
         shared_verts = [v for v in edge1.verts if v in edge2.verts]
-        
+
+        # From here on the edit mesh gets changed, so a failure must still leave an undo step
+        operator.mesh_changed = True
         if not shared_verts:
             bridge_result = bmesh.ops.bridge_loops(operator.bm, edges=(edge1, edge2))
             new_e0, new_e1 = bridge_result['edges'][0], bridge_result['edges'][1]
@@ -259,6 +261,7 @@ class MergeTool(bpy.types.Operator):
         self.bm = None
         self.world_matrix = None
         self._draw_handle = None
+        self.mesh_changed = False
 
     def _reset_state(self):
         """Reset operator state to defaults."""
@@ -287,11 +290,15 @@ class MergeTool(bpy.types.Operator):
             self._draw_handle = bpy.types.SpaceView3D.draw_handler_add(
                 draw_callback_3d, (self, context), 'WINDOW', 'POST_VIEW'
             )
+            _draw_handles.add(self._draw_handle)
 
     def _remove_draw_handler(self, context):
         """Remove 3D viewport draw handler."""
         if self._draw_handle:
-            bpy.types.SpaceView3D.draw_handler_remove(self._draw_handle, 'WINDOW')
+            # unregister() may already have removed it
+            if self._draw_handle in _draw_handles:
+                _draw_handles.discard(self._draw_handle)
+                bpy.types.SpaceView3D.draw_handler_remove(self._draw_handle, 'WINDOW')
             self._draw_handle = None
 
     def _cleanup(self, context):
@@ -391,8 +398,13 @@ class MergeTool(bpy.types.Operator):
                     return {'FINISHED'}
                 else:
                     self._cleanup(context)
+                    if self.mesh_changed:
+                        # The failed merge already changed the mesh: finish so Blender
+                        # pushes an undo step and Ctrl+Z reverts this change
+                        self.report({'WARNING'}, "Merge Tool: Edge merge failed, press Ctrl+Z to undo")
+                        return {'FINISHED'}
                     return {'CANCELLED'}
-        
+
         elif event.type in {'RIGHTMOUSE', 'ESC'}:
             self._restore_selection()
             self._cleanup(context)
@@ -489,11 +501,22 @@ def remove_stale_tool(tool_cls):
             return
 
 
+# Draw handles of running Merge Tool operators, so a reload mid-merge can't leave one behind
+_draw_handles = set()
+
+
 def register():
     bpy.utils.register_class(MergeTool)
 
 
 def unregister():
+    for h in list(_draw_handles):
+        try:
+            bpy.types.SpaceView3D.draw_handler_remove(h, 'WINDOW')
+        except ValueError:
+            pass
+    _draw_handles.clear()
+
     bpy.utils.unregister_class(MergeTool)
 
 

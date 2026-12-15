@@ -444,39 +444,275 @@ def _transition(bm, chain, shapes, new_rings, ts, p, q, faces, forward):
         _interp_loops(face, {v: old for v in vs})
 
 
+# ---------------------------------------------------------------- rings along the shape
+
+def _strip_map(chain):
+    """Strip faces keyed by both (p, q) and (q, p)."""
+    out = {}
+    for p, q, faces, _ in chain.strips:
+        out.setdefault((p, q), faces)
+        out.setdefault((q, p), faces)
+    return out
+
+
+def ring_span(chain, use_faces):
+    """The run of rings whose segment count changes along the shape.
+
+    With faces selected it is the rings the selected faces span (a bevel, a fillet, one part of a tube),
+    otherwise the whole shape. Returns (ring indices in order, cyclic) or None when there is nothing to change.
+    A cyclic span is a closed shape (a torus) taken all the way round.
+    """
+    L = len(chain.rings)
+    strips = _strip_map(chain)
+    closed = (L - 1, 0) in strips and L > 2
+    pairs = [(x, x + 1) for x in range(L - 1)] + ([(L - 1, 0)] if closed else [])
+    if not pairs:
+        return None
+    sel = [any(f.select for f in strips[p]) for p in pairs] if use_faces else [True] * len(pairs)
+    if not any(sel):
+        sel = [True] * len(pairs)
+    if closed and all(sel):
+        return list(range(L)), True
+    if closed:
+        # start right after the longest run of unselected strips, so the span never wraps over them
+        best, run, best_end = -1, 0, 0
+        for k in range(2 * len(pairs)):
+            run = 0 if sel[k % len(pairs)] else run + 1
+            if run > best:
+                best, best_end = run, k
+        start = (best_end + 1) % len(pairs)
+        order = [(start + k) % len(pairs) for k in range(len(pairs))]
+        chosen = [k for k in order if sel[k]]
+        first, last = order.index(chosen[0]), order.index(chosen[-1])
+        return [(order[first] + k) % L for k in range(last - first + 2)], False
+    idx = [k for k, s in enumerate(sel) if s]
+    return list(range(idx[0], idx[-1] + 2)), False
+
+
+def span_segments(span):
+    seq, cyclic = span
+    return len(seq) if cyclic else len(seq) - 1
+
+
+def resample_rings(bm, chain, span, segs, profile='SMOOTH'):
+    """Rebuild the rings inside the span so it has 'segs' segments along the shape. Its end rings stay
+    (a cyclic span keeps its first ring); the new rings are spaced evenly along the old profile, following a
+    smooth curve through the old rings ('SMOOTH') or straight lines between them ('LINEAR').
+    Returns an error or None."""
+    seq, cyclic = span
+    L = len(seq)
+    m = L if cyclic else L - 1
+    rings = [chain.rings[s] for s in seq]
+    n = len(rings[0])
+    if any(len(r) != n for r in rings):
+        return "The rings along this shape don't have the same number of sides"
+    strips = _strip_map(chain)
+    seg_faces = []
+    for s in range(m):
+        faces = strips.get((seq[s], seq[(s + 1) % L]))
+        if faces is None:
+            return "The rings along this shape are not joined by quads"
+        seg_faces.append(faces)
+
+    def ring_at(s):
+        return rings[s % L] if cyclic else rings[s]
+
+    # parameter along the shape: average distance between rings, 0..1
+    d = [sum((ring_at(s + 1)[i].co - ring_at(s)[i].co).length for i in range(n)) / n for s in range(m)]
+    total = sum(d)
+    if total < 1e-9:
+        return "The rings along this shape are on top of each other"
+    u = [0.0]
+    for x in d:
+        u.append(u[-1] + x / total)
+    u[-1] = 1.0
+
+    # rings just outside the span give the curve its direction at the ends
+    outer = {}
+    if not cyclic:
+        rl = len(chain.rings)
+        closed = (rl - 1, 0) in strips and rl > 2
+        for s, nb in ((-1, seq[0] - 1), (L, seq[-1] + 1)):
+            if closed:
+                nb %= rl
+            if 0 <= nb < rl and nb not in seq and len(chain.rings[nb]) == n:
+                ref = rings[0] if s < 0 else rings[-1]
+                dd = sum((chain.rings[nb][i].co - ref[i].co).length for i in range(n)) / n
+                if dd > 1e-9:
+                    outer[s] = ([v.co.copy() for v in chain.rings[nb]], u[0] - dd / total if s < 0 else 1.0 + dd / total)
+
+    cos = [[v.co.copy() for v in ring_at(s)] for s in range(m + 1)]
+
+    def point(s, i):
+        if cyclic:
+            return cos[s % m][i], u[s % m] + (s // m)
+        if s in outer:
+            return outer[s][0][i], outer[s][1]
+        if 0 <= s <= m:
+            return cos[s][i], u[s]
+        return None
+
+    def tangent(s, i):
+        a, b = point(s - 1, i), point(s + 1, i)
+        if a and b:
+            return (b[0] - a[0]) / (b[1] - a[1])
+        if b:
+            p = point(s, i)
+            return (b[0] - p[0]) / (b[1] - p[1])
+        p = point(s, i)
+        return (p[0] - a[0]) / (p[1] - a[1])
+
+    def find(t):
+        return max(0, min(m - 1, bisect_right(u, t) - 1))
+
+    def position(t, i):
+        s = find(t)
+        p0, u0 = cos[s][i], u[s]
+        p1, u1 = cos[s + 1][i], u[s + 1]
+        h = u1 - u0
+        f = (t - u0) / h if h > 0 else 0.0
+        if profile == 'LINEAR' or h <= 0:
+            return p0.lerp(p1, f)
+        m0, m1 = tangent(s, i) * h, tangent(s + 1, i) * h
+        f2, f3 = f * f, f * f * f
+        return (p0 * (2 * f3 - 3 * f2 + 1) + m0 * (f3 - 2 * f2 + f) + p1 * (-2 * f3 + 3 * f2) + m1 * (f3 - f2))
+
+    # selected edge loops inside the span move to the nearest new ring
+    picked = [u[s] for s in range(1, m) if all(e.select for e in _loop_edges(rings[s]))]
+    # new faces would drop the selection of the end rings they share: put it back afterwards
+    kept_sel = [e for r in (rings[0], rings[-1]) for e in _loop_edges(r) if e and e.select]
+    old_faces = {f for faces in seg_faces for f in faces}
+
+    ts = [k / segs for k in range(segs + 1)]
+    new_rings = [rings[0]]
+    for k in range(1, segs):
+        t = ts[k]
+        s = find(t)
+        near = s if t - u[s] < u[s + 1] - t else s + 1
+        example = ring_at(near)
+        new_rings.append([bm.verts.new(position(t, i), example[i]) for i in range(n)])
+    new_rings.append(rings[0] if cyclic else rings[-1])
+
+    for k in range(segs):
+        A, B = new_rings[k], new_rings[k + 1]
+        s_mid = find((ts[k] + ts[k + 1]) * 0.5)
+        s_a, s_b = find(ts[k] + EPS), find(ts[k + 1] - EPS)
+        old_a = ring_at(s_mid)
+        for i in range(n):
+            i1 = (i + 1) % n
+            old = seg_faces[s_mid][i]
+            # keep the old face's direction
+            lp = next((l for l in old.loops if l.vert is old_a[i]), None)
+            fwd = lp is not None and lp.link_loop_next.vert is old_a[i1]
+            vs = [A[i], A[i1], B[i1], B[i]] if fwd else [B[i], B[i1], A[i1], A[i]]
+            try:
+                face = bm.faces.new(vs, old)
+            except ValueError:
+                continue
+            if old.select:
+                face.select_set(True)
+            _interp_loops(face, {A[i]: seg_faces[s_a][i], A[i1]: seg_faces[s_a][i],
+                                 B[i]: seg_faces[s_b][i], B[i1]: seg_faces[s_b][i]})
+            rail_old = _edge_between(ring_at(s_mid)[i], ring_at(s_mid + 1)[i])
+            rail_new = _edge_between(A[i], B[i])
+            if rail_old and rail_new:
+                _copy_edge(bm, rail_old, rail_new)
+        if 0 < k:
+            # a new ring that lies on an old one keeps its seams, sharp edges and creases
+            s = find(ts[k] + EPS)
+            if abs(u[s] - ts[k]) < 1e-5:
+                old_edges = _loop_edges(ring_at(s))
+                for i in range(n):
+                    e = _edge_between(A[i], A[(i + 1) % n])
+                    if e and old_edges[i]:
+                        _copy_edge(bm, old_edges[i], e)
+
+    for t in picked:
+        k = min(range(len(new_rings)), key=lambda j: abs(ts[j] - t))
+        for e in _loop_edges(new_rings[k]):
+            if e:
+                e.select_set(True)
+    for e in kept_sel:
+        e.select_set(True)
+
+    # old strips go, and with them the old inner rings (the end rings stay: the new faces use them)
+    bmesh.ops.delete(bm, geom=list(old_faces), context='FACES')
+    old_inner = rings[1:] if cyclic else rings[1:-1]
+    left = [v for r in old_inner for v in r if v.is_valid]
+    if left:
+        bmesh.ops.delete(bm, geom=left, context='VERTS')
+    return None
+
+
 # ---------------------------------------------------------------- operator
+
+_NO_SHAPE = "Select an edge loop that goes around a round shape, or the shape's faces"
+_DIGITS = {w: str(i) for i, w in enumerate(
+    ("ZERO", "ONE", "TWO", "THREE", "FOUR", "FIVE", "SIX", "SEVEN", "EIGHT", "NINE"))}
+_DIGITS.update({f"NUMPAD_{i}": str(i) for i in range(10)})
+
 
 class KEYOPS_OT_set_cylinder_sides(bpy.types.Operator):
     bl_idname = "keyops.set_cylinder_sides"
     bl_label = "Set Cylinder Sides"
-    bl_description = ("Change how many sides a cylinder, tube, pipe, torus or other round shape has, keeping its outline.\n"
+    bl_description = ("Change how many sides a cylinder, tube, pipe, torus or other round shape has, keeping its outline, "
+                      "or how many rings (bevel, fillet or dome segments) it has along its length.\n"
                       "Select one edge loop that goes around it, or its faces. "
-                      "Wheel: sides. Ctrl Wheel: double or halve")
+                      "Wheel: count. Ctrl Wheel: double or halve. S: sides / rings. P: profile. Type a number to set it")
     bl_options = {'REGISTER', 'UNDO'}
 
-    mode: EnumProperty(name="Sides", items=(
-        ("CHANGE", "Add / Remove", "Add or remove sides on every selected shape"),
-        ("EXACT", "Exact Count", "Give every selected shape the same number of sides"))) # type: ignore
-    change: IntProperty(name="Change", default=0, soft_min=-64, soft_max=64,
+    direction: EnumProperty(name="Change", items=(
+        ("SIDES", "Sides", "Change the number of sides around the shape"),
+        ("RINGS", "Rings", "Change the number of rings along the shape: the segments of a bevel, fillet or dome "
+                           "when its faces are selected, the whole shape otherwise"))) # type: ignore
+    mode: EnumProperty(name="Count", items=(
+        ("CHANGE", "Add / Remove", "Add or remove sides and rings on every selected shape"),
+        ("EXACT", "Exact Count", "Give every selected shape the same number of sides and rings"))) # type: ignore
+    change: IntProperty(name="Sides", default=0, soft_min=-64, soft_max=64,
                         description="Sides to add to every shape (or remove, below 0). A shape keeps at least 3") # type: ignore
     sides: IntProperty(name="Sides", default=16, min=3, soft_max=256, max=4096,
                        description="Number of sides every selected shape gets") # type: ignore
+    ring_change: IntProperty(name="Rings", default=0, soft_min=-64, soft_max=64,
+                             description="Segments to add along every shape (or remove, below 0). "
+                                         "At least 1 is kept, 3 on a closed shape like a torus") # type: ignore
+    rings: IntProperty(name="Rings", default=0, min=0, soft_max=256, max=4096,
+                       description="Number of segments along every shape. 0 keeps the current count") # type: ignore
+    profile: EnumProperty(name="Profile", items=(
+        ("SMOOTH", "Smooth", "New rings follow a smooth curve through the old ones, so a round bevel stays round"),
+        ("LINEAR", "Linear", "New rings lie on straight lines between the old ones"))) # type: ignore
 
     def draw(self, context):
         layout = self.layout
         layout.use_property_split = True
+        layout.row().prop(self, "direction", expand=True)
         layout.row().prop(self, "mode", expand=True)
-        layout.prop(self, "change" if self.mode == "CHANGE" else "sides")
+        exact = self.mode == "EXACT"
+        sides, rings = ("sides", "rings") if exact else ("change", "ring_change")
+        if self.direction == "SIDES":
+            layout.prop(self, sides)
+            other, value = "Rings", (self.rings or "Keep") if exact else f"{self.ring_change:+d}"
+        else:
+            layout.prop(self, rings)
+            layout.prop(self, "profile")
+            other, value = "Sides", self.sides if exact else f"{self.change:+d}"
+        # the other direction still applies: show what it is set to
+        row = layout.row()
+        row.enabled = False
+        row.label(text=f"{other}: {value}")
 
     @classmethod
     def poll(cls, context):
         return context.mode == 'EDIT_MESH'
+
+    def _wants_rings(self):
+        return self.rings > 0 if self.mode == "EXACT" else self.ring_change != 0
 
     def apply(self, context):
         done, reasons = 0, []
         for obj in _mesh_objects(context):
             me = obj.data
             bm = bmesh.from_edit_mesh(me)
+            use_faces = any(f.select for f in bm.faces)
             chains, why = find_chains(bm)
             reasons += why
             if not chains:
@@ -491,6 +727,20 @@ class KEYOPS_OT_set_cylinder_sides(bpy.types.Operator):
                         reasons.append(err)
                         continue
                 done += 1
+            if self._wants_rings():
+                bm.select_flush_mode()
+                for chain in find_chains(bm)[0]:
+                    span = ring_span(chain, use_faces)
+                    if span is None:
+                        reasons.append("This shape has no rings to change")
+                        continue
+                    old = span_segments(span)
+                    target = self.rings if self.mode == "EXACT" else old + self.ring_change
+                    target = max(3 if span[1] else 1, target)
+                    if target != old:
+                        err = resample_rings(bm, chain, span, target, self.profile)
+                        if err:
+                            reasons.append(err)
             bm.select_flush_mode()
             bm.normal_update()
             bmesh.update_edit_mesh(me, loop_triangles=True, destructive=True)
@@ -499,29 +749,35 @@ class KEYOPS_OT_set_cylinder_sides(bpy.types.Operator):
     def execute(self, context):
         done, reasons = self.apply(context)
         if not done:
-            self.report({'WARNING'}, reasons[0] if reasons else
-                        "Select an edge loop that goes around a round shape, or the shape's faces")
+            self.report({'WARNING'}, reasons[0] if reasons else _NO_SHAPE)
             return {'CANCELLED'}
         if reasons:
             self.report({'INFO'}, f"Skipped {len(reasons)} shape(s): {reasons[0]}")
         return {'FINISHED'}
 
-    # ---- interactive: wheel changes the side count
+    # ---- interactive: wheel changes the count, S switches between sides and rings
     def invoke(self, context, event):
         objs = _mesh_objects(context)
-        counts, reasons = [], []
+        counts, segs, reasons = [], [], []
         for obj in objs:
             obj.update_from_editmode()
-            chains, why = find_chains(bmesh.from_edit_mesh(obj.data))
+            bm = bmesh.from_edit_mesh(obj.data)
+            use_faces = any(f.select for f in bm.faces)
+            chains, why = find_chains(bm)
             counts += [len(c.rings[0]) for c in chains]
+            for c in chains:
+                span = ring_span(c, use_faces)
+                if span:
+                    segs.append((span_segments(span), span[1]))
             reasons += why
         if not counts:
-            self.report({'WARNING'}, reasons[0] if reasons else
-                        "Select an edge loop that goes around a round shape, or the shape's faces")
+            self.report({'WARNING'}, reasons[0] if reasons else _NO_SHAPE)
             return {'CANCELLED'}
         self._base = counts[0]
         self._single = len(counts) == 1
         self._min_change = 3 - min(counts)
+        self._base_rings = segs[0][0] if segs else None
+        self._min_ring_change = min(((3 if cyc else 1) - s for s, cyc in segs), default=0)
         self._backup, self._selection = {}, {}
         for obj in objs:
             bm = bmesh.from_edit_mesh(obj.data)
@@ -531,9 +787,10 @@ class KEYOPS_OT_set_cylinder_sides(bpy.types.Operator):
             self._selection[obj.name] = ([v.index for v in bm.verts if v.select],
                                          [e.index for e in bm.edges if e.select],
                                          [f.index for f in bm.faces if f.select])
-        self.mode, self.change = "CHANGE", 0
+        self.mode, self.change, self.ring_change, self.direction = "CHANGE", 0, 0, "SIDES"
+        self._typed = ""
         self._dirty = False
-        # wheel ticks only set the count; the mesh is rebuilt on the next timer tick, so fast scrolling on a
+        # input only sets the counts; the mesh is rebuilt on the next timer tick, so fast scrolling on a
         # heavy mesh rebuilds once instead of once per tick
         self._timer = context.window_manager.event_timer_add(0.03, window=context.window)
         context.window_manager.modal_handler_add(self)
@@ -571,31 +828,75 @@ class KEYOPS_OT_set_cylinder_sides(bpy.types.Operator):
         context.area.header_text_set(None)
         context.workspace.status_text_set(None)
 
+    def _header(self, context):
+        def count(base, change):
+            if base is None:
+                return "-"
+            return f"{base + change}" if self._single else f"{change:+d}"
+        sides = count(self._base, self.change)
+        rings = count(self._base_rings, self.ring_change)
+        typed = f"{self._typed}|" if self._typed else None
+        if self.direction == "SIDES":
+            sides = f"[{typed or sides}]"
+        else:
+            rings = f"[{typed or rings}]"
+        profile = "Smooth" if self.profile == "SMOOTH" else "Linear"
+        context.area.header_text_set(f"Sides: {sides}    Rings: {rings}    Profile: {profile}")
+
     def _update(self, context):
         self._restore(context)
         self.apply(context)
-        text = f"{self._base + self.change}" if self._single else f"{self.change:+d}"
-        context.area.header_text_set(f"Sides: {text}")
+        self._header(context)
 
         def status(header, ctx):
             row = header.layout.row()
-            for icon, label in (('MOUSE_MMB_SCROLL', "Sides"), ('EVENT_CTRL', "+ Wheel: Double / Halve"),
+            for icon, label in (('MOUSE_MMB_SCROLL', "Count"), ('EVENT_CTRL', "+ Wheel: Double / Halve"),
+                                ('EVENT_S', "Sides / Rings"), ('EVENT_P', "Profile"),
                                 ('MOUSE_LMB', "Confirm"), ('MOUSE_RMB', "Cancel")):
                 row.label(text=label, icon=safe_icon(icon))
         context.workspace.status_text_set(status)
 
+    def _set(self, value):
+        """Set the change for the active direction, kept above the minimum."""
+        if self.direction == "SIDES":
+            self.change = max(self._min_change, value)
+        else:
+            self.ring_change = max(self._min_ring_change, value)
+
     def modal(self, context, event):
+        rings = self.direction == "RINGS"
+        base = self._base_rings if rings else self._base
+        change = self.ring_change if rings else self.change
         if event.type in {'WHEELUPMOUSE', 'WHEELDOWNMOUSE', 'NUMPAD_PLUS', 'NUMPAD_MINUS'} and event.value == 'PRESS':
+            if base is None:
+                return {'RUNNING_MODAL'}
+            self._typed = ""
             up = event.type in {'WHEELUPMOUSE', 'NUMPAD_PLUS'}
             if event.ctrl:
-                current = self._base + self.change
-                target = current * 2 if up else current // 2
-                self.change = target - self._base
+                current = base + change
+                self._set((current * 2 if up else current // 2) - base)
             else:
-                self.change += 1 if up else -1
-            self.change = max(self._min_change, self.change)
+                self._set(change + (1 if up else -1))
             self._dirty = True
-            context.area.header_text_set(f"Sides: {self._base + self.change if self._single else f'{self.change:+d}'}")
+            self._header(context)
+        elif event.type in _DIGITS and event.value == 'PRESS' and base is not None:
+            self._typed = (self._typed + _DIGITS[event.type])[-4:]
+            self._set(int(self._typed) - base)
+            self._dirty = True
+            self._header(context)
+        elif event.type == 'BACK_SPACE' and event.value == 'PRESS' and self._typed:
+            self._typed = self._typed[:-1]
+            self._set((int(self._typed) if self._typed else base) - base)
+            self._dirty = True
+            self._header(context)
+        elif event.type == 'S' and event.value == 'PRESS':
+            self.direction = "SIDES" if rings else "RINGS"
+            self._typed = ""
+            self._header(context)
+        elif event.type == 'P' and event.value == 'PRESS':
+            self.profile = "LINEAR" if self.profile == "SMOOTH" else "SMOOTH"
+            self._dirty = self._dirty or self._wants_rings()
+            self._header(context)
         elif event.type == 'TIMER' and self._dirty:
             self._dirty = False
             self._update(context)

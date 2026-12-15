@@ -20,6 +20,8 @@ here on current versions.)
 In the toolbar, the Push / Pull tool picks the flat face area under the mouse and you drag it.
 """
 
+import traceback
+
 import bmesh
 import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty
@@ -314,7 +316,35 @@ class _ExtrudeBase:
             return {'CANCELLED'}
         return {'CANCELLED'} if cancel else {'FINISHED'}
 
+    def _abort(self, context):
+        """Clean up after an unexpected error. Each step runs on its own, so one failing step does not
+        leave the timer, the boolean helpers, the backup mesh or the header text behind."""
+        steps = (
+            lambda: context.window_manager.event_timer_remove(self.timer),
+            lambda: self._rig.remove() if self._rig else None,
+            lambda: self._restore(context),
+            lambda: bpy.data.meshes.remove(self.backup),
+            lambda: context.area.header_text_set(None),
+        )
+        for step in steps:
+            try:
+                step()
+            except Exception:
+                pass
+        self._rig = None
+
     def modal(self, context, event):
+        try:
+            return self._modal(context, event)
+        except Exception as e:
+            # never leave the operator half running: put the mesh back and remove everything it added
+            traceback.print_exc()
+            self._abort(context)
+            first_line = (str(e).strip().splitlines() or [type(e).__name__])[0]
+            self.report({'ERROR'}, f"{self.bl_label} failed: {first_line}")
+            return {'CANCELLED'}
+
+    def _modal(self, context, event):
         if event.type in {'MIDDLEMOUSE', 'WHEELUPMOUSE', 'WHEELDOWNMOUSE', 'TRACKPADPAN', 'TRACKPADZOOM'}:
             return {'PASS_THROUGH'}
         if event.type == 'MOUSEMOVE' and not self.typed:

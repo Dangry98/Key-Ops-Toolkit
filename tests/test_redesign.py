@@ -78,7 +78,7 @@ def run():
     check("fresh install: pies listed but none active", len(p.pies) == 14 and PM.live_count() == 0,
           f"{len(p.pies)} pies, {PM.live_count()} keys")
     feats, keys, repl = F.stats(p)
-    check("fresh install still turns UI features on", feats >= 10, f"{feats} features")
+    check("fresh install turns on the Essentials features", feats == len(F.ESSENTIALS_FEATURES), f"{feats} features")
     check("toolkit N-panel registered (original design)", hasattr(bpy.types, "KEYOPS_PT_new_toolkit_panel"))
     tabs = [i.identifier for i in p.bl_rna.properties["ui_tab"].enum_items]
     check("tabs: Features, Pie Menus, Shortcuts last", tabs == ["FEATURES", "PIES", "SHORTCUTS"], str(tabs))
@@ -97,16 +97,12 @@ def run():
     p.welcome_version = 0
     check("pies not in Features", not any(f.category == "PIES" or "pie" in f.id for f in F.FEATURES))
 
-    # ---- welcome preset: Blender+
-    p.shortcut_style = "BLENDER_PLUS"; F.apply_style("BLENDER_PLUS")
-    feats, keys, repl = F.stats(p)
-    check("Blender+ adds only free keys", keys > 0 and repl == 0, f"{keys} keys, {repl} replacing")
-    pie_keys = {(km.name, kmi.type, kmi.shift, kmi.alt) for km, kmi in PM._pie_keymaps}
-    check("Blender+ enables Add Objects pie on Shift Alt A", ("3D View Generic", "A", True, True) in pie_keys, str(pie_keys))
-    check("viewport pies also win in Object Mode", ("Object Mode", "A", True, True) in pie_keys)
-    check("Blender+ does not take Shift S", not any(k[1] == "S" and k[2] for k in pie_keys))
-    names = {(km, kmi.type) for km, kmi in active_addon_items()}
-    check("Blender+ does NOT take Delete", ("Mesh", "DEL") not in names)
+    # ---- welcome preset: Essentials
+    F.apply_style("ESSENTIALS")
+    on = {f.id for f in F.FEATURES if getattr(p, f"enable_{f.id}")}
+    check("Essentials turns on exactly its six features", on == set(F.ESSENTIALS_FEATURES), str(sorted(on)))
+    check("Essentials adds no shortcuts", F.live_shortcut_count() == 0, str(F.live_shortcut_count()))
+    check("every preset feature id exists", set(F.PRESET_FEATURES["PRO"]) <= set(F.FEATURE_BY_ID))
 
     # ---- welcome preset: Industry (0.2 parity)
     F.apply_style("INDUSTRY")
@@ -116,6 +112,21 @@ def run():
     check("Industry has Delete auto delete", ("Mesh", "DEL") in names)
     check("Industry enables Cursor pie on Shift S", any(kmi.type == "S" and kmi.shift for _km, kmi in PM._pie_keymaps))
     industry_live = F.live_shortcut_count()
+    on = {f.id for f in F.FEATURES if getattr(p, f"enable_{f.id}")}
+    check("Industry = Essentials + industry tools", on == set(F.ESSENTIALS_FEATURES | F.INDUSTRY_ADDS), str(sorted(on)))
+    check("Industry leaves the Essentials features' keys off", not any(
+        getattr(p, f"keys_{fid}", False) for fid in F.ESSENTIALS_FEATURES), "")
+    check("Industry does not turn on UV Tools", not p.enable_uv_tools)
+
+    # ---- welcome preset: Pro
+    F.apply_style("PRO")
+    on = {f.id for f in F.FEATURES if getattr(p, f"enable_{f.id}")}
+    check("Pro = Industry + most features", set(F.PRESET_FEATURES["PRO"]) <= on, str(sorted(on)))
+    check("Pro turns on more shortcuts than Industry", F.live_shortcut_count() > industry_live,
+          f"{F.live_shortcut_count()} vs {industry_live}")
+    check("Pro has the Add Objects pie on Shift Alt A",
+          any(kmi.type == "A" and kmi.shift and kmi.alt for _km, kmi in PM._pie_keymaps))
+    F.apply_style("INDUSTRY")
 
     # ---- per-feature shortcut switch
     p.keys_auto_delete = False
@@ -327,7 +338,7 @@ def run():
     ok = PM.load_from_disk()
     check("a broken file is set aside, not deleted", not ok and glob.glob(os.path.join(user_dir, "pie_menus.unreadable-*")))
     p.pies.clear()
-    PM.install_presets(p, "BLENDER_PLUS")
+    PM.install_presets(p, "PRO")
     S.flush_now()
 
     # ---- popup menus and macros
@@ -469,6 +480,10 @@ def run():
     newest = bpy.context.object
     check("running a macro runs every step", len(bpy.data.objects) == n_obj + 1 and abs(newest.location.x - 3) < 1e-4,
           f"{len(bpy.data.objects) - n_obj} new, x={newest.location.x:.2f}")
+    # (background Blender keeps no operator history, so the macro type it ran is checked instead)
+    made = [key for key in PM._blender_macros if key[1] == ("MESH_OT_primitive_cube_add", "TRANSFORM_OT_translate")]
+    check("a macro runs as one Blender macro, so one Adjust Last Operation panel shows every step's settings",
+          made and hasattr(bpy.types, PM._blender_macros[made[0]].__name__), str(list(PM._blender_macros)))
     bpy.ops.keyops.menu_item_insert(kind="MACRO", at_end=True)
     added = menu.items[-1]
     check("the Add menu offers Macro: a macro item with one step to fill in",
@@ -559,16 +574,11 @@ def run():
     while len(m.items) < 3:
         bpy.ops.keyops.menu_item_add()
     p.pie_slot = 0
-    bpy.ops.keyops.slot_set_kind(kind="SCRIPT")
-    check("an item can be made a Python script", m.items[0].kind == "SCRIPT" and m.items[0].script.startswith("import bpy"))
-    m.items[0].script = "import bpy\nbpy.context.scene.frame_end = 77\n"
-    texts_before = len(bpy.data.texts)
-    res = bpy.ops.wm.keyops_run_script(pie=m.uid, slot=0)
-    check("Python items run through the Text Editor", res == {'FINISHED'} and bpy.context.scene.frame_end == 77, str(res))
-    check("the temporary text is removed after running", len(bpy.data.texts) == texts_before)
-    m.items[0].script = "raise ValueError('boom')"
-    res = bpy.ops.wm.keyops_run_script(pie=m.uid, slot=0)
-    check("a failing script is reported instead of breaking the menu", res == {'CANCELLED'} and len(bpy.data.texts) == texts_before)
+    res = bpy.ops.keyops.slot_set_kind(kind="SCRIPT")
+    check("an item can't be made a Python script", res == {'CANCELLED'} and m.items[0].kind != "SCRIPT", str(res))
+    check("there is no operator that runs a Python item", "keyops_run_script" not in dir(bpy.ops.wm))
+    m.items[0].kind, m.items[0].script = "SCRIPT", "import bpy\n"  # a Python item from a saved file is kept
+    check("a kept Python item counts as empty (never run)", PM._is_empty(m.items[0]) and m.items[0].script == "import bpy\n")
     PM.apply_action(m.items[1], "P:VIEW3D_PT_overlay")
     check("an item can open one of Blender's panels", m.items[1].kind == "POPOVER" and m.items[1].idname == "VIEW3D_PT_overlay")
     check("Blender's panels can be searched", any(i[0] == "P:VIEW3D_PT_overlay" for i in PM._blender_panel_items()))
@@ -603,8 +613,69 @@ def run():
           and not held & {"BUTTON4MOUSE", "LEFTMOUSE", "LEFT_SHIFT", "TIMER", "WINDOW_DEACTIVATE"}, sorted(held))
     check("the held key is shown", PM.key_text(m).endswith("+ F"), PM.key_text(m))
     check("the key slot can leave out the held key", PM.key_text(m, hold=False) == "F", PM.key_text(m, hold=False))
-    bpy.ops.keyops.pie_set_hold_key(index=list(p.pies).index(m), clear=True)
-    check("the held key can be cleared", m.key_mod == "NONE")
+    # One shortcut button: fake key events through its modal
+    class Ev:
+        def __init__(self, type, value="PRESS", ctrl=False, shift=False, alt=False, oskey=False):
+            self.type, self.value, self.ctrl, self.shift, self.alt, self.oskey = type, value, ctrl, shift, alt, oskey
+    SK = PM.KEYOPS_OT_pie_set_key
+    idx = list(p.pies).index(m)
+
+    def record(*events):
+        SK.capturing, SK.held = idx, ()
+        op = type("FakeOp", (), {"_finish": SK._finish, "_redraw": staticmethod(SK._redraw)})()
+        res = None
+        for e in events:
+            res = SK.modal(op, bpy.context, e)
+            if res == {'FINISHED'}:
+                break
+        return res
+    record(Ev("LEFT_CTRL"), Ev("R", ctrl=True), Ev("R", "RELEASE", ctrl=True))
+    check("Ctrl R records as one shortcut", (m.key, m.key_mod, m.ctrl) == ("R", "NONE", True), PM.key_text(m))
+    record(Ev("R"), Ev("R"), Ev("LEFTMOUSE"))
+    check("hold R and click records R + Left Mouse", (m.key, m.key_mod, m.ctrl) == ("LEFTMOUSE", "R", False),
+          PM.key_text(m))
+    check("the held key is shown first", PM.key_text(m) == "R + Left Mouse", PM.key_text(m))
+    res = record(Ev("LEFTMOUSE"))
+    check("a plain click cancels", res == {'FINISHED'} and m.key == "LEFTMOUSE" and SK.capturing == -1)
+    record(Ev("TRACKPADPAN"), Ev("MOUSEMOVE"), Ev("NDOF_MOTION"), Ev("WHEELUPMOUSE", ctrl=True))
+    check("trackpad and mouse moves are skipped, Ctrl Wheel records", (m.key, m.ctrl) == ("WHEELUPMOUSE", True),
+          PM.key_text(m))
+    record(Ev("S", oskey=True), Ev("S", "RELEASE", oskey=True))
+    check("Cmd S records with Cmd", (m.key, m.oskey, m.ctrl) == ("S", True, False), PM.key_text(m))
+    PM.sync_keymaps()
+    check("Cmd goes into the keymap", any(k.oskey and k.type == "S" for _k, k in addon_items()
+                                          if k.idname == "wm.keyops_call_pie" and k.properties.pie == m.uid))
+    record(Ev("E"), Ev("ESC"))
+    check("Esc cancels even with a key held", m.key == "S" and SK.held == () and SK.capturing == -1)
+    record(Ev("BACK_SPACE", ctrl=True))
+    check("Ctrl Backspace is a shortcut, not clear", (m.key, m.ctrl) == ("BACK_SPACE", True))
+    record(Ev("BACK_SPACE"))
+    check("Backspace removes the whole shortcut", (m.key, m.key_mod) == ("NONE", "NONE"))
+    m.key_type, m.key_mod = "LEFTMOUSE", "E"
+    m.key_mods = (False, True, False, False)
+    kmis = [k for _k, k in addon_items() if k.idname == "wm.keyops_call_pie" and k.properties.pie == m.uid]
+    check("Advanced fields set Shift E + Left Mouse and rebuild the keymap",
+          (m.key, m.shift, m.ctrl, m.key_type) == ("LEFTMOUSE", True, False, "LEFTMOUSE") and kmis
+          and all((k.type, k.shift, k.key_modifier) == ("LEFTMOUSE", True, "E") for k in kmis), PM.key_text(m))
+    m.key_type = "NONE"
+    check("Advanced Key can remove the shortcut", m.key == "NONE" and tuple(m.key_mods) == (False, True, False, False))
+    m.shift, m.key_mod = False, "NONE"
+
+    class AnyLayout:  # accepts every layout call, records the props drawn
+        drawn = []
+
+        def __getattr__(self, name):
+            return lambda *a, **k: AnyLayout.drawn.append(a[1]) if name == "prop" and len(a) > 1 else self
+
+        def __setattr__(self, name, value):
+            pass
+    bpy.context.window_manager.keyops.keyops_shortcut_advanced = True
+    PM._draw_shortcut_row(p, AnyLayout(), m)
+    bpy.context.window_manager.keyops.keyops_shortcut_advanced = False
+    check("the Advanced fold draws key, modifiers and held key",
+          {"key_type", "key_mods", "key_mod"} <= set(AnyLayout.drawn), str(AnyLayout.drawn))
+    check("only real keys are recordable", {"A", "LEFTMOUSE", "WHEELUPMOUSE", "BUTTON4MOUSE", "F12"}
+          <= PM.BINDABLE_KEYS and not PM.BINDABLE_KEYS & {"MOUSEMOVE", "TRACKPADPAN", "LEFT_CTRL", "TIMER", "NONE"})
     m.key_mod = "W"
     m.key, m.key_mod = "BUTTON5MOUSE", "NONE"
     PM.sync_keymaps()
@@ -701,20 +772,50 @@ def run():
     bpy.context.preferences.is_dirty = False  # Blender re-enabled it at startup
     F.migrate(background=False)
     F.apply_all()
-    check("...first start keeps 0.2's shortcuts", p.shortcut_style == "INDUSTRY"
+    check("...first start keeps 0.2's shortcuts", p.shortcut_style == "PRO"
           and any(kmi.type == "DEL" and kmi.active for _k, kmi in addon_items()))
     check("...and shows the welcome screen to choose", W.first_screen(p) == 'WELCOME')
     W.mark_seen(p)
     check("...once", W.first_screen(p) is None and "undecided" not in W.read_seen())
 
     # ---- 0.3 already set up, but Blender's preferences weren't saved: the welcome choice is restored
-    W.write_seen(style="BLENDER_PLUS")
+    W.write_seen(style="BLENDER_PLUS")  # retired preset: comes back as Pro
     p.prefs_version = p.welcome_version = 0
     bpy.context.preferences.is_dirty = False
     F.migrate(background=False)
     check("unsaved preferences: the welcome choice comes back, not an 0.2 upgrade",
-          p.shortcut_style == "BLENDER_PLUS" and p.prefs_version == F.PREFS_VERSION and W.first_screen(p) is None,
+          p.shortcut_style == "PRO" and p.prefs_version == F.PREFS_VERSION and W.first_screen(p) is None,
           p.shortcut_style)
+
+    # ---- uninstalled (user folder deleted) and installed again: an earlier install's record is found
+    import json, shutil
+    other = os.path.join(bpy.utils.user_resource('EXTENSIONS'), ".user", "some_other_repo", "Key_Ops_Toolkit")
+    os.makedirs(other, exist_ok=True)
+    with open(os.path.join(other, "seen.json"), "w", encoding="utf-8") as fh:
+        json.dump({"welcome_version": F.WELCOME_VERSION, "style": "INDUSTRY"}, fh)
+    os.remove(W._seen_path())
+    W._previous_record = None
+    p.prefs_version = p.welcome_version = 0
+    bpy.context.preferences.is_dirty = True  # enabled by hand in Preferences, like a new install
+    F.migrate(background=False)
+    check("reinstall: no welcome screen, the earlier choice comes back",
+          W.first_screen(p) is None and p.shortcut_style == "INDUSTRY", p.shortcut_style)
+    check("...and the record is kept in this install's own folder", os.path.isfile(W._seen_path()))
+    shutil.rmtree(os.path.dirname(other))
+    W._previous_record = None
+
+    # ---- installed over an older copy in a running Blender: the old copy's modules are still in memory
+    import types
+    check("a first install finds no earlier copy", F._loaded_earlier_this_session() is None)
+    old = [types.ModuleType(MOD + ".operators")]  # 0.2 had no features module
+    check("installed over 0.2 in a running Blender is found", F._loaded_earlier_this_session() == "0.2")
+    old.append(types.ModuleType(MOD + ".features"))
+    check("...and 0.3 or later is told apart", F._loaded_earlier_this_session() == "0.3")
+    del old
+    W.write_seen(style="PRO")
+    with F.suspended():
+        p.shortcut_style = "PRO"
+    F.apply_style("PRO")
 
     # previews draw what the real menus draw
     MC = sys.modules[MOD + ".ui.menu_canvas"]

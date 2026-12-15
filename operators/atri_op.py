@@ -302,9 +302,24 @@ def _apply_spec(spec):
     return None
 
 
+_pending = {"spec": None, "field": None}  # what the one-shot timers below still have to do
+
+
+def _apply_pending_spec():
+    spec, _pending["spec"] = _pending["spec"], None
+    return None if spec is None else _apply_spec(spec)
+
+
+def _set_pending_field():
+    field, _pending["field"] = _pending["field"], None
+    return None if field is None else _set_field(*field)
+
+
 def _follow_socket(spec):
     if _spec_key(spec) != _spec_now["key"]:
-        bpy.app.timers.register(lambda: _apply_spec(spec), first_interval=0.0)
+        _pending["spec"] = spec
+        if not bpy.app.timers.is_registered(_apply_pending_spec):
+            bpy.app.timers.register(_apply_pending_spec, first_interval=0.0)
 
 
 _shown = {"data": None}
@@ -321,7 +336,9 @@ def _follow_selection(data, kind):
     value = V.active_value(data)
     if value is None:
         return
-    bpy.app.timers.register(lambda: _set_field(kind, value), first_interval=0.0)
+    _pending["field"] = (kind, value)
+    if not bpy.app.timers.is_registered(_set_pending_field):
+        bpy.app.timers.register(_set_pending_field, first_interval=0.0)
 
 
 def _set_field(kind, value):
@@ -357,12 +374,10 @@ def _show_toggles(row, wm):
     """Icon toggles: show the attribute in the viewport, and its values as text."""
     sub = row.row(align=True)
     sub.prop(wm.keyops, "keyops_atri_show", text="", icon='HIDE_OFF')
-    labels = sub.row(align=True)
-    labels.active = wm.keyops.keyops_atri_show
-    labels.prop(wm.keyops, "keyops_atri_labels", text="", icon='SMALL_CAPS')
-    scope = row.row(align=True)  # Selected / All, as icons like Blender's own header toggles
-    scope.active = wm.keyops.keyops_atri_show
-    scope.prop(wm.keyops, "keyops_atri_scope", expand=True, icon_only=True)
+    sub.prop(wm.keyops, "keyops_atri_labels", text="", icon='SMALL_CAPS')
+    scope = row.row(align=True)  # one toggle: selected elements only, or every element
+    scope.active = wm.keyops.keyops_atri_show or wm.keyops.keyops_atri_labels
+    scope.prop(wm.keyops, "keyops_atri_selected_only", text="", icon='RESTRICT_SELECT_OFF')
 
 
 def draw_custom_button(self, context):
@@ -435,11 +450,13 @@ class AtriOP(bpy.types.Operator):
             name = f"{self.type}_Group"
             objs = _edit_objects(context)
             bpy.ops.object.mode_set(mode='OBJECT')  # adding an attribute needs the meshes out of Edit Mode
-            for obj in objs:
-                attr = obj.data.attributes.new(name=name, type='BOOLEAN', domain=domain)
-                obj.data.attributes.active = attr
-                name = attr.name  # the same name in every mesh
-            bpy.ops.object.mode_set(mode='EDIT')
+            try:
+                for obj in objs:
+                    attr = obj.data.attributes.new(name=name, type='BOOLEAN', domain=domain)
+                    obj.data.attributes.active = attr
+                    name = attr.name  # the same name in every mesh
+            finally:  # never leave the meshes out of Edit Mode, even if one can't take the attribute
+                bpy.ops.object.mode_set(mode='EDIT')
             for obj in objs:  # Edit Mode can reset the active attribute: make the new group active again
                 attr = obj.data.attributes.get(name)
                 if attr is not None:
@@ -471,6 +488,10 @@ def register():
 
 
 def unregister():
+    for timer in (_apply_pending_spec, _set_pending_field):  # never run after the add-on is gone
+        if bpy.app.timers.is_registered(timer):
+            bpy.app.timers.unregister(timer)
+    _pending.update(spec=None, field=None)
     V.unregister()
     O.unregister()
     bpy.utils.unregister_class(AtriOP)
